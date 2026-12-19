@@ -1,0 +1,1712 @@
+// WeCom Bot (orca-wecom-bot) 核心插件 Worker：
+//   - 以「每个 Orca Bot 拥有独立企业微信通道（Channel）」为核心模型，零 Webhook、零云端依赖
+//   - 结合 workspace.readContext 自动聚焦当前 Bot：手机扫码确认即自动绑定上线（扫码即连）
+//   - 每个通道独立维护自己的成员白名单（默认严格拦截 + 面板胶囊式一键放行/移除）与默认主动通知目标
+//   - 本机 Orca CLI 原生直连：持久多轮会话 + 单次无状态（/once）+ 企微 stream 原位流式回复 + 子 Worker 异步回报自动续推
+
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+import {
+  RingLogger, clampInt, clonePlain, describeError, formatTimeHMS,
+  maskToken, newChannelId, normalizeChatTarget, parseUserList, scrubSecrets,
+} from './sanitize.mjs';
+import {
+  QR_EXPIRE_MS, QR_POLL_MS, createQrSession, queryQrSession, renderQrSvg,
+} from './qr-svg.mjs';
+import {
+  DEFAULT_WECOM_GATEWAY, GATEWAY_STATE, Http1WebSocket, WECOM_STREAM_BYTE_LIMIT,
+  WeComGatewayClient, gatewayStateLabel,
+} from './wecom-ws.mjs';
+import {
+  MessageDeduplicator, QuoteRegistry, TaskQueue,
+} from './session-store.mjs';
+import {
+  clearRuntimeDescriptor, installedMcpPath, saveRuntimeDescriptor,
+  startLoopbackNotifyServer, syncNotifyMcpScript,
+} from './notify-server.mjs';
+import {
+  allocateBotSession, checkOrcaBotHealth, detectAsyncFollowUp,
+  inspectWorktreesMarkdown, listOrcaBots, mountNotifyMcp, openPluginPanel,
+  resolveFocusedTarget, runBotTurn,
+} from './orca-bridge.mjs';
+
+export const PLUGIN_VERSION = '0.1.0';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+
+export const SESSION_MODES = Object.freeze({
+  PERSISTENT: 'persistent',
+  STATELESS: 'stateless',
+});
+
+export const STATELESS_SLOT = '__stateless__';
+
+export const STORE_KEYS = Object.freeze({
+  CHANNELS: 'wecomBot.channels',
+  QUEUE_PREFIX: 'wecomBot.queue.',
+  DEDUPE_PREFIX: 'wecomBot.dedupe.',
+  QUOTES_PREFIX: 'wecomBot.quotes.',
+  SESSIONS_PREFIX: 'wecomBot.sessions.',
+  LAST_TARGET_PREFIX: 'wecomBot.lastTarget.',
+  SECRET_PREFIX: 'wecomBot.secret.',
+});
+
+export const STREAM_SAFE_WINDOW_MS = 5 * 60 * 1000;
+export const STREAM_CLOSE_HINT_MAX_MS = 355 * 1000;
+export const QR_CREDENTIAL_HOLD_MS = 10 * 60 * 1000;
+export const FOLLOWUP_INTERVAL_MS = 2500;
+export const FOLLOWUP_WATCH_WINDOW_MS = 60 * 60 * 1000;
+export const FOLLOWUP_STABLE_MS = 3500;
+
+export const RUNTIME_DEFAULTS = Object.freeze({
+  gatewayUrl: '',
+  requestTimeoutSec: 900,
+  concurrency: 1,
+  notifyPort: 0,
+  showStatusBar: true,
+});
+
+export const UNSUPPORTED_MSG_HINT = '当前仅支持文本消息，请将图片、语音或文件内容转为文字发送。';
+
+export function validateGatewayUrl(raw) {
+  const v = String(raw ?? '').trim();
+  if (!v) return null;
+  if (!/^wss?:\/\//i.test(v)) return '网关地址必须以 ws:// 或 wss:// 开头';
+  try { new URL(v); return null; } catch { return '网关地址不是有效的 URL'; }
+}
+
+export function normalizeRuntimeSettings(raw = {}) {
+  const src = raw && typeof raw === 'object' ? raw : {};
+  const gw = typeof src.gatewayUrl === 'string' ? src.gatewayUrl.trim() : '';
+  return {
+    gatewayUrl: validateGatewayUrl(gw) ? '' : gw,
+    requestTimeoutSec: clampInt(src.requestTimeoutSec, 60, 14_400, RUNTIME_DEFAULTS.requestTimeoutSec),
+    concurrency: clampInt(src.concurrency, 1, 5, RUNTIME_DEFAULTS.concurrency),
+    notifyPort: clampInt(src.notifyPort, 0, 65_535, RUNTIME_DEFAULTS.notifyPort),
+    showStatusBar: src.showStatusBar !== false,
+  };
+}
+
+export function extractChatTarget(body) {
+  if (!body || typeof body !== 'object') return '';
+  const chatType = String(body.chattype ?? '').toLowerCase();
+  const chatId = typeof body.chatid === 'string' ? body.chatid.trim() : '';
+  if (chatType === 'group' || (chatId && chatType !== 'single')) {
+    return chatId ? `group:${chatId}` : '';
+  }
+  const userId = String(body.from?.userid ?? body.userid ?? '').trim();
+  return userId ? `single:${userId}` : '';
+}
+
+export function bareChatId(chatTarget) {
+  const s = String(chatTarget ?? '');
+  const idx = s.indexOf(':');
+  return idx >= 0 ? s.slice(idx + 1) : s;
+}
+
+export function chatKindOf(chatTarget) {
+  return String(chatTarget ?? '').startsWith('group:') ? 'group' : 'single';
+}
+
+export function verifyGroupTargetBot({ chatTarget, body, expectedBotId }) {
+  if (chatKindOf(chatTarget) !== 'group') return 'ok';
+  const expected = String(expectedBotId ?? '').trim();
+  const actual = String(body?.aibotid ?? '').trim();
+  if (!expected || !actual) return 'missing';
+  return expected === actual ? 'ok' : 'mismatch';
+}
+
+export function parseInboundSlash(rawText) {
+  const stripped = String(rawText ?? '').trim().replace(/^(?:@[^\s]+\s+)+/, '').trim();
+  if (!stripped.startsWith('/')) return null;
+  if (/^\/(?:new|clear|reset)(?:\s+.*)?$/i.test(stripped)) return { kind: 'reset' };
+  const ps = /^\/ps(?:\s+(.*))?$/i.exec(stripped);
+  if (ps) return { kind: 'ps', arg: String(ps[1] ?? '').trim() };
+  const once = /^\/once(?:\s+([\s\S]*))?$/i.exec(stripped);
+  if (once) return { kind: 'once', prompt: String(once[1] ?? '').trim() };
+  return null;
+}
+
+export function formatQueueReceipt(aheadCount) {
+  return aheadCount > 0
+    ? `已收到，排队等待中（前面还有 ${aheadCount} 条）…`
+    : '已收到，正在处理…';
+}
+
+export function normalizeChannelConfig(input, { isNew = false, existing = null } = {}) {
+  const src = input && typeof input === 'object' ? input : {};
+  const errors = [];
+
+  const botId = String(src.botId ?? existing?.botId ?? '').trim();
+  const botName = String(src.botName ?? existing?.botName ?? '').trim().slice(0, 80);
+  const rawName = typeof src.name === 'string' ? src.name.trim() : '';
+  const name = (rawName || String(existing?.name ?? '').trim() || botName).slice(0, 60);
+
+  const rawMode = typeof src.sessionMode === 'string' && src.sessionMode.trim()
+    ? src.sessionMode.trim()
+    : (existing?.sessionMode || SESSION_MODES.PERSISTENT);
+  const sessionMode = rawMode === SESSION_MODES.STATELESS
+    ? SESSION_MODES.STATELESS
+    : SESSION_MODES.PERSISTENT;
+
+  const strictAllowlist = typeof src.strictAllowlist === 'boolean'
+    ? src.strictAllowlist
+    : (typeof existing?.strictAllowlist === 'boolean' ? existing.strictAllowlist : true);
+
+  const allowedUsers = src.allowedUsers !== undefined
+    ? parseUserList(src.allowedUsers)
+    : parseUserList(existing?.allowedUsers ?? []);
+
+  const defaultChatTarget = src.defaultChatTarget !== undefined
+    ? normalizeChatTarget(src.defaultChatTarget)
+    : normalizeChatTarget(existing?.defaultChatTarget ?? '');
+
+  const secret = typeof src.secret === 'string' ? src.secret.trim() : '';
+
+  if (!botName) errors.push('未识别到要绑定的 Orca Bot，请先在 Orca 左侧打开目标 Bot 页面。');
+  if (!name) errors.push('通道名称不能为空。');
+  if (!botId) errors.push('缺少企业微信机器人 BotID。');
+  if (isNew && !secret) errors.push('缺少企业微信机器人 Secret。');
+
+  const nowIso = new Date().toISOString();
+  const config = {
+    id: src.id || existing?.id || newChannelId(),
+    name,
+    botName,
+    botId,
+    sessionMode,
+    strictAllowlist,
+    allowedUsers,
+    defaultChatTarget,
+    hasSecret: Boolean(secret || existing?.hasSecret),
+    createdAt: existing?.createdAt || nowIso,
+    updatedAt: nowIso,
+  };
+
+  return { ok: errors.length === 0, errors, config, secret };
+}
+
+// ---------------------------------------------------------------------------
+// 核心 Worker 服务
+// ---------------------------------------------------------------------------
+
+export class WeComBotService {
+  #secrets = new Map();
+
+  constructor(deps = {}) {
+    this.orca = deps.orca;
+    this.WebSocketImpl = deps.WebSocketImpl ?? Http1WebSocket;
+    this.now = deps.now ?? (() => Date.now());
+    this.runCli = deps.runCli ?? null;
+    this.qrApi = deps.qrApi ?? { createQrSession, queryQrSession };
+    this.mcpSourcePath = deps.mcpSourcePath ?? path.join(__dirname, '..', 'mcp', 'notify-mcp.mjs');
+
+    this.streamSafeWindowMs = deps.streamSafeWindowMs ?? STREAM_SAFE_WINDOW_MS;
+    this.waitSliceSec = deps.waitSliceSec ?? 60;
+    this.streamPollMs = deps.streamPollMs ?? 2200;
+    this.streamPushGapMs = deps.streamPushGapMs ?? 1100;
+    this.followUpIntervalMs = deps.followUpIntervalMs ?? FOLLOWUP_INTERVAL_MS;
+    this.followUpWatchWindowMs = deps.followUpWatchWindowMs ?? FOLLOWUP_WATCH_WINDOW_MS;
+    this.followUpStableMs = deps.followUpStableMs ?? FOLLOWUP_STABLE_MS;
+    this.botCacheTtlMs = deps.botCacheTtlMs ?? 10_000;
+
+    this.timers = {
+      setInterval: deps.timers?.setInterval ?? setInterval,
+      clearInterval: deps.timers?.clearInterval ?? clearInterval,
+      setTimeout: deps.timers?.setTimeout ?? setTimeout,
+      clearTimeout: deps.timers?.clearTimeout ?? clearTimeout,
+    };
+
+    this.logger = new RingLogger({
+      sink: (line) => { try { this.orca?.log?.(line); } catch { /* ignore */ } },
+      getSecrets: () => [...this.#secrets.values()],
+    });
+
+    this.channels = new Map();
+    this.qrSessions = new Map();
+    this.knownBotsCache = { at: 0, bots: [] };
+    this.resolvedPluginKey = '';
+    this.settings = { ...RUNTIME_DEFAULTS };
+    this.settingsSub = null;
+    this.notifyServer = null;
+    this.dispatchTimer = null;
+    this.followUpTimer = null;
+    this.housekeepTimer = null;
+    this.followUpBusy = false;
+    this.stopped = false;
+  }
+
+  // ------------------------------------------------------------------ 生命周期
+
+  async start() {
+    this.settings = normalizeRuntimeSettings(await this.#loadRuntimeSettings());
+    await this.#restoreChannels();
+    await this.#bootNotifyServer();
+    await this.#ensureMcpScript();
+
+    for (const ch of this.channels.values()) {
+      if (ch.config.hasSecret) {
+        this.connectChannel(ch.config.id).catch(() => {});
+      }
+    }
+
+    this.dispatchTimer = this.timers.setInterval(() => {
+      for (const ch of this.channels.values()) {
+        if (ch.queue.pendingCount > 0 && ch.gateway?.isOnline) {
+          this.pumpQueue(ch).catch((e) => this.logger.error(`[${ch.config.name}] 队列调度异常：${describeError(e)}`));
+        }
+      }
+    }, 1000);
+    this.dispatchTimer?.unref?.();
+
+    if (this.followUpIntervalMs > 0) {
+      this.followUpTimer = this.timers.setInterval(() => {
+        this.pollAsyncFollowUps().catch((e) => this.logger.warn(`异步续推巡检异常：${describeError(e)}`));
+      }, this.followUpIntervalMs);
+      this.followUpTimer?.unref?.();
+    }
+
+    this.housekeepTimer = this.timers.setInterval(() => {
+      this.housekeep().catch((e) => this.logger.warn(`定时清理异常：${describeError(e)}`));
+    }, 5000);
+    this.housekeepTimer?.unref?.();
+
+    this.#watchHostSettings();
+    this.logger.info(`WeCom Bot v${PLUGIN_VERSION} 已就绪（通道 ${this.channels.size} 条）`);
+    this.#emitStatusChange();
+  }
+
+  async stop() {
+    this.stopped = true;
+    try { this.settingsSub?.dispose?.(); } catch { /* ignore */ }
+    this.settingsSub = null;
+
+    for (const t of [this.dispatchTimer, this.followUpTimer, this.housekeepTimer]) {
+      if (t) this.timers.clearInterval(t);
+    }
+    this.dispatchTimer = null;
+    this.followUpTimer = null;
+    this.housekeepTimer = null;
+
+    for (const qr of this.qrSessions.values()) {
+      if (qr.timer) this.timers.clearInterval(qr.timer);
+    }
+    this.qrSessions.clear();
+
+    for (const ch of this.channels.values()) {
+      try { ch.gateway?.stop(); } catch { /* ignore */ }
+      ch.gateway = null;
+    }
+
+    if (this.notifyServer) {
+      await this.notifyServer.close().catch(() => {});
+      this.notifyServer = null;
+    }
+    await clearRuntimeDescriptor().catch(() => {});
+    this.logger.info('WeCom Bot 已停止。');
+  }
+
+  async #loadRuntimeSettings() {
+    const merged = { ...RUNTIME_DEFAULTS };
+    const settingsApi = this.orca?.settings;
+    if (settingsApi && typeof settingsApi.get === 'function') {
+      let bulk = null;
+      try { bulk = await settingsApi.get(); } catch { /* ignore */ }
+      for (const key of Object.keys(RUNTIME_DEFAULTS)) {
+        try {
+          let val = await settingsApi.get(key);
+          if (val === undefined && bulk && typeof bulk === 'object') val = bulk[key];
+          if (val !== undefined && val !== null) merged[key] = val;
+        } catch { /* ignore */ }
+      }
+    }
+    return merged;
+  }
+
+  #watchHostSettings() {
+    if (typeof this.orca?.settings?.onDidChange !== 'function') return;
+    try {
+      this.settingsSub = this.orca.settings.onDidChange(() => {
+        this.reloadRuntimeSettings('宿主设置变更').catch(() => {});
+      });
+    } catch { /* ignore */ }
+  }
+
+  async reloadRuntimeSettings(reason = '设置已刷新') {
+    const raw = await this.#loadRuntimeSettings();
+    const badGw = validateGatewayUrl(raw.gatewayUrl);
+    if (badGw) {
+      this.logger.warn(`配置的 gatewayUrl 无效（${badGw}），已回退默认网关。`);
+    }
+    this.settings = normalizeRuntimeSettings(raw);
+    for (const ch of this.channels.values()) {
+      ch.queue.concurrency = this.settings.concurrency;
+    }
+    this.logger.info(`${reason}（并发=${this.settings.concurrency} · 超时=${this.settings.requestTimeoutSec}s）`);
+    this.#emitStatusChange();
+    return { ...this.settings };
+  }
+
+  async #bootNotifyServer() {
+    try {
+      this.notifyServer = await startLoopbackNotifyServer({
+        port: this.settings.notifyPort,
+        onNotify: (body) => this.handleProactiveNotify(body),
+      });
+      await saveRuntimeDescriptor({
+        endpoint: this.notifyServer.endpoint,
+        token: this.notifyServer.token,
+        version: PLUGIN_VERSION,
+      });
+      this.logger.info(`本地主动通知端口已就绪：127.0.0.1:${this.notifyServer.port}`);
+    } catch (err) {
+      this.logger.error(`启动本地主动通知服务失败：${describeError(err)}`);
+    }
+  }
+
+  async #ensureMcpScript() {
+    try {
+      await syncNotifyMcpScript(this.mcpSourcePath);
+    } catch (err) {
+      this.logger.warn(`同步主动通知 MCP 脚本失败：${describeError(err)}`);
+    }
+  }
+
+  // ------------------------------------------------------------------ 通道状态构建与持久化
+
+  #createChannelObject(config, secret = null) {
+    const id = config.id;
+    return {
+      config: { ...config, hasSecret: Boolean(secret || config.hasSecret) },
+      secret: secret || null,
+      gateway: null,
+      lastChatTarget: '',
+      blockedSenders: [],
+      rebootInterruptedChats: [],
+      sessions: new Map(),
+      allocLock: Promise.resolve(),
+      slotLocks: new Map(),
+      dedupe: new MessageDeduplicator({ now: this.now }),
+      queue: new TaskQueue({
+        channelId: id,
+        concurrency: this.settings.concurrency,
+        now: this.now,
+        onPersist: (rows) => this.orca.storage.set(STORE_KEYS.QUEUE_PREFIX + id, clonePlain(rows)).catch(() => {}),
+      }),
+      quotes: new QuoteRegistry({
+        now: this.now,
+        getSecrets: () => [...this.#secrets.values()],
+        onPersist: (rows) => this.orca.storage.set(STORE_KEYS.QUOTES_PREFIX + id, clonePlain(rows)).catch(() => {}),
+      }),
+    };
+  }
+
+  async #restoreChannels() {
+    let savedList = [];
+    try {
+      const raw = await this.orca.storage.get(STORE_KEYS.CHANNELS);
+      if (Array.isArray(raw)) savedList = raw;
+    } catch (err) {
+      this.logger.error(`读取通道配置失败：${describeError(err)}`);
+    }
+
+    for (const item of savedList) {
+      if (!item || typeof item !== 'object' || !item.id) continue;
+      const { config } = normalizeChannelConfig(item, { isNew: false, existing: item });
+      let secret = null;
+      try { secret = await this.orca.secrets.get(STORE_KEYS.SECRET_PREFIX + config.id); } catch { /* ignore */ }
+      if (secret) this.#secrets.set(config.id, secret);
+
+      const ch = this.#createChannelObject(config, secret);
+
+      try {
+        const savedQueue = await this.orca.storage.get(STORE_KEYS.QUEUE_PREFIX + config.id);
+        if (Array.isArray(savedQueue)) {
+          const { resumed, interruptedChats } = ch.queue.restore(savedQueue);
+          ch.rebootInterruptedChats = interruptedChats;
+          if (resumed > 0) this.logger.info(`[${config.name}] 恢复 ${resumed} 条待执行消息。`);
+        }
+      } catch { /* ignore */ }
+
+      try {
+        const savedDedupe = await this.orca.storage.get(STORE_KEYS.DEDUPE_PREFIX + config.id);
+        if (Array.isArray(savedDedupe)) ch.dedupe.restoreRows(savedDedupe);
+      } catch { /* ignore */ }
+
+      try {
+        const savedQuotes = await this.orca.storage.get(STORE_KEYS.QUOTES_PREFIX + config.id);
+        if (Array.isArray(savedQuotes)) ch.quotes.restore(savedQuotes);
+      } catch { /* ignore */ }
+
+      try {
+        const savedSessions = await this.orca.storage.get(STORE_KEYS.SESSIONS_PREFIX + config.id);
+        if (savedSessions && typeof savedSessions === 'object' && !Array.isArray(savedSessions)) {
+          for (const [slot, val] of Object.entries(savedSessions)) {
+            if (!slot || !val || typeof val !== 'object') continue;
+            ch.sessions.set(slot, {
+              sessionId: String(val.sessionId || ''),
+              resetNext: Boolean(val.resetNext),
+              watchUntil: Number.isFinite(Number(val.watchUntil)) ? Number(val.watchUntil) : 0,
+              replyTarget: String(val.replyTarget || (slot !== STATELESS_SLOT ? slot : '')),
+              watermarkSigs: Array.isArray(val.watermarkSigs)
+                ? val.watermarkSigs.filter((x) => typeof x === 'string' && x.length <= 64).slice(-32)
+                : [],
+              pendingDraft: null,
+              updatedAt: String(val.updatedAt || ''),
+            });
+          }
+        }
+      } catch { /* ignore */ }
+
+      try {
+        const lastTarget = await this.orca.storage.get(STORE_KEYS.LAST_TARGET_PREFIX + config.id);
+        if (typeof lastTarget === 'string' && lastTarget) ch.lastChatTarget = lastTarget;
+      } catch { /* ignore */ }
+
+      this.channels.set(config.id, ch);
+    }
+  }
+
+  async #saveChannelsConfig() {
+    const rows = [...this.channels.values()].map((ch) => ch.config);
+    await this.orca.storage.set(STORE_KEYS.CHANNELS, clonePlain(rows));
+  }
+
+  async #saveChannelSessions(ch) {
+    const serialized = {};
+    for (const [slot, sess] of ch.sessions.entries()) {
+      if (!slot || !sess) continue;
+      serialized[slot] = {
+        sessionId: String(sess.sessionId || ''),
+        resetNext: Boolean(sess.resetNext),
+        watchUntil: Number.isFinite(Number(sess.watchUntil)) ? Number(sess.watchUntil) : 0,
+        replyTarget: String(sess.replyTarget || ''),
+        watermarkSigs: Array.isArray(sess.watermarkSigs)
+          ? sess.watermarkSigs.filter((x) => typeof x === 'string' && x.length <= 64).slice(-32)
+          : [],
+        updatedAt: String(sess.updatedAt || new Date(this.now()).toISOString()),
+      };
+    }
+    await this.orca.storage.set(STORE_KEYS.SESSIONS_PREFIX + ch.config.id, clonePlain(serialized)).catch(() => {});
+  }
+
+  async #recordLastTarget(ch, chatTarget) {
+    if (!chatTarget || ch.lastChatTarget === chatTarget) return;
+    ch.lastChatTarget = chatTarget;
+    await this.orca.storage.set(STORE_KEYS.LAST_TARGET_PREFIX + ch.config.id, chatTarget).catch(() => {});
+  }
+
+  // ------------------------------------------------------------------ 网关建连与出站发送
+
+  async connectChannel(channelId) {
+    const ch = this.channels.get(channelId);
+    if (!ch) return { ok: false, error: '通道不存在' };
+
+    if (!ch.secret) {
+      ch.secret = await this.orca.secrets.get(STORE_KEYS.SECRET_PREFIX + channelId).catch(() => null);
+      if (ch.secret) this.#secrets.set(channelId, ch.secret);
+    }
+    if (!ch.secret) {
+      this.logger.error(`[${ch.config.name}] 缺少 Secret，请在通道设置中重新填入。`);
+      return { ok: false, error: '缺少机器人 Secret' };
+    }
+
+    const gwUrl = this.settings.gatewayUrl || DEFAULT_WECOM_GATEWAY;
+    if (!ch.gateway) {
+      ch.gateway = new WeComGatewayClient({
+        channelId: ch.config.id,
+        label: ch.config.name,
+        botId: ch.config.botId,
+        secret: ch.secret,
+        gatewayUrl: gwUrl,
+        WebSocketImpl: this.WebSocketImpl,
+        logger: this.logger,
+        onInbound: (kind, body, headers) => this.onGatewayInbound(ch, kind, body, headers),
+        onStateChange: (state, detail) => {
+          this.#emitStatusChange();
+          if (state === GATEWAY_STATE.AUTH_FAILED) {
+            this.notifyHost(`[${ch.config.name}] 企业微信认证失败`, detail || '请检查 BotID 与 Secret');
+          } else if (state === GATEWAY_STATE.ONLINE) {
+            this.#flushRebootNotices(ch).catch(() => {});
+            this.pumpQueue(ch).catch(() => {});
+          }
+        },
+      });
+    } else {
+      ch.gateway.configure({
+        label: ch.config.name,
+        botId: ch.config.botId,
+        secret: ch.secret,
+        gatewayUrl: gwUrl,
+      });
+    }
+
+    ch.gateway.start();
+    return { ok: true };
+  }
+
+  disconnectChannel(channelId) {
+    const ch = this.channels.get(channelId);
+    if (!ch) return { ok: false, error: '通道不存在' };
+    ch.gateway?.stop();
+    ch.gateway = null;
+    this.#emitStatusChange();
+    return { ok: true };
+  }
+
+  async #flushRebootNotices(ch) {
+    if (!Array.isArray(ch.rebootInterruptedChats) || ch.rebootInterruptedChats.length === 0) return;
+    const targets = [...ch.rebootInterruptedChats];
+    ch.rebootInterruptedChats = [];
+    for (const target of targets) {
+      await this.#pushMarkdownToTarget(ch, target, '⚠️ 插件刚完成重载，上一条执行中的任务已中断，请重新发送。');
+    }
+  }
+
+  async #pushMarkdownToTarget(ch, chatTarget, text, { taskTag = '' } = {}) {
+    if (!ch?.gateway?.isOnline) return { ok: false, error: '企业微信通道未连接' };
+    const chatId = bareChatId(chatTarget);
+    if (!chatId) return { ok: false, error: '目标会话无效' };
+    const res = await ch.gateway.pushMarkdown(chatId, text);
+    if (res.ok) {
+      ch.quotes.recordOutbound({ text, chatTarget, taskTag });
+      return { ok: true };
+    }
+    return { ok: false, error: res.error || '发送失败' };
+  }
+
+  async #pushCardToTarget(ch, chatTarget, card, summaryText = '', { taskTag = '' } = {}) {
+    if (!ch?.gateway?.isOnline) return { ok: false, error: '企业微信通道未连接' };
+    const chatId = bareChatId(chatTarget);
+    if (!chatId) return { ok: false, error: '目标会话无效' };
+    const res = await ch.gateway.pushCard(chatId, card);
+    if (res.ok) {
+      const refText = summaryText || card?.sub_title_text || card?.main_title?.title || '';
+      if (refText) ch.quotes.recordOutbound({ text: refText, chatTarget, taskTag });
+      return { ok: true };
+    }
+    return { ok: false, error: res.error || '发送卡片失败' };
+  }
+
+  // ------------------------------------------------------------------ 入站消息路由
+
+  #evaluateSenderPermission(ch, senderId) {
+    const uid = String(senderId ?? '').trim();
+    const allow = Array.isArray(ch.config.allowedUsers) ? ch.config.allowedUsers : [];
+    const strict = ch.config.strictAllowlist !== false;
+
+    if (allow.length === 0) {
+      if (!strict) return { allowed: true };
+      return {
+        allowed: false,
+        reason: 'unconfigured',
+        reply: `🔒 当前机器人启用了白名单保护，尚未添加允许访问的成员。若你是本人，请在桌面端 Orca 打开 Bot「${ch.config.botName}」右上角的 **WeCom Bot** 面板，点击「+ 放行 ${uid || '你的userid'}」即可（你的企微 userid：\`${uid || '未知'}\`）。`,
+      };
+    }
+    if (uid && allow.includes(uid)) return { allowed: true };
+    return {
+      allowed: false,
+      reason: 'denied',
+      reply: `🔒 你不在当前机器人的白名单内（userid：\`${uid || '未知'}\`），可在 Orca Bot「${ch.config.botName}」的 WeCom Bot 面板中放行。`,
+    };
+  }
+
+  async onGatewayInbound(ch, kind, body, headers) {
+    const callbackReqId = String(headers?.req_id ?? headers?.reqId ?? '').trim();
+
+    if (kind === 'event') return;
+
+    const chatTarget = extractChatTarget(body);
+    if (!chatTarget) return;
+
+    const ownership = verifyGroupTargetBot({ chatTarget, body, expectedBotId: ch.config.botId });
+    if (ownership === 'mismatch') return;
+
+    const msgId = String(body?.msgid ?? body?.msg_id ?? '').trim();
+    if (!ch.dedupe.acceptOnce(msgId)) return;
+    await this.orca.storage.set(STORE_KEYS.DEDUPE_PREFIX + ch.config.id, ch.dedupe.exportRows()).catch(() => {});
+
+    const senderId = String(body?.from?.userid ?? body?.userid ?? '').trim();
+    const perm = this.#evaluateSenderPermission(ch, senderId);
+    if (!perm.allowed) {
+      if (senderId) {
+        ch.blockedSenders = [senderId, ...ch.blockedSenders.filter((u) => u !== senderId)].slice(0, 6);
+        this.#emitStatusChange();
+      }
+      this.logger.info(`[${ch.config.name}] 已拦截未授权企微用户 ${maskToken(senderId)}`);
+      await ch.gateway?.replyOnce(callbackReqId, perm.reply);
+      return;
+    }
+
+    await this.#recordLastTarget(ch, chatTarget);
+
+    const msgType = String(body?.msgtype ?? body?.msg_type ?? 'unknown').toLowerCase();
+    if (msgType !== 'text') {
+      await ch.gateway?.replyOnce(callbackReqId, UNSUPPORTED_MSG_HINT);
+      return;
+    }
+
+    const rawText = typeof body?.text?.content === 'string'
+      ? body.text.content
+      : (typeof body?.content === 'string' ? body.content : '');
+    if (!rawText.trim()) {
+      await ch.gateway?.replyOnce(callbackReqId, '消息内容为空，请直接输入你的问题。');
+      return;
+    }
+
+    const slash = parseInboundSlash(rawText);
+    if (slash?.kind === 'reset') {
+      if (ch.config.sessionMode === SESSION_MODES.STATELESS) {
+        await ch.gateway?.replyOnce(callbackReqId, '🧹 当前通道已设为「单次无状态」模式，每条消息都会自动清空上下文独立执行。');
+        return;
+      }
+      ch.sessions.set(chatTarget, {
+        sessionId: '',
+        resetNext: true,
+        watchUntil: 0,
+        replyTarget: chatTarget,
+        watermarkSigs: [],
+        pendingDraft: null,
+        updatedAt: new Date(this.now()).toISOString(),
+      });
+      await this.#saveChannelSessions(ch);
+      this.#emitStatusChange();
+      await ch.gateway?.replyOnce(callbackReqId, '🧹 已为你重置会话，下一条消息将在 Orca Bot 中开启全新的独立对话。');
+      return;
+    }
+
+    if (slash?.kind === 'ps') {
+      const streamId = `ps_${callbackReqId}`;
+      if (callbackReqId) {
+        await ch.gateway?.replyStream(callbackReqId, '⏳ 正在读取本机 Orca Worktree 状态…', { streamId, finish: false });
+      }
+      const queueOverview = {
+        running: [...this.channels.values()].reduce((n, c) => n + c.queue.activeCount, 0),
+        pending: [...this.channels.values()].reduce((n, c) => n + c.queue.pendingCount, 0),
+      };
+      const ps = await inspectWorktreesMarkdown({
+        queueOverview,
+        knownSecrets: [...this.#secrets.values()],
+        ...(this.runCli ? { runCli: this.runCli } : {}),
+      });
+      const done = callbackReqId
+        ? await ch.gateway?.replyStream(callbackReqId, ps.markdown, { streamId, finish: true })
+        : null;
+      if (!done?.ok) {
+        await this.#pushMarkdownToTarget(ch, chatTarget, ps.markdown);
+      }
+      return;
+    }
+
+    let promptText = rawText;
+    let forceStateless = false;
+    if (slash?.kind === 'once') {
+      if (!slash.prompt) {
+        await ch.gateway?.replyOnce(callbackReqId, '用法：`/once <问题或指令>`（在独立单次槽位无状态执行，不影响当前持久对话上下文）');
+        return;
+      }
+      promptText = slash.prompt;
+      forceStateless = true;
+    }
+
+    const quoted = ch.quotes.matchInboundQuote(body, chatTarget);
+    const senderName = String(body?.from?.name ?? body?.from?.alias ?? senderId ?? '').trim();
+    const { task, ahead } = ch.queue.enqueue({
+      text: promptText,
+      chatTarget,
+      chatKind: chatKindOf(chatTarget),
+      senderId,
+      senderName,
+      msgId,
+      callbackReqId,
+      quoted,
+      stateless: forceStateless,
+    });
+
+    if (callbackReqId) {
+      await ch.gateway?.replyStream(callbackReqId, formatQueueReceipt(ahead), {
+        streamId: task.streamId,
+        finish: false,
+      });
+    }
+
+    this.#emitStatusChange();
+    this.pumpQueue(ch).catch((err) => this.logger.error(`[${ch.config.name}] 队列启动失败：${describeError(err)}`));
+  }
+
+  // ------------------------------------------------------------------ 本机 CLI 派发与流式回传
+
+  #withAllocLock(ch, fn) {
+    const p = (ch.allocLock || Promise.resolve()).then(fn, fn);
+    ch.allocLock = p.catch(() => {});
+    return p;
+  }
+
+  #withSlotLock(ch, slotKey, fn) {
+    const prev = ch.slotLocks.get(slotKey) || Promise.resolve();
+    const next = prev.then(fn, fn);
+    const wrapped = next.catch(() => {}).finally(() => {
+      if (ch.slotLocks.get(slotKey) === wrapped) ch.slotLocks.delete(slotKey);
+    });
+    ch.slotLocks.set(slotKey, wrapped);
+    return next;
+  }
+
+  async pumpQueue(ch) {
+    if (this.stopped || !ch.gateway?.isOnline) return;
+    ch.queue.concurrency = this.settings.concurrency;
+    const runnable = ch.queue.takeRunnable();
+    for (const task of runnable) {
+      this.executeTask(ch, task.id).catch((err) => {
+        this.logger.error(`[${ch.config.name}] 执行任务异常：${describeError(err)}`);
+        this.finalizeTask(ch, task.id, `⚠️ 执行异常：${describeError(err)}`);
+      });
+    }
+  }
+
+  async executeTask(ch, taskId) {
+    const task = ch.queue.find(taskId);
+    if (!task || task.status !== 'pending') return;
+    ch.queue.markRunning(taskId);
+    this.#emitStatusChange();
+
+    const stateless = Boolean(task.stateless) || ch.config.sessionMode === SESSION_MODES.STATELESS;
+    const slotKey = stateless ? STATELESS_SLOT : task.chatTarget;
+    const slotLabel = stateless
+      ? '单次任务'
+      : (task.chatKind === 'group' ? task.chatTarget : (task.senderName || task.senderId || task.chatTarget));
+
+    return this.#withSlotLock(ch, slotKey, async () => {
+      if (!ch.queue.find(taskId)) return;
+
+      const existing = ch.sessions.get(slotKey);
+      let boundSessionId = (!existing?.resetNext && existing?.sessionId) ? existing.sessionId : '';
+
+      if (!boundSessionId) {
+        const allocated = await this.#withAllocLock(ch, async () => {
+          const cur = ch.sessions.get(slotKey);
+          if (!cur?.resetNext && cur?.sessionId) return { ok: true, sessionId: cur.sessionId };
+          const occupiedIds = [];
+          for (const [k, v] of ch.sessions.entries()) {
+            if (k !== slotKey && v?.sessionId) occupiedIds.push(v.sessionId);
+          }
+          const preferHome = !stateless && !cur?.resetNext && occupiedIds.length === 0;
+          const res = await allocateBotSession({
+            botName: ch.config.botName,
+            slotLabel,
+            occupiedIds,
+            preferHomeChat: preferHome,
+            forceFresh: stateless || Boolean(cur?.resetNext),
+            ...(this.runCli ? { runCli: this.runCli } : {}),
+          });
+          if (res.ok && res.sessionId) {
+            ch.sessions.set(slotKey, {
+              sessionId: res.sessionId,
+              resetNext: false,
+              watchUntil: 0,
+              replyTarget: task.chatTarget,
+              watermarkSigs: [],
+              pendingDraft: null,
+              updatedAt: new Date(this.now()).toISOString(),
+            });
+            await this.#saveChannelSessions(ch);
+            this.#emitStatusChange();
+          }
+          return res;
+        });
+
+        if (!allocated.ok) {
+          if (ch.queue.find(taskId)) {
+            await this.finalizeTask(ch, taskId, `❌ 无法连接本机 Orca Bot「${ch.config.botName}」：${scrubSecrets(allocated.error)}`);
+          }
+          return;
+        }
+        boundSessionId = allocated.sessionId;
+      }
+
+      const occupiedIds = [];
+      for (const [k, v] of ch.sessions.entries()) {
+        if (k !== slotKey && v?.sessionId) occupiedIds.push(v.sessionId);
+      }
+
+      let lastStreamSentAt = 0;
+      this.logger.info(`[${ch.config.name}] 派发 → Bot「${ch.config.botName}」（${boundSessionId} · ${task.chatTarget}${stateless ? ' · 单次无状态' : ''}）`);
+
+      const turn = await runBotTurn({
+        botName: ch.config.botName,
+        slotLabel,
+        text: task.text,
+        quoted: task.quoted,
+        sessionId: boundSessionId,
+        occupiedIds,
+        preferHomeChat: !stateless && occupiedIds.length === 0,
+        stateless,
+        timeoutSec: this.settings.requestTimeoutSec,
+        waitSliceSec: this.waitSliceSec,
+        streamPollMs: this.streamPollMs,
+        onHeartbeat: () => ch.queue.touch(taskId),
+        onStreamDelta: async (deltaText) => {
+          const liveTask = ch.queue.find(taskId);
+          if (!liveTask || !liveTask.streamOpen || !liveTask.callbackReqId || !ch.gateway?.isOnline) return;
+          ch.queue.touch(taskId);
+          const nowTs = this.now();
+          if (this.streamPushGapMs > 0 && lastStreamSentAt > 0 && (nowTs - lastStreamSentAt) < this.streamPushGapMs) {
+            return;
+          }
+          if ((nowTs - liveTask.createdAt) > this.streamSafeWindowMs) {
+            liveTask.streamOpen = false;
+            return;
+          }
+          const trimmed = String(deltaText ?? '').trim();
+          if (!trimmed || Buffer.byteLength(trimmed, 'utf8') > WECOM_STREAM_BYTE_LIMIT) return;
+          lastStreamSentAt = nowTs;
+          const sr = await ch.gateway.replyStream(liveTask.callbackReqId, trimmed, {
+            streamId: liveTask.streamId,
+            finish: false,
+          });
+          if (!sr.ok) liveTask.streamOpen = false;
+        },
+        ...(this.runCli ? { runCli: this.runCli } : {}),
+      });
+
+      if (!ch.queue.find(taskId)) return;
+
+      const effectiveSession = turn.sessionId || boundSessionId;
+      if (turn.ok) {
+        ch.sessions.set(slotKey, {
+          sessionId: effectiveSession,
+          resetNext: false,
+          watchUntil: this.now() + this.followUpWatchWindowMs,
+          replyTarget: task.chatTarget,
+          watermarkSigs: Array.isArray(turn.watermarkSigs) ? turn.watermarkSigs : [],
+          pendingDraft: null,
+          updatedAt: new Date(this.now()).toISOString(),
+        });
+        await this.#saveChannelSessions(ch);
+        await this.finalizeTask(ch, taskId, turn.answer);
+      } else {
+        if (turn.sessionId && turn.sessionId !== boundSessionId) {
+          const prev = ch.sessions.get(slotKey) || {};
+          ch.sessions.set(slotKey, {
+            ...prev,
+            sessionId: turn.sessionId,
+            resetNext: false,
+            updatedAt: new Date(this.now()).toISOString(),
+          });
+          await this.#saveChannelSessions(ch);
+        }
+        await this.finalizeTask(ch, taskId, `❌ 处理未完成：${scrubSecrets(turn.error || '执行失败')}`);
+      }
+    });
+  }
+
+  async finalizeTask(ch, taskId, replyText) {
+    const task = ch.queue.find(taskId);
+    if (!task) return;
+    const text = String(replyText ?? '').trim();
+    if (text) {
+      await this.#deliverTaskReply(ch, task, text);
+    }
+    ch.queue.complete(taskId);
+    this.#emitStatusChange();
+    this.pumpQueue(ch).catch(() => {});
+  }
+
+  async #deliverTaskReply(ch, task, content) {
+    const ageMs = Math.max(0, this.now() - Number(task.createdAt || 0));
+    const fitsStream = Buffer.byteLength(content, 'utf8') <= WECOM_STREAM_BYTE_LIMIT;
+    const canStream = Boolean(task.streamOpen && task.callbackReqId && ch.gateway?.isOnline);
+
+    if (canStream && ageMs <= this.streamSafeWindowMs && fitsStream) {
+      const sr = await ch.gateway.replyStream(task.callbackReqId, content, {
+        streamId: task.streamId,
+        finish: true,
+      });
+      task.streamOpen = false;
+      if (sr.ok) {
+        ch.quotes.recordOutbound({ text: content, chatTarget: task.chatTarget });
+        return;
+      }
+    } else if (canStream && ageMs <= STREAM_CLOSE_HINT_MAX_MS) {
+      task.streamOpen = false;
+      const tip = !fitsStream
+        ? '✅ 回复内容较长，已自动转为分段消息发送：'
+        : '✅ 任务已完成，完整回复如下：';
+      await ch.gateway.replyStream(task.callbackReqId, tip, {
+        streamId: task.streamId,
+        finish: true,
+      }).catch(() => {});
+    }
+
+    task.streamOpen = false;
+    const pushed = await this.#pushMarkdownToTarget(ch, task.chatTarget, content);
+    if (!pushed.ok) {
+      this.logger.warn(`[${ch.config.name}] 发送回复失败：${scrubSecrets(pushed.error || '')}`);
+    }
+  }
+
+  // ------------------------------------------------------------------ 异步子 Worker 后续回复接力推送
+
+  async pollAsyncFollowUps() {
+    if (this.stopped || this.followUpBusy) return;
+    this.followUpBusy = true;
+    try {
+      for (const ch of this.channels.values()) {
+        if (this.stopped || !ch.gateway?.isOnline) continue;
+        await this.#pollChannelFollowUps(ch);
+      }
+    } finally {
+      this.followUpBusy = false;
+    }
+  }
+
+  async #pollChannelFollowUps(ch) {
+    for (const [slotKey, sess] of [...ch.sessions.entries()]) {
+      if (this.stopped || !ch.gateway?.isOnline) break;
+      if (!sess?.sessionId || sess.resetNext) continue;
+      if (Number(sess.watchUntil || 0) <= this.now()) continue;
+      const dest = sess.replyTarget || (slotKey !== STATELESS_SLOT ? slotKey : '');
+      if (!dest) continue;
+      if (ch.slotLocks.has(slotKey)) continue;
+
+      await this.#withSlotLock(ch, slotKey, async () => {
+        const cur = ch.sessions.get(slotKey);
+        if (!cur?.sessionId || cur.resetNext || !ch.gateway?.isOnline) return;
+        if (Number(cur.watchUntil || 0) <= this.now()) return;
+
+        const res = await detectAsyncFollowUp({
+          sessionId: cur.sessionId,
+          watermarkSigs: cur.watermarkSigs || [],
+          pendingDraft: cur.pendingDraft || null,
+          minStableMs: this.followUpStableMs,
+          now: this.now(),
+          ...(this.runCli ? { runCli: this.runCli } : {}),
+        });
+
+        if (res.status === 'error') {
+          if (res.closed) {
+            cur.watchUntil = 0;
+            cur.pendingDraft = null;
+            await this.#saveChannelSessions(ch);
+          }
+          return;
+        }
+        if (res.status === 'baseline') {
+          cur.watermarkSigs = res.watermarkSigs || [];
+          cur.pendingDraft = null;
+          await this.#saveChannelSessions(ch);
+          return;
+        }
+        if (res.status === 'idle') {
+          cur.pendingDraft = null;
+          return;
+        }
+        if (res.status === 'working' || res.status === 'stabilizing') {
+          cur.pendingDraft = { text: res.draftText, since: res.since };
+          return;
+        }
+        if (res.status === 'ready' && res.text) {
+          const target = cur.replyTarget || (slotKey !== STATELESS_SLOT ? slotKey : '');
+          const sent = await this.#pushMarkdownToTarget(ch, target, res.text);
+          if (sent.ok) {
+            cur.watermarkSigs = res.watermarkSigs || [];
+            cur.pendingDraft = null;
+            cur.watchUntil = this.now() + this.followUpWatchWindowMs;
+            cur.updatedAt = new Date(this.now()).toISOString();
+            await this.#saveChannelSessions(ch);
+            this.logger.info(`[${ch.config.name}] 已自动续推异步后续结论 → ${target}（${res.text.length} 字）`);
+          }
+        }
+      });
+    }
+  }
+
+  // ------------------------------------------------------------------ 可选主动推送（POST /notify）
+
+  async handleProactiveNotify({ markdown, card, bot_name, channel_id, chat_target, chat_key, task_tag } = {}) {
+    const hasMd = typeof markdown === 'string' && markdown.trim().length > 0;
+    const hasCard = Boolean(card && typeof card === 'object');
+    if (!hasMd && !hasCard) {
+      return { ok: false, status: 400, error: 'markdown 或 card 至少需要提供一项' };
+    }
+
+    let ch = null;
+    const cid = String(channel_id ?? '').trim();
+    const bname = String(bot_name ?? '').trim().toLowerCase();
+    if (cid) {
+      ch = this.channels.get(cid) || null;
+    } else if (bname) {
+      for (const item of this.channels.values()) {
+        if (item.config.botName.toLowerCase() === bname || item.config.name.toLowerCase() === bname) {
+          if (item.gateway?.isOnline) { ch = item; break; }
+          if (!ch) ch = item;
+        }
+      }
+    } else {
+      for (const item of this.channels.values()) {
+        if (item.gateway?.isOnline) { ch = item; break; }
+      }
+      if (!ch && this.channels.size === 1) ch = [...this.channels.values()][0];
+    }
+
+    if (!ch) return { ok: false, status: 404, error: '未找到匹配的企业微信通道' };
+    if (!ch.gateway?.isOnline) return { ok: false, status: 503, error: `通道「${ch.config.name}」当前未在线` };
+
+    const target = normalizeChatTarget(chat_target ?? chat_key)
+      || ch.config.defaultChatTarget
+      || ch.lastChatTarget
+      || '';
+    if (!target) {
+      return {
+        ok: false,
+        status: 400,
+        error: `通道「${ch.config.name}」尚无最近活跃会话，也未配置默认推送目标 defaultChatTarget`,
+      };
+    }
+
+    const tag = String(task_tag ?? '').trim();
+    const sent = hasCard
+      ? await this.#pushCardToTarget(ch, target, card, hasMd ? markdown.trim() : '', { taskTag: tag })
+      : await this.#pushMarkdownToTarget(ch, target, markdown.trim(), { taskTag: tag });
+    if (!sent.ok) {
+      return { ok: false, status: 502, error: scrubSecrets(sent.error || '发送失败') };
+    }
+    this.logger.info(`[${ch.config.name}] 主动通知已送达 ${target}${tag ? `（${tag}）` : ''}`);
+    return { ok: true, data: { channelId: ch.config.id, chatTarget: target } };
+  }
+
+  // ------------------------------------------------------------------ 定时巡检与聚焦识别
+
+  async housekeep() {
+    const budgetMs = this.settings.requestTimeoutSec * 1000;
+    for (const ch of this.channels.values()) {
+      for (const expired of ch.queue.expiredTasks(budgetMs)) {
+        this.logger.warn(`[${ch.config.name}] 任务超时（${this.settings.requestTimeoutSec}s）：${expired.id}`);
+        await this.finalizeTask(ch, expired.id, '⏱️ 执行超时，请稍后重试或发送 `/ps` 查看状态。');
+      }
+      ch.dedupe.prune();
+    }
+    this.#cleanupExpiredQr();
+  }
+
+  #cleanupExpiredQr() {
+    const nowTs = this.now();
+    for (const [scode, qr] of this.qrSessions.entries()) {
+      if (qr.status === 'success' && qr.succeededAt && (nowTs - qr.succeededAt) > QR_CREDENTIAL_HOLD_MS) {
+        if (qr.timer) this.timers.clearInterval(qr.timer);
+        qr.secret = '';
+        this.qrSessions.delete(scode);
+      }
+    }
+  }
+
+  async #loadKnownBots({ force = false } = {}) {
+    const nowTs = this.now();
+    if (!force && this.knownBotsCache.at > 0 && (nowTs - this.knownBotsCache.at) < this.botCacheTtlMs) {
+      return this.knownBotsCache.bots;
+    }
+    try {
+      const res = await listOrcaBots({ ...(this.runCli ? { runCli: this.runCli } : {}) });
+      if (res.ok) {
+        this.knownBotsCache = { at: nowTs, bots: res.bots };
+        return res.bots;
+      }
+    } catch { /* ignore */ }
+    return this.knownBotsCache.bots;
+  }
+
+  async #readActiveWorkspace(panelHint = null) {
+    if (panelHint && typeof panelHint === 'object') return panelHint;
+    try {
+      if (typeof this.orca?.workspace?.readContext === 'function') {
+        const ctx = await this.orca.workspace.readContext();
+        if (ctx && typeof ctx === 'object') return ctx;
+      }
+    } catch { /* fallback to host.call */ }
+    try {
+      if (typeof this.orca?.host?.call === 'function') {
+        const ctx = await this.orca.host.call('workspace.readContext', {});
+        if (ctx && typeof ctx === 'object' && ('displayName' in ctx || 'branch' in ctx)) return ctx;
+      }
+    } catch { /* workspace:read not approved yet */ }
+    return null;
+  }
+
+  async queryFocus(panelHint = null) {
+    const [ws, bots] = await Promise.all([
+      this.#readActiveWorkspace(panelHint),
+      this.#loadKnownBots(),
+    ]);
+    const configuredBots = [...new Set([...this.channels.values()].map((c) => c.config.botName).filter(Boolean))];
+    const focus = resolveFocusedTarget(ws, bots, configuredBots);
+    const knownBotNames = [...new Set([...bots.map((b) => b.name), ...configuredBots].filter(Boolean))];
+    return { focus, knownBotNames };
+  }
+
+  #suggestChannelName(botName) {
+    const base = String(botName ?? '').trim() || '企微机器人';
+    const used = new Set([...this.channels.values()].map((c) => c.config.name));
+    if (!used.has(base)) return base;
+    for (let n = 2; n <= 99; n++) {
+      const candidate = `${base} #${n}`;
+      if (!used.has(candidate)) return candidate;
+    }
+    return base;
+  }
+
+  // ------------------------------------------------------------------ 扫码流程
+
+  async beginQr() {
+    let created;
+    try {
+      created = await this.qrApi.createQrSession({});
+    } catch (err) {
+      return { ok: false, error: `请求企业微信二维码失败：${describeError(err)}` };
+    }
+    if (!created.ok) return created;
+
+    let svg;
+    try {
+      svg = renderQrSvg(created.authUrl);
+    } catch (err) {
+      return { ok: false, error: `本地生成二维码失败：${describeError(err)}` };
+    }
+
+    this.abortQr();
+    const session = {
+      scode: created.scode,
+      svg,
+      startedAt: this.now(),
+      succeededAt: 0,
+      status: 'waiting',
+      message: '请使用手机企业微信扫码并确认创建…',
+      botId: '',
+      botIdMasked: '',
+      secret: '',
+      busy: false,
+      timer: null,
+    };
+    session.timer = this.timers.setInterval(() => {
+      this.stepQr(created.scode).catch(() => {});
+    }, QR_POLL_MS);
+    session.timer?.unref?.();
+    this.qrSessions.set(created.scode, session);
+    return this.#formatQrView(session);
+  }
+
+  async stepQr(scode) {
+    const sess = this.qrSessions.get(scode);
+    if (!sess || sess.busy) return;
+    if ((this.now() - sess.startedAt) > QR_EXPIRE_MS) {
+      if (sess.timer) this.timers.clearInterval(sess.timer);
+      this.qrSessions.delete(scode);
+      return;
+    }
+    sess.busy = true;
+    try {
+      const res = await this.qrApi.queryQrSession(scode, {});
+      if (res.kind === 'success') {
+        sess.status = 'success';
+        sess.message = '扫码已确认，正在自动绑定并启动长连接…';
+        sess.botId = res.botId;
+        sess.botIdMasked = maskToken(res.botId);
+        sess.secret = res.secret;
+        sess.succeededAt = this.now();
+        if (sess.timer) this.timers.clearInterval(sess.timer);
+        sess.timer = null;
+      } else if (res.kind === 'scanned') {
+        sess.status = 'scanned';
+        sess.message = '手机已扫码，请在企业微信点击确认…';
+      } else if (res.kind === 'waiting') {
+        sess.status = 'waiting';
+        sess.message = '等待手机企业微信扫码…';
+      } else {
+        sess.status = res.kind;
+        sess.message = res.error || '二维码已失效，请重新扫码。';
+        if (sess.timer) this.timers.clearInterval(sess.timer);
+        this.qrSessions.delete(scode);
+      }
+    } catch (err) {
+      sess.message = `正在重试查询扫码结果：${describeError(err)}`;
+    } finally {
+      sess.busy = false;
+    }
+  }
+
+  getQrStatus(scode) {
+    this.#cleanupExpiredQr();
+    const sess = this.qrSessions.get(String(scode ?? ''));
+    if (!sess) return { ok: false, error: '二维码已过期或已取消，请重新点击扫码即连。' };
+    return this.#formatQrView(sess);
+  }
+
+  abortQr(scode = '') {
+    const keys = scode ? [String(scode)] : [...this.qrSessions.keys()];
+    for (const k of keys) {
+      const s = this.qrSessions.get(k);
+      if (!s) continue;
+      if (s.timer) this.timers.clearInterval(s.timer);
+      s.secret = '';
+      this.qrSessions.delete(k);
+    }
+  }
+
+  consumeQrCredential(scode) {
+    this.#cleanupExpiredQr();
+    const sess = this.qrSessions.get(String(scode ?? ''));
+    if (!sess || sess.status !== 'success' || !sess.secret) return null;
+    return { botId: sess.botId, secret: sess.secret };
+  }
+
+  #formatQrView(sess) {
+    const deadline = sess.status === 'success' && sess.succeededAt
+      ? (sess.succeededAt + QR_CREDENTIAL_HOLD_MS)
+      : (sess.startedAt + QR_EXPIRE_MS);
+    return {
+      ok: true,
+      scode: sess.scode,
+      svg: sess.svg,
+      status: sess.status,
+      message: sess.message,
+      remainSec: Math.max(0, Math.round((deadline - this.now()) / 1000)),
+      botIdMasked: sess.botIdMasked,
+    };
+  }
+
+  // ------------------------------------------------------------------ 通道增删改与白名单原子操作
+
+  async createChannelFromPanel(input = {}) {
+    const payload = { ...input };
+    const panelWs = payload.workspace ?? null;
+    delete payload.workspace;
+
+    if (!String(payload.botName ?? '').trim()) {
+      const { focus, knownBotNames } = await this.queryFocus(panelWs);
+      if (focus.kind === 'bot' && focus.botName) {
+        payload.botName = focus.botName;
+      } else if (knownBotNames.length === 1) {
+        payload.botName = knownBotNames[0];
+      }
+    }
+
+    if (!String(payload.name ?? '').trim() && String(payload.botName ?? '').trim()) {
+      payload.name = this.#suggestChannelName(payload.botName);
+    }
+
+    if (payload.scode) {
+      const cred = this.consumeQrCredential(payload.scode);
+      if (!cred) return { ok: false, errors: ['扫码凭证已过期，请重新点击扫码即连。'] };
+      payload.botId = cred.botId;
+      payload.secret = cred.secret;
+    }
+
+    const res = await this.createChannel(payload);
+    if (res.ok && payload.scode) this.abortQr(payload.scode);
+    return res;
+  }
+
+  async createChannel(input = {}) {
+    const { ok, errors, config, secret } = normalizeChannelConfig(input, { isNew: true });
+    if (!ok) return { ok: false, errors };
+
+    if ([...this.channels.values()].some((c) => c.config.botId === config.botId)) {
+      return { ok: false, errors: ['该企业微信机器人（同一 BotID）已绑定在现有通道中，不可重复建立长连接。'] };
+    }
+
+    await this.orca.secrets.set(STORE_KEYS.SECRET_PREFIX + config.id, secret);
+    this.#secrets.set(config.id, secret);
+    const ch = this.#createChannelObject(config, secret);
+    this.channels.set(config.id, ch);
+    this.knownBotsCache.at = 0;
+    await this.#saveChannelsConfig();
+
+    this.logger.info(`[${config.name}] 已创建企微通道 → Orca Bot「${config.botName}」（BotID ${maskToken(config.botId)}）`);
+    this.#emitStatusChange();
+    await this.connectChannel(config.id);
+    return { ok: true, id: config.id };
+  }
+
+  async updateChannel(input = {}) {
+    const ch = this.channels.get(input?.id);
+    if (!ch) return { ok: false, errors: ['通道不存在'] };
+
+    const prevBotId = ch.config.botId;
+    const { ok, errors, config, secret } = normalizeChannelConfig(input, {
+      isNew: false,
+      existing: ch.config,
+    });
+    if (!ok) return { ok: false, errors };
+
+    if ([...this.channels.values()].some((o) => o.config.id !== config.id && o.config.botId === config.botId)) {
+      return { ok: false, errors: ['另一个通道已经在使用相同的企业微信 BotID。'] };
+    }
+
+    if (secret) {
+      await this.orca.secrets.set(STORE_KEYS.SECRET_PREFIX + config.id, secret);
+      ch.secret = secret;
+      this.#secrets.set(config.id, secret);
+    }
+
+    ch.config = config;
+    const allowSet = new Set(config.allowedUsers);
+    ch.blockedSenders = ch.blockedSenders.filter((u) => !allowSet.has(u));
+    this.knownBotsCache.at = 0;
+    await this.#saveChannelsConfig();
+
+    if (ch.gateway) {
+      ch.gateway.configure({
+        label: config.name,
+        botId: config.botId,
+        secret: ch.secret,
+        gatewayUrl: this.settings.gatewayUrl || DEFAULT_WECOM_GATEWAY,
+      });
+    }
+
+    const credRotated = Boolean(secret) || prevBotId !== config.botId;
+    if (credRotated || !ch.gateway) {
+      await this.connectChannel(config.id);
+    }
+    this.#emitStatusChange();
+    return { ok: true, id: config.id };
+  }
+
+  async allowChannelUser(channelId, userId) {
+    const ch = this.channels.get(channelId);
+    if (!ch) return { ok: false, errors: ['通道不存在'] };
+    const nextUsers = parseUserList([...ch.config.allowedUsers, ...parseUserList(userId)]);
+    return this.updateChannel({ id: channelId, allowedUsers: nextUsers });
+  }
+
+  async revokeChannelUser(channelId, userId) {
+    const ch = this.channels.get(channelId);
+    if (!ch) return { ok: false, errors: ['通道不存在'] };
+    const drop = new Set(parseUserList(userId));
+    const nextUsers = ch.config.allowedUsers.filter((u) => !drop.has(u));
+    return this.updateChannel({ id: channelId, allowedUsers: nextUsers });
+  }
+
+  async removeChannel(channelId) {
+    const ch = this.channels.get(channelId);
+    if (!ch) return { ok: false, errors: ['通道不存在'] };
+    try { ch.gateway?.stop(); } catch { /* ignore */ }
+    await Promise.all([
+      this.orca.secrets.delete(STORE_KEYS.SECRET_PREFIX + channelId).catch(() => {}),
+      this.orca.storage.delete(STORE_KEYS.QUEUE_PREFIX + channelId).catch(() => {}),
+      this.orca.storage.delete(STORE_KEYS.DEDUPE_PREFIX + channelId).catch(() => {}),
+      this.orca.storage.delete(STORE_KEYS.QUOTES_PREFIX + channelId).catch(() => {}),
+      this.orca.storage.delete(STORE_KEYS.SESSIONS_PREFIX + channelId).catch(() => {}),
+      this.orca.storage.delete(STORE_KEYS.LAST_TARGET_PREFIX + channelId).catch(() => {}),
+    ]);
+    this.#secrets.delete(channelId);
+    this.channels.delete(channelId);
+    await this.#saveChannelsConfig();
+    this.logger.info(`[${ch.config.name}] 已移除通道并销毁本地密钥与会话缓存。`);
+    this.#emitStatusChange();
+    return { ok: true };
+  }
+
+  async verifyChannelBot(channelId) {
+    const ch = this.channels.get(channelId);
+    if (!ch) return { ok: false, error: '通道不存在' };
+    const res = await checkOrcaBotHealth({
+      botName: ch.config.botName,
+      ...(this.runCli ? { runCli: this.runCli } : {}),
+    });
+    const text = res.message || res.error || (res.ok ? '直连检测通过' : '直连检测未通过');
+    this.logger[res.ok ? 'info' : 'warn'](`[${ch.config.name}] ${text}`);
+    return { ok: res.ok, message: text, chatCount: res.chatCount ?? 0 };
+  }
+
+  async clearChannelQueue(channelId) {
+    const ch = this.channels.get(channelId);
+    if (!ch) return { ok: false, error: '通道不存在' };
+    const dropped = ch.queue.clearAll();
+    this.#emitStatusChange();
+    return {
+      ok: true,
+      cleared: dropped.length,
+      message: dropped.length > 0 ? `已清空 ${dropped.length} 条排队/执行中任务` : '队列本来就是空的',
+    };
+  }
+
+  async mountChannelNotifyMcp(channelId) {
+    const ch = this.channels.get(channelId);
+    if (!ch) return { ok: false, error: '通道不存在' };
+    await this.#ensureMcpScript();
+    const res = await mountNotifyMcp({
+      botName: ch.config.botName,
+      mcpScriptPath: installedMcpPath(),
+      ...(this.runCli ? { runCli: this.runCli } : {}),
+    });
+    if (!res.ok) {
+      this.logger.warn(`[${ch.config.name}] 挂载主动通知 MCP 失败：${scrubSecrets(res.error)}`);
+      return { ok: false, error: res.error };
+    }
+    const verb = res.action === 'updated' ? '已刷新' : (res.action === 'already_exists' ? '已就绪' : '已挂载');
+    const message = `${verb}主动通知工具 wecom_notify（Bot「${res.botName}」可在定时任务中主动向企微推送消息）`;
+    this.logger.info(`[${ch.config.name}] ${message}`);
+    return { ok: true, action: res.action, message };
+  }
+
+
+  // ------------------------------------------------------------------ 面板快照与 RPC 分发
+
+  async buildSnapshot(panelWs = null) {
+    const { focus, knownBotNames } = await this.queryFocus(panelWs);
+    const channelViews = [];
+
+    for (const ch of this.channels.values()) {
+      const gw = ch.gateway?.snapshot() ?? {
+        state: GATEWAY_STATE.OFFLINE,
+        stateLabel: gatewayStateLabel(GATEWAY_STATE.OFFLINE),
+        detail: '',
+        onlineAt: 0,
+        lastActiveAt: 0,
+      };
+      const persistentSessions = [...ch.sessions.entries()]
+        .filter(([slot, s]) => slot !== STATELESS_SLOT && Boolean(s?.sessionId))
+        .length;
+      const allowSet = new Set(ch.config.allowedUsers);
+      const pendingBlocked = ch.blockedSenders.filter((u) => !allowSet.has(u));
+
+      channelViews.push({
+        id: ch.config.id,
+        name: ch.config.name,
+        botName: ch.config.botName,
+        botIdMasked: maskToken(ch.config.botId),
+        sessionMode: ch.config.sessionMode,
+        sessionCount: persistentSessions,
+        strictAllowlist: ch.config.strictAllowlist !== false,
+        allowedUsers: [...ch.config.allowedUsers],
+        defaultChatTarget: ch.config.defaultChatTarget || '',
+        lastChatTarget: ch.lastChatTarget || '',
+        blockedSenders: pendingBlocked,
+        state: gw.state,
+        stateLabel: gw.stateLabel,
+        detail: gw.detail,
+        pendingTasks: ch.queue.pendingCount,
+        runningTasks: ch.queue.activeCount,
+        lastActiveText: gw.lastActiveAt ? formatTimeHMS(gw.lastActiveAt) : '—',
+      });
+    }
+
+    const onlineCount = channelViews.filter((c) => c.state === GATEWAY_STATE.ONLINE).length;
+    return {
+      version: PLUGIN_VERSION,
+      focus,
+      knownBotNames,
+      onlineCount,
+      totalCount: channelViews.length,
+      channels: channelViews,
+      notifyPort: this.notifyServer?.port ?? null,
+      mcpScriptPath: (() => { try { return installedMcpPath(); } catch { return ''; } })(),
+      settings: { ...this.settings },
+      logs: this.logger.recent(50),
+    };
+  }
+
+  async dispatchPanelRpc(method, input = {}) {
+    switch (method) {
+      case 'wecom-bot.snapshot':
+        return clonePlain(await this.buildSnapshot(input?.workspace ?? null));
+      case 'wecom-bot.focus':
+        return clonePlain(await this.queryFocus(input?.workspace ?? null));
+      case 'wecom-bot.logs':
+        return { logs: this.logger.recent(50) };
+      case 'wecom-bot.qr.begin':
+        return clonePlain(await this.beginQr());
+      case 'wecom-bot.qr.status':
+        return clonePlain(this.getQrStatus(input?.scode));
+      case 'wecom-bot.qr.abort':
+        this.abortQr(input?.scode);
+        return { ok: true };
+      case 'wecom-bot.channel.create':
+        return clonePlain(await this.createChannelFromPanel(input));
+      case 'wecom-bot.channel.update':
+        return clonePlain(await this.updateChannel(input));
+      case 'wecom-bot.channel.allowUser':
+        return clonePlain(await this.allowChannelUser(input?.id, input?.userId));
+      case 'wecom-bot.channel.revokeUser':
+        return clonePlain(await this.revokeChannelUser(input?.id, input?.userId));
+      case 'wecom-bot.channel.remove':
+        return clonePlain(await this.removeChannel(input?.id));
+      case 'wecom-bot.channel.connect':
+        return clonePlain(await this.connectChannel(input?.id));
+      case 'wecom-bot.channel.disconnect':
+        return clonePlain(this.disconnectChannel(input?.id));
+      case 'wecom-bot.channel.verify':
+        return clonePlain(await this.verifyChannelBot(input?.id));
+      case 'wecom-bot.channel.clearQueue':
+        return clonePlain(await this.clearChannelQueue(input?.id));
+      case 'wecom-bot.channel.mountMcp':
+        return clonePlain(await this.mountChannelNotifyMcp(input?.id));
+      case 'wecom-bot.runtime.reloadGateway': {
+        const settings = await this.reloadRuntimeSettings('重连企业微信网关');
+        let count = 0;
+        for (const ch of this.channels.values()) {
+          if (!ch.config.hasSecret && !ch.secret) continue;
+          this.disconnectChannel(ch.config.id);
+          await this.connectChannel(ch.config.id).catch(() => {});
+          count += 1;
+        }
+        return { ok: true, reconnected: count, gatewayUrl: settings.gatewayUrl || DEFAULT_WECOM_GATEWAY };
+      }
+      default:
+        throw new Error(`未知的面板请求：${method}`);
+    }
+  }
+
+  #emitStatusChange() {
+    const total = this.channels.size;
+    let online = 0;
+    let hasAuthFailed = false;
+    let hasConnecting = false;
+    const details = [];
+    for (const ch of this.channels.values()) {
+      const snap = ch.gateway?.snapshot();
+      const st = snap?.state || GATEWAY_STATE.OFFLINE;
+      const label = snap?.stateLabel || gatewayStateLabel(st);
+      if (st === GATEWAY_STATE.ONLINE) online += 1;
+      else if (st === GATEWAY_STATE.AUTH_FAILED) hasAuthFailed = true;
+      else if (st === GATEWAY_STATE.CONNECTING || st === GATEWAY_STATE.RECONNECTING) hasConnecting = true;
+      details.push(`${ch.config.name}（${label}）`);
+    }
+    try {
+      this.orca?.panels?.post?.('wecom-bot.changed', { online, total });
+    } catch { /* ignore */ }
+
+    let statusPayload;
+    if (this.settings.showStatusBar === false) {
+      statusPayload = { id: 'wecom-bot-status', visible: false };
+    } else if (total === 0) {
+      statusPayload = {
+        id: 'wecom-bot-status',
+        visible: true,
+        text: 'WeCom',
+        tone: 'neutral',
+        tooltip: 'WeCom Bot（尚未绑定机器人）｜点击打开右侧配置面板',
+      };
+    } else {
+      let text;
+      let tone;
+      if (online === total) {
+        text = `WeCom ${online}/${total}`;
+        tone = 'success';
+      } else if (hasAuthFailed) {
+        text = 'WeCom 认证异常';
+        tone = 'danger';
+      } else if (online > 0 || hasConnecting) {
+        text = online > 0 ? `WeCom ${online}/${total}` : 'WeCom 连接中';
+        tone = 'warning';
+      } else {
+        text = 'WeCom 已断开';
+        tone = 'neutral';
+      }
+      const tooltip = `WeCom Bot（${online}/${total} 在线）：${details.join('、')}｜点击打开右侧配置面板`;
+      statusPayload = { id: 'wecom-bot-status', visible: true, text, tone, tooltip };
+    }
+    try {
+      const p = this.orca?.host?.call?.('statusBar.update', statusPayload);
+      if (p && typeof p.catch === 'function') p.catch(() => {});
+    } catch { /* ignore */ }
+  }
+
+  async openSidebarPanel() {
+    const hintKey = String(this.orca?.pluginId ?? this.orca?.pluginKey ?? '').trim();
+    const cachedKey = (hintKey && hintKey.includes('.')) ? hintKey : this.resolvedPluginKey;
+    const res = await openPluginPanel({
+      pluginKey: cachedKey,
+      pluginId: 'wecom-bot',
+      panelId: 'main',
+      pluginRoot: path.resolve(__dirname, '..'),
+      ...(this.runCli ? { runCli: this.runCli } : {}),
+    });
+    if (res.pluginKey) this.resolvedPluginKey = res.pluginKey;
+    if (!res.ok) {
+      this.notifyHost('请先选择一个 Bot 或工作区', 'Orca 仅在左侧选中某个 Bot 或工作区时展示右侧插件面板；选中后点击即可展开。');
+    }
+    return res;
+  }
+
+  notifyHost(title, body) {
+    try {
+      const p = this.orca?.host?.call?.('notifications.show', {
+        title: title ? `WeCom Bot · ${title}` : 'WeCom Bot',
+        body: scrubSecrets(body, [...this.#secrets.values()]),
+      });
+      if (p && typeof p.catch === 'function') p.catch(() => {});
+    } catch { /* ignore */ }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Orca 插件入口导出
+// ---------------------------------------------------------------------------
+
+let ACTIVE_SERVICE = null;
+
+export default async function activate(orca) {
+  const service = new WeComBotService({ orca });
+  ACTIVE_SERVICE = service;
+
+  const rpcMethods = [
+    'wecom-bot.snapshot',
+    'wecom-bot.focus',
+    'wecom-bot.logs',
+    'wecom-bot.qr.begin',
+    'wecom-bot.qr.status',
+    'wecom-bot.qr.abort',
+    'wecom-bot.channel.create',
+    'wecom-bot.channel.update',
+    'wecom-bot.channel.allowUser',
+    'wecom-bot.channel.revokeUser',
+    'wecom-bot.channel.remove',
+    'wecom-bot.channel.connect',
+    'wecom-bot.channel.disconnect',
+    'wecom-bot.channel.verify',
+    'wecom-bot.channel.clearQueue',
+    'wecom-bot.channel.mountMcp',
+    'wecom-bot.runtime.reloadGateway',
+  ];
+
+  for (const method of rpcMethods) {
+    orca.panels.handle(method, async (input) => service.dispatchPanelRpc(method, input ?? {}));
+  }
+
+  try {
+    orca.commands.register('wecom-bot.openPanel', async () => service.openSidebarPanel());
+    orca.commands.register('wecom-bot.reconnect', async () => {
+      const ids = [...service.channels.keys()];
+      for (const id of ids) {
+        service.disconnectChannel(id);
+        await service.connectChannel(id).catch(() => {});
+      }
+      const msg = ids.length > 0 ? `已触发重连 ${ids.length} 个企业微信机器人` : '当前尚未绑定任何企业微信机器人';
+      service.notifyHost('重连企业微信', msg);
+      return msg;
+    });
+    orca.commands.register('wecom-bot.disconnect', async () => {
+      const ids = [...service.channels.keys()];
+      for (const id of ids) service.disconnectChannel(id);
+      const msg = ids.length > 0 ? `已断开 ${ids.length} 个企业微信机器人` : '当前尚未绑定任何企业微信机器人';
+      service.notifyHost('已断开连接', msg);
+      return msg;
+    });
+  } catch (err) {
+    service.logger.warn(`注册命令异常：${describeError(err)}`);
+  }
+
+  try {
+    await service.start();
+  } catch (err) {
+    service.logger.error(`WeCom Bot 启动异常：${describeError(err)}`);
+  }
+  return service;
+}
+
+export function deactivate() {
+  const svc = ACTIVE_SERVICE;
+  ACTIVE_SERVICE = null;
+  if (svc) svc.stop().catch(() => {});
+}

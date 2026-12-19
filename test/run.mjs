@@ -1,0 +1,909 @@
+#!/usr/bin/env node
+// WeCom Bot (orca-wecom-bot) 离线全链路自动化测试套件（零公网请求，沙箱化临时运行目录）。
+
+import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { PassThrough } from 'node:stream';
+import { fileURLToPath } from 'node:url';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const PLUGIN_ROOT = path.resolve(__dirname, '..');
+
+const TMP_HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'orca-wecom-bot-test-'));
+process.env.ORCA_WECOM_BOT_HOME = TMP_HOME;
+delete process.env.ORCA_WECOM_BOT_RUNTIME;
+
+import {
+  RingLogger, chunkMarkdown, clampInt, digest24, maskToken,
+  normalizeChatTarget, parseUserList, scrubSecrets,
+} from '../src/sanitize.mjs';
+import {
+  buildQrMatrix, createQrSession, interpretQrPollPayload,
+  platformCode, queryQrSession, renderQrSvg,
+} from '../src/qr-svg.mjs';
+import {
+  GATEWAY_STATE, Http1WebSocket, WeComGatewayClient,
+  computeSecWebSocketAccept, decodeWireFrames, encodeClientFrame,
+} from '../src/wecom-ws.mjs';
+import {
+  buildNotifyHttpHandler, installedMcpPath, saveRuntimeDescriptor,
+  syncNotifyMcpScript, verifyLoopbackEndpoint,
+} from '../src/notify-server.mjs';
+import {
+  NOTIFY_MCP_NAME, buildCleanChildEnv, isAppImageMainBinary,
+  isAppImageRootPath, locateOrcaCli, mountNotifyMcp, resolveFocusedTarget,
+} from '../src/orca-bridge.mjs';
+import {
+  STORE_KEYS, WeComBotService,
+} from '../src/worker.mjs';
+import {
+  invokeLocalNotify, startStdioMcpServer,
+} from '../mcp/notify-mcp.mjs';
+import {
+  FakeWebSocket, createFakeOrcaHost, decodeIsoQrMatrix, flushAsync, makeEndpoint,
+} from './helpers.mjs';
+
+let passed = 0;
+let failed = 0;
+
+async function test(title, fn) {
+  try {
+    await fn();
+    passed += 1;
+    console.log(`  ✓ ${title}`);
+  } catch (err) {
+    failed += 1;
+    console.error(`  ✗ ${title}`);
+    console.error(`    ${err?.stack || err}`);
+  }
+}
+
+function check(cond, msg) {
+  assert.ok(cond, msg);
+  passed += 1;
+}
+
+// ===========================================================================
+// 1. 基础脱敏、分片与日志环形缓冲
+// ===========================================================================
+
+console.log('\n[1/7] sanitize.mjs 脱敏与 Markdown 分片');
+
+await test('maskToken / scrubSecrets / parseUserList / chunkMarkdown 准确安全', () => {
+  check(maskToken('bot_1234567890') === 'bot_…890', '长 token 掩码');
+  check(maskToken('abc') === 'ab…', '短 token 掩码');
+
+  const secret = 'sec_TopSecretKey998877';
+  const line = `错误：连接失败 secret=${secret}，重试 ${secret}`;
+  check(!scrubSecrets(line, [secret]).includes(secret), '日志完全擦除真实 Secret');
+
+  assert.deepEqual(
+    parseUserList('alice, bob\ncharlie;alice  david'),
+    ['alice', 'bob', 'charlie', 'david'],
+  );
+  check(normalizeChatTarget('alex') === 'single:alex', '裸 userid 归一为 single:userid');
+  check(normalizeChatTarget('group:wr_123') === 'group:wr_123', '群聊前缀保留');
+  check(clampInt('99999', 60, 14400, 900) === 14400, '整数范围钳制');
+  check(digest24('hello').length === 24, 'SHA-256 截断指纹长度 24');
+
+  const longMd = Array.from({ length: 120 }, (_, i) => `第 ${i + 1} 段：这是一段包含中文字符的长文本内容，用于测试换行边界切分。`).join('\n\n');
+  const parts = chunkMarkdown(longMd, { maxChars: 600, maxChunks: 12 });
+  check(parts.length > 5, '超长 Markdown 自动多段切分');
+  for (const p of parts) {
+    check(p.length <= 620, '分片严格遵守字符预算且带分段序号');
+  }
+
+  const sinkLines = [];
+  const logger = new RingLogger({
+    capacity: 3,
+    sink: (l) => sinkLines.push(l),
+    getSecrets: () => [secret],
+  });
+  logger.info(`启动成功 key=${secret}`);
+  logger.warn('w1');
+  logger.error('e1');
+  logger.info('i2');
+  check(logger.recent().length === 3, '环形日志容量上限');
+  check(!sinkLines[0].includes(secret), 'sink 输出已脱敏');
+});
+
+// ===========================================================================
+// 2. 纯算法 ISO/IEC 18004 二维码编码器 & 扫码协议解析
+// ===========================================================================
+
+console.log('\n[2/7] qr-svg.mjs 纯算法二维码编码与扫码状态机');
+
+await test('Version 1 / 4 / 7 / 11 (EC-L & EC-M) 矩阵均通过 RS 零伴随式校验并无损还原字节流', () => {
+  const samples = [
+    { text: 'wecom-qr-v1', ecLevel: 'M' },
+    { text: 'wecom-qr-session-alpha-beta-1234567890-payload', ecLevel: 'M' },
+    { text: 'wecom-qr-medium:' + 'x'.repeat(105), ecLevel: 'L' },
+    { text: 'wecom-qr-v7plus:' + 'y'.repeat(155), ecLevel: 'M' },
+    { text: 'wecom-qr-large:' + 'z'.repeat(245), ecLevel: 'M' },
+  ];
+
+  const seenVersions = new Set();
+  for (const sample of samples) {
+    const mat = buildQrMatrix(sample.text, { ecLevel: sample.ecLevel });
+    const decoded = decodeIsoQrMatrix(mat);
+    assert.equal(decoded.text, sample.text, `Version ${decoded.version} 解码内容须 100% 一致`);
+    assert.equal(decoded.level, sample.ecLevel);
+    seenVersions.add(decoded.version);
+  }
+  check(seenVersions.size >= 4, '覆盖短/中/长（含 V7+ BCH(18,6) 版本块）多档二维码版本');
+
+  const svg = renderQrSvg('wecom-qr-svg-render-check');
+  check(svg.startsWith('<svg ') && svg.endsWith('</svg>'), '合法 SVG 根节点');
+  check(svg.includes('fill="#ffffff"') && svg.includes('fill="#0f172a"'), '深浅主题显式前景与白底填充色');
+});
+
+await test('扫码创建与轮询协议状态映射准确', async () => {
+  assert.equal(platformCode('darwin'), 1);
+  assert.equal(platformCode('win32'), 2);
+  assert.equal(platformCode('linux'), 3);
+
+  const mockAuthPayload = 'wecom-auth-qr-payload-sc_001';
+  const created = await createQrSession({
+    platform: 'darwin',
+    fetchImpl: async (url) => {
+      check(url.includes('plat=1'), '携带平台标识');
+      return {
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify({
+          data: { scode: 'sc_001', auth_url: mockAuthPayload },
+        }),
+      };
+    },
+  });
+  assert.equal(created.ok, true);
+  assert.equal(created.scode, 'sc_001');
+  assert.equal(created.authUrl, mockAuthPayload);
+
+  assert.equal(interpretQrPollPayload({ data: { status: 'waiting' } }).kind, 'waiting');
+  assert.equal(interpretQrPollPayload({ data: { status: 'scanned' } }).kind, 'scanned');
+  assert.equal(interpretQrPollPayload({ data: { status: 'expired' } }).kind, 'expired');
+  assert.equal(interpretQrPollPayload({ data: { status: 'cancelled' } }).kind, 'cancelled');
+
+  const okPoll = await queryQrSession('sc_001', {
+    fetchImpl: async () => ({
+      ok: true,
+      status: 200,
+      text: async () => JSON.stringify({
+        data: { status: 'success', bot_info: { botid: 'aib_1001', secret: 'sec_9001' } },
+      }),
+    }),
+  });
+  assert.equal(okPoll.kind, 'success');
+  assert.equal(okPoll.botId, 'aib_1001');
+  assert.equal(okPoll.secret, 'sec_9001');
+});
+
+// ===========================================================================
+// 3. 原生 WHATWG WebSocket 长连接客户端（wecom-ws.mjs）
+// ===========================================================================
+
+console.log('\n[3/7] wecom-ws.mjs 锁定 ALPN http/1.1 的 RFC 6455 长连接客户端');
+
+await test('RFC 6455 握手签名、7/16 位掩码帧编解码、半包拼接与默认 Http1WebSocket 绑定（防止 Undici h2 导致 1006）', () => {
+  // RFC 6455 §4.2.2 官方标准测试向量
+  assert.equal(
+    computeSecWebSocketAccept('dGhlIHNhbXBsZSBub25jZQ=='),
+    's3pPLMBiTxaQ9kYGzzhZRbK+xOo=',
+  );
+
+  // 短帧（< 126 字节）与 16 位扩展长度帧（>= 126 字节）往返编解码 + TCP 半包残余保留
+  const shortBuf = Buffer.from('{"cmd":"ping"}', 'utf8');
+  const medBuf = Buffer.from('企业微信长连接帧内容-'.repeat(40), 'utf8');
+  const f1 = encodeClientFrame(0x1, shortBuf);
+  const f2 = encodeClientFrame(0x1, medBuf);
+  check((f1[1] & 0x80) !== 0 && (f2[1] & 0x80) !== 0, '客户端出站帧必须设置 MASK 位');
+
+  const combined = Buffer.concat([f1, f2.subarray(0, 19)]);
+  const step1 = decodeWireFrames(combined);
+  assert.equal(step1.frames.length, 1);
+  assert.equal(step1.frames[0].payload.toString('utf8'), shortBuf.toString('utf8'));
+  assert.equal(step1.rest.length, 19);
+
+  const step2 = decodeWireFrames(Buffer.concat([step1.rest, f2.subarray(19)]));
+  assert.equal(step2.frames.length, 1);
+  assert.equal(step2.frames[0].payload.toString('utf8'), medBuf.toString('utf8'));
+  assert.equal(step2.rest.length, 0);
+
+  // 确保 WeComBotService 与 WeComGatewayClient 默认均使用 Http1WebSocket 而非 globalThis.WebSocket
+  const defaultSvc = new WeComBotService({ orca: createFakeOrcaHost() });
+  assert.equal(defaultSvc.WebSocketImpl, Http1WebSocket);
+  const defaultGw = new WeComGatewayClient({ channelId: 'c0', botId: 'b0', secret: 's0' });
+  assert.equal(defaultGw.WebSocketImpl, Http1WebSocket);
+});
+
+await test('aibot_subscribe 握手、二进制帧解码、ping/pong、20KB 流式保护与 auth_failed 熔断', async () => {
+  FakeWebSocket.instances = [];
+  FakeWebSocket.autoAuthReject = false;
+
+  const states = [];
+  const inbounds = [];
+  const gwEndpoint = makeEndpoint('wss', '127.0.0.1:19443');
+  const client = new WeComGatewayClient({
+    channelId: 'ch_1',
+    label: 'Coordinator',
+    botId: 'aib_ws_1',
+    secret: 'sec_ws_1',
+    gatewayUrl: gwEndpoint,
+    WebSocketImpl: FakeWebSocket,
+    pingIntervalMs: 0,
+    onStateChange: (st) => states.push(st),
+    onInbound: (kind, body, headers) => inbounds.push({ kind, body, headers }),
+  });
+
+  client.start();
+  await flushAsync();
+  check(client.isOnline, '握手成功后进入 ONLINE 状态');
+  check(states.includes(GATEWAY_STATE.CONNECTING) && states.includes(GATEWAY_STATE.ONLINE), '状态机流转完整');
+
+  const sock = FakeWebSocket.instances[0];
+  assert.equal(sock.url, gwEndpoint);
+
+  sock.emitServerFrame({ cmd: 'ping', headers: { req_id: 'srv_ping_1' } }, { asBinary: true });
+  sock.emitServerFrame({
+    cmd: 'aibot_msg_callback',
+    headers: { req_id: 'cb_1' },
+    body: { msgid: 'm1', chattype: 'single', from: { userid: 'alex' }, msgtype: 'text', text: { content: '你好' } },
+  }, { asBinary: true });
+  await flushAsync();
+
+  check(sock.sentFrames.some((f) => f.cmd === 'pong' && f.headers?.req_id === 'srv_ping_1'), '自动响应服务端 ping');
+  assert.equal(inbounds.length, 1);
+  assert.equal(inbounds[0].body.text.content, '你好');
+
+  const over20k = '啊'.repeat(7000);
+  const tooBig = await client.replyStream('cb_1', over20k, { finish: true });
+  assert.equal(tooBig.ok, false);
+
+  const multiPush = await client.pushMarkdown('alex', '段落内容 '.repeat(2600));
+  assert.equal(multiPush.ok, true);
+  check(multiPush.chunks >= 2, '超长 Markdown 自动拆分为多个 aibot_send_msg 帧');
+  client.stop();
+
+  const badClient = new WeComGatewayClient({
+    channelId: 'ch_bad',
+    botId: 'aib_bad',
+    secret: 'BAD_SECRET',
+    gatewayUrl: gwEndpoint,
+    WebSocketImpl: FakeWebSocket,
+    pingIntervalMs: 0,
+  });
+  badClient.start();
+  await flushAsync();
+  assert.equal(badClient.state, GATEWAY_STATE.AUTH_FAILED);
+  check(!badClient.detail.includes('BAD_SECRET'), '认证失败详情自动擦除真实 Secret');
+});
+
+// ===========================================================================
+// 4. 跨平台 Orca CLI 寻址与聚焦工作区识别（orca-bridge.mjs）
+// ===========================================================================
+
+console.log('\n[4/7] orca-bridge.mjs 跨平台寻址与聚焦 Bot 识别');
+
+await test('Linux AppImage 挂载路径识别、ELECTRON_RUN_AS_NODE 剥离与聚焦目标解析', async () => {
+  check(isAppImageRootPath('/tmp/.mount_Orca12345'), '识别 AppImage 挂载根');
+  check(isAppImageRootPath('/tmp/.mount_Orca12345/usr/bin'), '识别 AppImage usr/bin');
+  check(isAppImageMainBinary('/tmp/.mount_Orca12345/orca-ide'), '拒绝将 AppImage GUI 主程序误当作 CLI');
+
+  const located = locateOrcaCli({
+    platform: 'linux',
+    execPath: '/tmp/.mount_OrcaAbc/orca-ide',
+    resourcesPath: '/tmp/.mount_OrcaAbc/resources',
+    env: { PATH: '/tmp/.mount_OrcaAbc:/usr/bin', HOME: '/home/dev' },
+    existsSync: (p) => p === '/tmp/.mount_OrcaAbc/resources/bin/orca-ide',
+  });
+  assert.equal(located.command, '/tmp/.mount_OrcaAbc/resources/bin/orca-ide');
+  assert.equal(located.runAsNode, false);
+
+  const cleanEnv = buildCleanChildEnv({
+    PATH: '/tmp/.mount_OrcaAbc:/tmp/.mount_OrcaAbc/usr/bin:/usr/bin',
+    HOME: '/home/dev',
+    ELECTRON_RUN_AS_NODE: '1',
+    NODE_OPTIONS: '--inspect',
+  }, { platform: 'linux', runAsNode: false });
+  check(!cleanEnv.PATH.includes('.mount_OrcaAbc'), '子进程 PATH 已剥离 AppImage 临时挂载目录');
+  check(!('ELECTRON_RUN_AS_NODE' in cleanEnv), '剥离 ELECTRON_RUN_AS_NODE 污染');
+  check(!('NODE_OPTIONS' in cleanEnv), '剥离 NODE_OPTIONS 污染');
+
+  const knownBots = [
+    { id: 'bot_1', name: 'Coordinator', displayName: 'Coordinator', folderBase: 'coordinator-hub', workspaceId: 'ws_coord' },
+    { id: 'bot_2', name: 'PR Reviewer', displayName: 'PR Reviewer', folderBase: 'pr-reviewer', workspaceId: 'ws_pr' },
+  ];
+
+  const fBot = resolveFocusedTarget({ displayName: 'coordinator-hub', branch: '' }, knownBots);
+  assert.equal(fBot.kind, 'bot');
+  assert.equal(fBot.botName, 'Coordinator');
+
+  const fProj = resolveFocusedTarget({ displayName: 'acme-web', branch: 'release' }, knownBots);
+  assert.equal(fProj.kind, 'project');
+  assert.equal(fProj.botName, '');
+
+  const fUnknown = resolveFocusedTarget(null, knownBots);
+  assert.equal(fUnknown.kind, 'unknown');
+
+  const cliCalls = [];
+  const mounted = await mountNotifyMcp({
+    botName: 'Coordinator',
+    mcpScriptPath: '/tmp/orca-wecom-bot/notify-mcp.mjs',
+    nodeBin: '/usr/local/bin/node',
+    runCli: async (args) => {
+      cliCalls.push(args);
+      if (cliCalls.length === 1) {
+        return { ok: false, code: 1, stdout: '', stderr: 'Tool wecom-notify already exists', error: 'conflict' };
+      }
+      return { ok: true, code: 0, stdout: '{}', stderr: '' };
+    },
+  });
+  assert.equal(mounted.ok, true);
+  assert.equal(mounted.action, 'updated');
+  check(cliCalls.some((c) => c[0] === 'bot' && c[1] === 'tools' && c[2] === 'remove' && c[3] === NOTIFY_MCP_NAME), '自动先移除旧同名 MCP 再挂载最新脚本');
+});
+
+// ===========================================================================
+// 5. 全链路 Worker：扫码即连、通道级胶囊白名单、多轮会话、/once、/ps、异步子 Worker 自动续推
+// ===========================================================================
+
+console.log('\n[5/7] worker.mjs 全链路端到端流程与异步子 Worker 自动续推');
+
+await test('零表单扫码即连 + 通道级胶囊白名单隔离 + 持久多轮/流式气泡/多人隔离 + /once + /ps + 子 Worker 第二轮自动续推', async () => {
+  FakeWebSocket.instances = [];
+  FakeWebSocket.autoAuthReject = false;
+
+  let clock = 1_700_000_000_000;
+  const host = createFakeOrcaHost({
+    initialWorkspace: { displayName: 'coordinator-hub', branch: '' },
+  });
+
+  const sessionsDb = new Map([
+    ['sess_home', {
+      state: 'done',
+      messages: [
+        { id: 'm0', role: 'assistant', content: '欢迎回到 Coordinator Home Chat' },
+      ],
+    }],
+  ]);
+  const openedPanels = [];
+  let launchSeq = 0;
+  let reqSeq = 0;
+  let turnBehavior = null;
+
+  const fakeRunCli = async (args) => {
+    if (args[0] === 'bot' && args[1] === 'list') {
+      return {
+        ok: true,
+        code: 0,
+        stdout: JSON.stringify({
+          bots: [
+            { id: 'b1', name: 'Coordinator', path: '/Users/demo/orca/coordinator-hub' },
+            { id: 'b2', name: 'OpsGuard', path: '/Users/demo/orca/ops-guard' },
+          ],
+        }),
+        stderr: '',
+      };
+    }
+    if (args[0] === 'bot' && args[1] === 'chats' && args[2] === '--bot') {
+      const botName = args[3];
+      if (botName === 'Coordinator') {
+        return {
+          ok: true,
+          code: 0,
+          stdout: JSON.stringify({
+            homeChatId: 'sess_home',
+            workspaceSelector: 'path:/Users/demo/orca/coordinator-hub',
+            chats: [{ id: 'sess_home', title: 'Home Chat', isHome: true }],
+          }),
+          stderr: '',
+        };
+      }
+      return {
+        ok: true,
+        code: 0,
+        stdout: JSON.stringify({
+          homeChatId: 'sess_ops_home',
+          workspaceSelector: 'path:/Users/demo/orca/ops-guard',
+          chats: [{ id: 'sess_ops_home', title: 'Home Chat', isHome: true }],
+        }),
+        stderr: '',
+      };
+    }
+    if (args[0] === 'agent' && args[1] === 'launch') {
+      launchSeq += 1;
+      const newId = `sess_tab_${launchSeq}`;
+      sessionsDb.set(newId, { state: 'done', messages: [] });
+      return { ok: true, code: 0, stdout: JSON.stringify({ sessionId: newId }), stderr: '' };
+    }
+    if (args[0] === 'chat' && args[1] === 'rename') {
+      return { ok: true, code: 0, stdout: '{}', stderr: '' };
+    }
+    if (args[0] === 'agent' && args[1] === 'read') {
+      const bare = args[2].replace(/^orca_session_id:/, '');
+      const sess = sessionsDb.get(bare);
+      if (!sess) return { ok: false, code: 1, stdout: '', stderr: 'session not found' };
+      return {
+        ok: true,
+        code: 0,
+        stdout: JSON.stringify({ state: sess.state, messages: sess.messages }),
+        stderr: '',
+      };
+    }
+    if (args[0] === 'agent' && args[1] === 'send') {
+      const bare = args[2].replace(/^orca_session_id:/, '');
+      const text = args[3];
+      const sess = sessionsDb.get(bare);
+      if (!sess) return { ok: false, code: 1, stdout: '', stderr: 'session closed' };
+      reqSeq += 1;
+      const reqId = `req_${reqSeq}`;
+      if (text.trim() === '/clear') {
+        sess.messages = [];
+      } else {
+        sess.messages.push({ id: `u_${reqSeq}`, role: 'user', content: text });
+        if (turnBehavior) {
+          turnBehavior(sess, text, reqId);
+        } else {
+          sess.messages.push({ id: `a_${reqSeq}`, role: 'assistant', content: `回复(${bare})：${text}` });
+        }
+      }
+      return { ok: true, code: 0, stdout: JSON.stringify({ requestId: reqId }), stderr: '' };
+    }
+    if (args[0] === 'agent' && args[1] === 'wait') {
+      return { ok: true, code: 0, stdout: JSON.stringify({ status: 'done' }), stderr: '' };
+    }
+    if (args[0] === 'worktree' && args[1] === 'ps') {
+      return {
+        ok: true,
+        code: 0,
+        stdout: JSON.stringify({
+          totalCount: 1,
+          worktrees: [{ repo: 'orca-wecom-bot', branch: 'main', liveTerminalCount: 1, hasAttachedPty: true, preview: 'All tests green' }],
+        }),
+        stderr: '',
+      };
+    }
+    if (args[0] === 'plugin' && args[1] === 'list') {
+      return { ok: true, code: 0, stdout: JSON.stringify({ plugins: [{ key: 'local.wecom-bot', id: 'wecom-bot', enabled: true }] }), stderr: '' };
+    }
+    if (args[0] === 'plugin' && args[1] === 'open') {
+      openedPanels.push({ key: args[2], panel: args[4] });
+      return { ok: true, code: 0, stdout: '{}', stderr: '' };
+    }
+    if (args[0] === 'bot' && args[1] === 'tools' && args[2] === 'add') {
+      return { ok: true, code: 0, stdout: '{}', stderr: '' };
+    }
+    return { ok: true, code: 0, stdout: '{}', stderr: '' };
+  };
+
+  let qrPollStep = 0;
+  const fakeQrApi = {
+    createQrSession: async () => ({
+      ok: true,
+      scode: 'qr_test_1',
+      authUrl: 'wecom-qr-auth-token-qr_test_1',
+    }),
+    queryQrSession: async () => {
+      qrPollStep += 1;
+      if (qrPollStep === 1) return { kind: 'scanned', status: 'scanned' };
+      return { kind: 'success', status: 'success', botId: 'aib_coord_1', secret: 'sec_coord_secret_1' };
+    },
+  };
+
+  const svc = new WeComBotService({
+    orca: host,
+    WebSocketImpl: FakeWebSocket,
+    now: () => clock,
+    runCli: fakeRunCli,
+    qrApi: fakeQrApi,
+    followUpIntervalMs: 0,
+    streamPollMs: 0,
+  });
+  await svc.start();
+
+  try {
+    check(
+      host._state.hostCalls.some((c) => c.method === 'statusBar.update' && c.payload?.id === 'wecom-bot-status' && c.payload?.visible === true && c.payload?.text === 'WeCom'),
+      '默认开启状态栏入口时显示简洁的 WeCom 快捷入口而非“未连接”',
+    );
+    host.setSetting('showStatusBar', false);
+    await flushAsync(20);
+    check(
+      host._state.hostCalls.some((c) => c.method === 'statusBar.update' && c.payload?.id === 'wecom-bot-status' && c.payload?.visible === false),
+      '关闭 showStatusBar 全局设置后立即隐藏底部状态栏项（visible: false）',
+    );
+    host.setSetting('showStatusBar', true);
+    await flushAsync(20);
+    const qrBegin = await svc.dispatchPanelRpc('wecom-bot.qr.begin', {});
+    assert.equal(qrBegin.ok, true);
+    check(qrBegin.svg.includes('<svg'), '返回本地渲染的 SVG 二维码');
+
+    await svc.stepQr('qr_test_1');
+    assert.equal(svc.getQrStatus('qr_test_1').status, 'scanned');
+    await svc.stepQr('qr_test_1');
+    assert.equal(svc.getQrStatus('qr_test_1').status, 'success');
+
+    const created = await svc.dispatchPanelRpc('wecom-bot.channel.create', { scode: 'qr_test_1' });
+    assert.equal(created.ok, true, `扫码即连应直接成功: ${JSON.stringify(created)}`);
+    await flushAsync();
+
+    let snap = await svc.dispatchPanelRpc('wecom-bot.snapshot', {});
+    assert.equal(snap.focus.kind, 'bot');
+    assert.equal(snap.focus.botName, 'Coordinator');
+    assert.equal(snap.channels.length, 1);
+    assert.equal(snap.channels[0].botName, 'Coordinator');
+    assert.equal(snap.channels[0].name, 'Coordinator');
+    assert.equal(snap.channels[0].state, GATEWAY_STATE.ONLINE);
+    check(
+      host._state.hostCalls.some((c) => c.method === 'statusBar.update' && c.payload?.visible === true && c.payload?.text === 'WeCom 1/1' && c.payload?.tooltip?.includes('Coordinator')),
+      '绑定上线后底部状态栏显示实时在线数并同步更新包含机器人名称的动态 tooltip',
+    );
+    assert.equal(snap.channels[0].strictAllowlist, true);
+
+    const chId = snap.channels[0].id;
+    const sock1 = FakeWebSocket.instances[0];
+
+    sock1.emitServerFrame({
+      cmd: 'aibot_msg_callback',
+      headers: { req_id: 'req_block_1' },
+      body: { msgid: 'msg_1', chattype: 'single', from: { userid: 'alex', name: 'Alex' }, msgtype: 'text', text: { content: '测试白名单' } },
+    });
+    await flushAsync(40);
+
+    snap = await svc.dispatchPanelRpc('wecom-bot.snapshot', {});
+    assert.deepEqual(snap.channels[0].blockedSenders, ['alex']);
+    check(
+      sock1.sentFrames.some((f) => f.cmd === 'aibot_respond_msg' && f.body?.stream?.content?.includes('白名单')),
+      '未授权用户收到礼貌拦截提示',
+    );
+
+    const allowRes = await svc.dispatchPanelRpc('wecom-bot.channel.allowUser', { id: chId, userId: 'alex' });
+    assert.equal(allowRes.ok, true);
+    snap = await svc.dispatchPanelRpc('wecom-bot.snapshot', {});
+    assert.deepEqual(snap.channels[0].allowedUsers, ['alex']);
+    assert.deepEqual(snap.channels[0].blockedSenders, []);
+
+    const ch2Res = await svc.dispatchPanelRpc('wecom-bot.channel.create', {
+      botName: 'OpsGuard',
+      botId: 'aib_ops_2',
+      secret: 'sec_ops_secret_2',
+    });
+    assert.equal(ch2Res.ok, true);
+    await flushAsync();
+    snap = await svc.dispatchPanelRpc('wecom-bot.snapshot', {});
+    const opsView = snap.channels.find((c) => c.id === ch2Res.id);
+    assert.deepEqual(opsView.allowedUsers, [], 'OpsGuard 通道白名单完全独立');
+
+    const ch3Res = await svc.dispatchPanelRpc('wecom-bot.channel.create', {
+      botId: 'aib_coord_extra',
+      secret: 'sec_coord_extra',
+    });
+    assert.equal(ch3Res.ok, true);
+    snap = await svc.dispatchPanelRpc('wecom-bot.snapshot', {});
+    const extraView = snap.channels.find((c) => c.id === ch3Res.id);
+    assert.equal(extraView.name, 'Coordinator #2');
+    await svc.dispatchPanelRpc('wecom-bot.channel.remove', { id: ch3Res.id });
+
+    await svc.dispatchPanelRpc('wecom-bot.channel.allowUser', { id: chId, userId: 'alice' });
+    sock1.emitServerFrame({
+      cmd: 'aibot_msg_callback',
+      headers: { req_id: 'req_alex_1' },
+      body: { msgid: 'msg_2', chattype: 'single', from: { userid: 'alex', name: 'Alex' }, msgtype: 'text', text: { content: '主会话第一问' } },
+    });
+    await flushAsync(60);
+
+    check(
+      sock1.sentFrames.some((f) => f.cmd === 'aibot_respond_msg' && f.headers?.req_id === 'req_alex_1' && f.body?.stream?.finish === false),
+      '先回传 stream finish:false 排队回执气泡',
+    );
+    check(
+      sock1.sentFrames.some((f) => f.cmd === 'aibot_respond_msg' && f.headers?.req_id === 'req_alex_1' && f.body?.stream?.finish === true && f.body?.stream?.content?.includes('回复(sess_home)：主会话第一问')),
+      '原位完结 stream finish:true 回复气泡且命中 Home Chat',
+    );
+
+    sock1.emitServerFrame({
+      cmd: 'aibot_msg_callback',
+      headers: { req_id: 'req_alice_1' },
+      body: { msgid: 'msg_3', chattype: 'single', from: { userid: 'alice', name: 'Alice' }, msgtype: 'text', text: { content: '第二人提问' } },
+    });
+    await flushAsync(60);
+
+    check(
+      sock1.sentFrames.some((f) => f.cmd === 'aibot_respond_msg' && f.headers?.req_id === 'req_alice_1' && f.body?.stream?.finish === true && f.body?.stream?.content?.includes('回复(sess_tab_1)：第二人提问')),
+      '第二位用户自动分配独立会话标签页 sess_tab_1',
+    );
+
+    sock1.emitServerFrame({
+      cmd: 'aibot_msg_callback',
+      headers: { req_id: 'req_once_1' },
+      body: { msgid: 'msg_4', chattype: 'single', from: { userid: 'alex' }, msgtype: 'text', text: { content: '/once 查一下构建号' } },
+    });
+    await flushAsync(60);
+    sock1.emitServerFrame({
+      cmd: 'aibot_msg_callback',
+      headers: { req_id: 'req_once_2' },
+      body: { msgid: 'msg_5', chattype: 'single', from: { userid: 'alex' }, msgtype: 'text', text: { content: '/once 再查一次不带历史' } },
+    });
+    await flushAsync(60);
+
+    const statelessTab = sessionsDb.get('sess_tab_2');
+    check(Boolean(statelessTab), '/once 分配独立无状态槽位');
+    check(statelessTab.messages.filter((m) => m.role === 'user').length === 1, '第二次 /once 自动执行 /clear 清空前次无状态上下文');
+
+    sock1.emitServerFrame({
+      cmd: 'aibot_msg_callback',
+      headers: { req_id: 'req_ps_1' },
+      body: { msgid: 'msg_6', chattype: 'single', from: { userid: 'alex' }, msgtype: 'text', text: { content: '/ps' } },
+    });
+    await flushAsync(60);
+    check(
+      sock1.sentFrames.some((f) => f.headers?.req_id === 'req_ps_1' && f.body?.stream?.finish === true && f.body?.stream?.content?.includes('orca-wecom-bot')),
+      '/ps 返回本机 Worktree 实时状态',
+    );
+
+    const SECRET_REPLY_1 = '我已启动只读 worker 查 acme-web 与 acme-agents 的 release 分支代码，等 worker 回报后给你结论。';
+    const WORKER_FINAL_ANSWER = '我已经从 worker 读到的 release 分支代码证据里确认了结论：当前按会话忙闲决定，空闲时直接复用当前会话。';
+    turnBehavior = (sess) => {
+      sess.messages.push({ id: 'a_turn1', role: 'assistant', content: SECRET_REPLY_1 });
+    };
+
+    sock1.emitServerFrame({
+      cmd: 'aibot_msg_callback',
+      headers: { req_id: 'req_async_1' },
+      body: { msgid: 'msg_7', chattype: 'single', from: { userid: 'alex' }, msgtype: 'text', text: { content: '看一下现在在控制台界面选中模块触发快捷重构任务是不是新开会话了' } },
+    });
+    await flushAsync(60);
+    turnBehavior = null;
+
+    const storedSessionsRaw = JSON.stringify(host._state.storageMap.get(STORE_KEYS.SESSIONS_PREFIX + chId));
+    check(!storedSessionsRaw.includes('控制台') && !storedSessionsRaw.includes('acme-web'), '持久化会话水位线仅存 SHA-256 摘要，零对话明文落盘');
+
+    const homeSess = sessionsDb.get('sess_home');
+    homeSess.state = 'working';
+    homeSess.messages.push(
+      { id: 'u_wakeup', role: 'user', content: '[Subagent Report] acme-web inspection finished' },
+      { id: 'a_turn2', role: 'assistant', content: '我已经从 worker 读到的半截草稿…' },
+    );
+    const pushCountBefore = sock1.sentFrames.filter((f) => f.cmd === 'aibot_send_msg').length;
+    await svc.pollAsyncFollowUps();
+    assert.equal(
+      sock1.sentFrames.filter((f) => f.cmd === 'aibot_send_msg').length,
+      pushCountBefore,
+      '第二轮尚在 working 状态时严禁截断抢跑推送',
+    );
+
+    homeSess.state = 'done';
+    homeSess.messages[homeSess.messages.length - 1].content = WORKER_FINAL_ANSWER;
+    await svc.pollAsyncFollowUps();
+
+    const pushedFollowUp = sock1.sentFrames.find(
+      (f) => f.cmd === 'aibot_send_msg' && f.body?.chatid === 'alex' && f.body?.markdown?.content === WORKER_FINAL_ANSWER,
+    );
+    check(Boolean(pushedFollowUp), '子 Worker 唤醒产出的第二轮完整结论自动续推至企业微信');
+
+    const afterPushCount = sock1.sentFrames.filter((f) => f.cmd === 'aibot_send_msg').length;
+    await svc.pollAsyncFollowUps();
+    assert.equal(sock1.sentFrames.filter((f) => f.cmd === 'aibot_send_msg').length, afterPushCount, '水位推进后零重复推送');
+
+    await svc.dispatchPanelRpc('wecom-bot.channel.revokeUser', { id: chId, userId: 'alice' });
+    snap = await svc.dispatchPanelRpc('wecom-bot.snapshot', {});
+    assert.deepEqual(snap.channels.find((c) => c.id === chId).allowedUsers, ['alex']);
+    const openRes = await svc.openSidebarPanel();
+    assert.equal(openRes.ok, true);
+    assert.deepEqual(openedPanels, [{ key: 'local.wecom-bot', panel: 'main' }], '点击状态栏项调用 orca plugin open 直接展开右侧配置面板');
+  } finally {
+    await svc.stop();
+  }
+});
+
+// ===========================================================================
+// 6. 本地主动通知回环服务、0600 权限与 stdio MCP SSRF 防护
+// ===========================================================================
+
+console.log('\n[6/7] notify-server.mjs & mcp/notify-mcp.mjs 主动推送与安全防护');
+
+await test('127.0.0.1 回环鉴权、0600 runtime.json、stdio JSON-RPC 协议闭环与非回环 SSRF 拦截', async () => {
+  const validLocal = makeEndpoint('http', '127.0.0.1:51234');
+  check(verifyLoopbackEndpoint(validLocal) === validLocal, '合法 127.0.0.1 地址通过');
+  check(verifyLoopbackEndpoint(makeEndpoint('http', '10.0.0.5:8080')) === null, '拒绝局域网 IP');
+  check(verifyLoopbackEndpoint(makeEndpoint('https', 'remote.invalid', '/hook')) === null, '拒绝外部域名');
+  check(verifyLoopbackEndpoint(makeEndpoint('http', '127.0.0.1:51234', '/extra')) === null, '拒绝附带额外路径');
+
+  const token = 'tok_test_notify_256bit_secret';
+  const received = [];
+  const handler = buildNotifyHttpHandler({
+    token,
+    onNotify: async (body) => {
+      received.push(body);
+      return { ok: true, data: { channelId: 'ch_demo', chatTarget: body.chat_target || 'single:alex' } };
+    },
+  });
+
+  const dispatchHttp = (urlStr, init = {}) => new Promise((resolve) => {
+    const u = new URL(urlStr);
+    const req = new EventEmitter();
+    req.method = init.method || 'GET';
+    req.url = u.pathname + u.search;
+    req.headers = Object.fromEntries(
+      Object.entries(init.headers || {}).map(([k, v]) => [k.toLowerCase(), v]),
+    );
+    let status = 200;
+    let rawOut = '';
+    const res = {
+      writeHead(st) { status = st; },
+      end(chunk) {
+        if (chunk) rawOut += String(chunk);
+        resolve({
+          ok: status >= 200 && status < 300,
+          status,
+          json: async () => JSON.parse(rawOut || '{}'),
+        });
+      },
+    };
+    handler(req, res);
+    queueMicrotask(() => {
+      if (init.body) req.emit('data', Buffer.from(String(init.body), 'utf8'));
+      req.emit('end');
+    });
+  });
+
+  const rtFile = await saveRuntimeDescriptor({
+    endpoint: validLocal,
+    token,
+  });
+  if (process.platform !== 'win32') {
+    const mode = fs.statSync(rtFile).mode & 0o777;
+    assert.equal(mode, 0o600, 'runtime.json 权限必须为 0600');
+  }
+
+  const unauth = await dispatchHttp(`${validLocal}/notify`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', authorization: 'Bearer wrong_token' },
+    body: JSON.stringify({ markdown: 'hi' }),
+  });
+  assert.equal(unauth.status, 401);
+
+  const syncRes = await syncNotifyMcpScript(path.join(PLUGIN_ROOT, 'mcp', 'notify-mcp.mjs'));
+  check(fs.existsSync(installedMcpPath()) && syncRes.path === installedMcpPath(), '同步安装 notify-mcp.mjs');
+
+  const inStream = new PassThrough();
+  const outStream = new PassThrough();
+  let stdoutBuf = '';
+  outStream.on('data', (d) => { stdoutBuf += d.toString('utf8'); });
+  const rl = startStdioMcpServer({
+    input: inStream,
+    output: outStream,
+    env: process.env,
+    fetchImpl: dispatchHttp,
+  });
+
+  for (const rpcReq of [
+    { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2024-11-05' } },
+    { jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} },
+    {
+      jsonrpc: '2.0',
+      id: 3,
+      method: 'tools/call',
+      params: {
+        name: 'wecom_notify',
+        arguments: { markdown: '✅ 每日 PR 巡检已完成', chat_target: 'single:alex', task_tag: 'PR-Daily' },
+      },
+    },
+  ]) {
+    inStream.write(`${JSON.stringify(rpcReq)}\n`);
+  }
+  inStream.end();
+  await flushAsync(40);
+  rl.close();
+
+  const responses = stdoutBuf.trim().split('\n').filter(Boolean).map((l) => JSON.parse(l));
+  assert.equal(responses.length, 3);
+  assert.equal(responses[1].result.tools.length, 1);
+  assert.equal(responses[1].result.tools[0].name, 'wecom_notify');
+  assert.equal(responses[2].result.isError, false);
+  assert.equal(received.length, 1);
+  assert.equal(received[0].markdown, '✅ 每日 PR 巡检已完成');
+  assert.equal(received[0].task_tag, 'PR-Daily');
+
+  const tamperedPath = path.join(TMP_HOME, 'tampered-runtime.json');
+  fs.writeFileSync(tamperedPath, JSON.stringify({
+    endpoint: makeEndpoint('http', '10.0.0.5:8080'),
+    token: 'stolen_tok',
+  }));
+  const blockedRes = await invokeLocalNotify(
+    { markdown: '不应发出' },
+    { env: { ...process.env, ORCA_WECOM_BOT_RUNTIME: tamperedPath }, fetchImpl: dispatchHttp },
+  );
+  assert.equal(blockedRes.isError, true);
+  check(blockedRes.content[0].text.includes('安全拦截'), '篡改非回环地址触发本地 SSRF 安全拦截');
+});
+
+// ===========================================================================
+// 7. Orca 社区收录规范、Manifest v2 与 ui/panel.html 编码及 RPC 一致性审计
+// ===========================================================================
+
+console.log('\n[7/7] orca-plugin.json 社区发布规范与 ui/panel.html 安全审计');
+
+await test('清单符合 Orca Manifest v2 规范、无保留 orca- ID 前缀、icon 属于官方内置枚举、面板带 UTF-8 BOM 且 RPC 100% 闭环', () => {
+  const ALLOWED_ORCA_PANEL_ICONS = new Set([
+    'activity', 'bar-chart-3', 'bell', 'blocks', 'book', 'bot', 'bug', 'calendar', 'cloud', 'code',
+    'database', 'file-text', 'flag', 'folder', 'gauge', 'globe', 'hammer', 'layers', 'lightbulb',
+    'package', 'plug', 'puzzle', 'rocket', 'star', 'terminal', 'wrench', 'zap', 'add', 'remove',
+    'delete', 'edit', 'refresh', 'search', 'settings', 'check', 'close', 'info', 'warning', 'error',
+    'open-external', 'copy', 'download', 'upload', 'play', 'pause', 'stop', 'more', 'expand',
+    'collapse', 'next', 'filter', 'branch', 'file', 'agent', 'link',
+  ]);
+  const manifest = JSON.parse(fs.readFileSync(path.join(PLUGIN_ROOT, 'orca-plugin.json'), 'utf8'));
+  assert.equal(manifest.manifestVersion, 2);
+  assert.equal(manifest.id, 'wecom-bot');
+  check(!manifest.id.startsWith('orca-'), 'manifest.id 未使用官方保留的 orca- 前缀');
+  assert.equal(manifest.execution, 'trusted-worker');
+  assert.equal(manifest.license, 'Apache-2.0');
+  for (const panel of manifest.contributes?.panels || []) {
+    if (typeof panel.icon === 'string') {
+      check(ALLOWED_ORCA_PANEL_ICONS.has(panel.icon), `panel.icon "${panel.icon}" 必须属于 Orca Manifest v2 允许的内置图标集合`);
+    }
+  }
+  for (const item of manifest.contributes?.statusBarItems || []) {
+    check(!String(item.text || '').includes('未连接'), 'statusBarItem 初始静态文案不得写死误导性的“未连接”');
+    assert.equal(item.text, 'WeCom', 'statusBarItem 静态文字应为简洁的 WeCom，避免回退显示 id');
+    assert.equal(item.command, 'wecom-bot.openPanel', '点击 statusBarItem 应触发打开右侧配置面板命令');
+    if (typeof item.icon === 'string') {
+      check(ALLOWED_ORCA_PANEL_ICONS.has(item.icon), `statusBarItem.icon "${item.icon}" 必须属于 Orca Manifest v2 允许的内置图标集合`);
+    }
+  }
+  const workerText = fs.readFileSync(path.join(PLUGIN_ROOT, manifest.main), 'utf8');
+  const manifestCmdIds = (manifest.contributes?.commands || []).map((c) => c.id).sort();
+  const workerCmdIds = [...workerText.matchAll(/orca\.commands\.register\(\s*['"]([^'"]+)['"]/g)].map((m) => m[1]).sort();
+  assert.deepEqual(workerCmdIds, manifestCmdIds, 'Worker 注册的命令必须与 orca-plugin.json contributes.commands 严格一一对应');
+  check(fs.existsSync(path.join(PLUGIN_ROOT, 'LICENSE')), '根目录具备 LICENSE 文件');
+  check(fs.existsSync(path.join(PLUGIN_ROOT, 'README.md')), '根目录具备 README.md 文件');
+
+  const panelPath = path.join(PLUGIN_ROOT, manifest.contributes.panels[0].entry);
+  const panelText = fs.readFileSync(panelPath, 'utf8');
+  assert.equal(panelText.charCodeAt(0), 0xFEFF, 'ui/panel.html 首字节必须带 UTF-8 BOM (0xFEFF) 防止 file:// 沙箱中文乱码');
+  check(!/\bfetch\s*\(/.test(panelText), '沙箱面板 HTML 零直接网络 fetch 调用');
+  check(!panelText.includes('绑定的 Orca Bot 名称'), '已彻底移除多余的「绑定的 Orca Bot 名称」表单项');
+  check(!panelText.includes('全局白名单'), '已彻底移除全局白名单，改为通道级独立胶囊白名单');
+  check(!panelText.includes('ORCA_WEBHOOK_URL'), '零 Webhook 残留');
+
+  const rpcCallsInHtml = [...panelText.matchAll(/callRpc\(\s*['"]([^'"]+)['"]/g)].map((m) => m[1]);
+  check(rpcCallsInHtml.length >= 12, '提取到面板全部 RPC 调用点');
+
+  const validRpcs = new Set([
+    'wecom-bot.snapshot',
+    'wecom-bot.focus',
+    'wecom-bot.logs',
+    'wecom-bot.qr.begin',
+    'wecom-bot.qr.status',
+    'wecom-bot.qr.abort',
+    'wecom-bot.channel.create',
+    'wecom-bot.channel.update',
+    'wecom-bot.channel.allowUser',
+    'wecom-bot.channel.revokeUser',
+    'wecom-bot.channel.remove',
+    'wecom-bot.channel.connect',
+    'wecom-bot.channel.disconnect',
+    'wecom-bot.channel.verify',
+    'wecom-bot.channel.clearQueue',
+    'wecom-bot.channel.mountMcp',
+    'wecom-bot.runtime.reloadGateway',
+  ]);
+  for (const rpcName of rpcCallsInHtml) {
+    check(validRpcs.has(rpcName), `面板调用的 RPC ${rpcName} 必须在 Worker 中有对应处理器`);
+  }
+});
+
+try { fs.rmSync(TMP_HOME, { recursive: true, force: true }); } catch { /* ignore */ }
+
+console.log('\n========================================');
+console.log(`测试完成：通过 ${passed} 项断言，失败 ${failed} 项`);
+console.log('========================================\n');
+
+if (failed > 0) {
+  process.exit(1);
+}

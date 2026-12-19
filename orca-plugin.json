@@ -1,0 +1,109 @@
+{
+  "$schema": "https://raw.githubusercontent.com/stablyai/orca/main/docs/schemas/plugins/orca-plugin.v2.schema.json",
+  "manifestVersion": 2,
+  "id": "wecom-bot",
+  "name": "WeCom Bot",
+  "version": "0.1.0",
+  "description": "通过本机 Orca CLI 将每个 Orca Bot 原生直连到企业微信（WeCom）智能机器人：在任意 Bot 页面一键扫码即连，独立维护各自成员白名单，支持持久多轮对话、子 Worker 异步回报自动续推、单次无状态执行、企微原位流式气泡与可选主动通知",
+  "license": "Apache-2.0",
+  "execution": "trusted-worker",
+  "main": "src/worker.mjs",
+  "engines": {
+    "orca": ">=1.4.248"
+  },
+  "contributes": {
+    "panels": [
+      {
+        "id": "main",
+        "title": "WeCom Bot",
+        "icon": "bot",
+        "entry": "ui/panel.html"
+      }
+    ],
+    "commands": [
+      {
+        "id": "wecom-bot.openPanel",
+        "title": "WeCom Bot: 打开配置面板"
+      },
+      {
+        "id": "wecom-bot.reconnect",
+        "title": "WeCom Bot: 重连所有机器人"
+      },
+      {
+        "id": "wecom-bot.disconnect",
+        "title": "WeCom Bot: 断开所有机器人"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "wecom-bot-status",
+        "text": "WeCom",
+        "icon": "bot",
+        "tone": "neutral",
+        "tooltip": "WeCom Bot：点击打开右侧配置面板",
+        "command": "wecom-bot.openPanel"
+      }
+    ],
+    "settings": [
+      {
+        "key": "gatewayUrl",
+        "title": "企业微信长连接网关",
+        "description": "私有化部署企业的长连接网关地址（须以 ws:// 或 wss:// 开头）；留空使用官方默认 wss://openws.work.weixin.qq.com。",
+        "type": "string",
+        "default": "",
+        "placeholder": "wss://openws.work.weixin.qq.com"
+      },
+      {
+        "key": "requestTimeoutSec",
+        "title": "单轮执行超时（秒）",
+        "description": "本机 Orca Bot 单轮响应的最大等待时间（默认 900 秒，生成中会持续续期心跳）。",
+        "type": "integer",
+        "default": 900,
+        "minimum": 60,
+        "maximum": 14400
+      },
+      {
+        "key": "concurrency",
+        "title": "单通道最大并行数",
+        "description": "单个企业微信机器人同时可并行派发的会话数（同一单聊或群聊内部恒串行防串台）。",
+        "type": "integer",
+        "default": 1,
+        "minimum": 1,
+        "maximum": 5
+      },
+      {
+        "key": "notifyPort",
+        "title": "本地主动通知端口",
+        "description": "供可选主动推送工具 wecom_notify 使用的 127.0.0.1 回环端口，0 表示系统自动分配。",
+        "type": "integer",
+        "default": 0,
+        "minimum": 0,
+        "maximum": 65535
+      },
+      {
+        "key": "showStatusBar",
+        "title": "显示底部状态栏入口",
+        "description": "在窗口底部状态栏显示 WeCom 在线状态与面板快捷入口（关闭后将在桌面端隐藏该状态栏项，后台企微长连接仍正常保持）。",
+        "type": "boolean",
+        "default": true
+      }
+    ]
+  },
+  "capabilities": [
+    {
+      "kind": "workspace:read"
+    },
+    {
+      "kind": "storage:own"
+    },
+    {
+      "kind": "secrets:own"
+    },
+    {
+      "kind": "settings:own"
+    },
+    {
+      "kind": "notifications:show"
+    }
+  ]
+}
