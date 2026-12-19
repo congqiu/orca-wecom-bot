@@ -202,9 +202,43 @@
 
   .allow-panel {
     margin-top: 9px;
-    padding: 8px 10px;
+    padding: 7px 10px;
     border-radius: 7px;
     background: var(--subtle);
+  }
+  .allow-head {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .allow-toggle {
+    flex: 1;
+    min-width: 0;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    cursor: pointer;
+    user-select: none;
+  }
+  .allow-toggle:hover .allow-title {
+    color: var(--fg);
+  }
+  .allow-caret {
+    font-size: 10px;
+    color: var(--fg-muted);
+    width: 10px;
+    flex-shrink: 0;
+  }
+  .allow-title {
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--fg-muted);
+    white-space: nowrap;
+  }
+  .allow-body {
+    margin-top: 7px;
+    padding-top: 7px;
+    border-top: 1px dashed var(--border);
   }
   .blocked-alert {
     display: flex;
@@ -235,7 +269,9 @@
     align-items: center;
     gap: 6px;
     flex-wrap: wrap;
-    margin-top: 6px;
+    max-height: 116px;
+    overflow-y: auto;
+    padding-right: 2px;
   }
   .user-chip {
     display: inline-flex;
@@ -295,11 +331,11 @@
   }
   .user-chip button.rm-btn:hover { color: var(--err); }
   .chip-add {
-    display: inline-flex;
+    display: flex;
     align-items: center;
     gap: 5px;
     width: 100%;
-    margin-top: 2px;
+    margin-top: 6px;
   }
   .chip-add input {
     flex: 1;
@@ -544,6 +580,7 @@
     focusKey: '',
     viewAll: false,
     openSettingsId: null,
+    allowExpanded: {},
     qr: null,
     qrTimer: null,
     qrCreating: false,
@@ -943,6 +980,7 @@
     var val = inp.value.trim();
     if (!val) return;
     inp.value = '';
+    ui.allowExpanded[cid] = true;
     callRpc('wecom-bot.channel.allowUser', { id: cid, userId: val }).then(function (r) {
       if (r && r.ok) {
         notifyToast('已添加白名单');
@@ -995,7 +1033,13 @@
       html += '<div class="small" style="color:var(--warn);margin-top:4px">' + esc(c.detail) + '</div>';
     }
 
-    // 胶囊式成员白名单面板
+    // 折叠式成员访问控制面板（平时单行摘要；首次待放行时默认展开，拦截提醒恒置顶，展开后超长内部滚动）
+    var defaultAllowOpen = Boolean(c.strictAllowlist && allowUsers.length === 0 && blocked.length === 0);
+    var isAllowOpen = Object.prototype.hasOwnProperty.call(ui.allowExpanded, c.id)
+      ? Boolean(ui.allowExpanded[c.id])
+      : defaultAllowOpen;
+    var ownerMark = effectiveOwner ? ' · 👑' : '';
+
     html += '<div class="allow-panel">';
     if (blocked.length > 0) {
       html += '<div class="blocked-alert"><span>拦截到未放行消息：</span>';
@@ -1005,44 +1049,53 @@
       html += '</div>';
     }
 
-    html += '<div class="row">';
-    html += '<span style="font-size:11px;font-weight:600">允许访问的企微成员</span>';
-    if (allowUsers.length > 0) {
-      html += '<span class="badge ok">' + allowUsers.length + ' 人</span>';
-    } else if (c.strictAllowlist) {
-      html += '<span class="badge warn">待放行</span>';
+    html += '<div class="allow-head">';
+    html += '<div class="allow-toggle" data-ch-act="toggle-allow" data-id="' + esc(c.id) + '" title="' + (isAllowOpen ? '点击收起成员列表' : '点击展开管理访问成员与 👑 本人标记') + '">';
+    html += '<span class="allow-caret">' + (isAllowOpen ? '▾' : '▸') + '</span>';
+    html += '<span class="allow-title">允许访问成员</span>';
+    if (!c.strictAllowlist) {
+      html += '<span class="badge">所有人可访问' + ownerMark + '</span>';
+    } else if (allowUsers.length > 0) {
+      html += '<span class="badge ok">' + allowUsers.length + ' 人' + ownerMark + '</span>';
     } else {
-      html += '<span class="badge">所有人可访问</span>';
+      html += '<span class="badge warn">待放行</span>';
     }
-    html += '<span class="spacer"></span>';
-    html += '<label class="switch-inline"><input type="checkbox" data-strict-toggle="1" data-id="' + esc(c.id) + '"' + (c.strictAllowlist ? ' checked' : '') + '> 白名单</label>';
+    html += '</div>';
+    html += '<label class="switch-inline" title="开启后仅放行列表内的企微成员可对话"><input type="checkbox" data-strict-toggle="1" data-id="' + esc(c.id) + '"' + (c.strictAllowlist ? ' checked' : '') + '> 白名单</label>';
     html += '</div>';
 
-    if (c.strictAllowlist && allowUsers.length === 0 && blocked.length === 0) {
-      html += '<div class="small muted" style="margin-top:5px">用手机企微发任意消息即可在此一键放行，也可手动添加 userid：</div>';
+    if (isAllowOpen) {
+      html += '<div class="allow-body">';
+      if (c.strictAllowlist && allowUsers.length === 0 && blocked.length === 0) {
+        html += '<div class="small muted" style="margin-bottom:6px">用手机企微发任意消息即可在此一键放行，也可手动添加 userid：</div>';
+      } else if (!c.strictAllowlist && allowUsers.length === 0) {
+        html += '<div class="small muted" style="margin-bottom:6px">当前所有人均可对话；如需标记 Bot 创建者本人，可添加你的 userid 并点亮 👑：</div>';
+      }
+      if (allowUsers.length > 0) {
+        html += '<div class="chip-list">';
+        html += allowUsers.map(function (u) {
+          var isExplicitOwner = explicitOwner === u;
+          var isEffectiveOwner = effectiveOwner === u;
+          var crownLabel = isEffectiveOwner ? '👑 本人' : '👑';
+          var crownTip = isExplicitOwner
+            ? '已标记为创建者本人（点击取消）'
+            : (isEffectiveOwner
+              ? '个人分身模式下唯一成员默认视为本人（点击可固定标记）'
+              : '点击标记为 Bot 创建者本人');
+          return '<span class="user-chip' + (isEffectiveOwner ? ' is-owner' : '') + '">' +
+            '<span class="mono uid-text" title="' + esc(u) + '">' + esc(shortUid(u)) + '</span>' +
+            '<button type="button" class="crown-btn" title="' + esc(crownTip) + '" data-owner-uid="' + esc(u) + '" data-id="' + esc(c.id) + '">' + esc(crownLabel) + '</button>' +
+            '<button type="button" class="rm-btn" title="移除 ' + esc(u) + '" data-revoke-uid="' + esc(u) + '" data-id="' + esc(c.id) + '">×</button>' +
+          '</span>';
+        }).join('');
+        html += '</div>';
+      }
+      html += '<div class="chip-add">';
+      html += '<input id="add-uid-' + esc(c.id) + '" data-add-uid-input="1" data-id="' + esc(c.id) + '" placeholder="输入 userid 回车添加">';
+      html += '<button type="button" class="sm" data-add-uid-btn="1" data-id="' + esc(c.id) + '">+ 添加</button>';
+      html += '</div>';
+      html += '</div>';
     }
-
-    html += '<div class="chip-list">';
-    html += allowUsers.map(function (u) {
-      var isExplicitOwner = explicitOwner === u;
-      var isEffectiveOwner = effectiveOwner === u;
-      var crownLabel = isEffectiveOwner ? '👑 本人' : '👑';
-      var crownTip = isExplicitOwner
-        ? '已标记为创建者本人（点击取消）'
-        : (isEffectiveOwner
-          ? '个人分身模式下唯一成员默认视为本人（点击可固定标记）'
-          : '点击标记为 Bot 创建者本人');
-      return '<span class="user-chip' + (isEffectiveOwner ? ' is-owner' : '') + '">' +
-        '<span class="mono uid-text" title="' + esc(u) + '">' + esc(shortUid(u)) + '</span>' +
-        '<button type="button" class="crown-btn" title="' + esc(crownTip) + '" data-owner-uid="' + esc(u) + '" data-id="' + esc(c.id) + '">' + esc(crownLabel) + '</button>' +
-        '<button type="button" class="rm-btn" title="移除 ' + esc(u) + '" data-revoke-uid="' + esc(u) + '" data-id="' + esc(c.id) + '">×</button>' +
-      '</span>';
-    }).join('');
-    html += '<span class="chip-add">';
-    html += '<input id="add-uid-' + esc(c.id) + '" data-add-uid-input="1" data-id="' + esc(c.id) + '" placeholder="输入 userid 回车添加">';
-    html += '<button type="button" class="sm" data-add-uid-btn="1" data-id="' + esc(c.id) + '">+ 添加</button>';
-    html += '</span>';
-    html += '</div>';
     html += '</div>';
 
     // 操作栏
@@ -1125,6 +1178,16 @@
 
   // ---------------------------------------------------------------- 动作处理
   function handleChannelAction(action, id) {
+    if (action === 'toggle-allow') {
+      var ch = ((ui.snap && ui.snap.channels) || []).filter(function (x) { return x.id === id; })[0];
+      var allowLen = (ch && Array.isArray(ch.allowedUsers)) ? ch.allowedUsers.length : 0;
+      var blockLen = (ch && Array.isArray(ch.blockedSenders)) ? ch.blockedSenders.length : 0;
+      var defOpen = Boolean(ch && ch.strictAllowlist && allowLen === 0 && blockLen === 0);
+      var curOpen = Object.prototype.hasOwnProperty.call(ui.allowExpanded, id) ? Boolean(ui.allowExpanded[id]) : defOpen;
+      ui.allowExpanded[id] = !curOpen;
+      renderAll();
+      return;
+    }
     if (action === 'toggle-settings') {
       ui.openSettingsId = ui.openSettingsId === id ? null : id;
       renderAll();
