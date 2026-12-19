@@ -1152,7 +1152,7 @@ export async function runBotTurn({
       requestId,
       error: failReason
         ? `等待 Orca Bot 执行异常：${failReason}`
-        : `等待 Orca Bot 超过 ${maxSec} 秒（后台可能仍在运行，可发 /ps 查看状态）`,
+        : `等待 Orca Bot 超过 ${maxSec} 秒（后台可能仍在运行，${caller?.sessionMode === 'personal' && caller?.chatKind === 'single' && caller?.isOwner ? '可发 /ps 查看状态' : '完成后将自动续推结果'}）`,
     };
   }
 
