@@ -194,7 +194,7 @@ export function normalizeChannelConfig(input, { isNew = false, existing = null }
   const secret = typeof src.secret === 'string' ? src.secret.trim() : '';
 
   if (!botName) errors.push('未识别到要绑定的 Orca Bot，请先在 Orca 左侧打开目标 Bot 页面。');
-  if (!name) errors.push('通道名称不能为空。');
+  if (!name) errors.push('机器人名称不能为空。');
   if (!botId) errors.push('缺少企业微信机器人 BotID。');
   if (isNew && !secret) errors.push('缺少企业微信机器人 Secret。');
 
@@ -303,7 +303,7 @@ export class WeComBotService {
     this.housekeepTimer?.unref?.();
 
     this.#watchHostSettings();
-    this.logger.info(`WeCom Bot v${PLUGIN_VERSION} 已就绪（通道 ${this.channels.size} 条）`);
+    this.logger.info(`WeCom Bot v${PLUGIN_VERSION} 已就绪（已绑定 ${this.channels.size} 个机器人）`);
     this.#emitStatusChange();
   }
 
@@ -538,7 +538,7 @@ export class WeComBotService {
       if (ch.secret) this.#secrets.set(channelId, ch.secret);
     }
     if (!ch.secret) {
-      this.logger.error(`[${ch.config.name}] 缺少 Secret，请在通道设置中重新填入。`);
+      this.logger.error(`[${ch.config.name}] 缺少 Secret，请在机器人设置中重新填入。`);
       return { ok: false, error: '缺少机器人 Secret' };
     }
 
@@ -688,7 +688,7 @@ export class WeComBotService {
     const slash = parseInboundSlash(rawText);
     if (slash?.kind === 'reset') {
       if (ch.config.sessionMode === SESSION_MODES.STATELESS) {
-        await ch.gateway?.replyOnce(callbackReqId, '🧹 当前通道已设为「单次无状态」模式，每条消息都会自动清空上下文独立执行。');
+        await ch.gateway?.replyOnce(callbackReqId, '🧹 当前机器人已设为「单次问答」模式，每条消息都会自动清空上下文独立执行。');
         return;
       }
       ch.sessions.set(chatTarget, {
@@ -1367,7 +1367,7 @@ export class WeComBotService {
     if (!ok) return { ok: false, errors };
 
     if ([...this.channels.values()].some((c) => c.config.botId === config.botId)) {
-      return { ok: false, errors: ['该企业微信机器人（同一 BotID）已绑定在现有通道中，不可重复建立长连接。'] };
+      return { ok: false, errors: ['该企业微信机器人（同一 BotID）已绑定，不可重复建立长连接。'] };
     }
 
     await this.orca.secrets.set(STORE_KEYS.SECRET_PREFIX + config.id, secret);
@@ -1398,7 +1398,7 @@ export class WeComBotService {
     if (!ok) return { ok: false, errors };
 
     if ([...this.channels.values()].some((o) => o.config.id !== config.id && o.config.botId === config.botId)) {
-      return { ok: false, errors: ['另一个通道已经在使用相同的企业微信 BotID。'] };
+      return { ok: false, errors: ['已有另一个机器人绑定了相同的企业微信 BotID。'] };
     }
 
     if (secret) {

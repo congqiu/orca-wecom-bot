@@ -64,7 +64,7 @@
       },
       {
         "key": "concurrency",
-        "title": "单通道最大并行数",
+        "title": "单机器人最大并行数",
         "description": "单个企业微信机器人同时可并行派发的会话数（同一单聊或群聊内部恒串行防串台）。",
         "type": "integer",
         "default": 1,
