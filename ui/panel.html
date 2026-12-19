@@ -1151,7 +1151,9 @@
     html += '<tr><td>长按引用追问</td><td class="muted">在企微长按任意机器人消息点「引用」回复，会自动携带原消息正文与任务标签。</td></tr>';
     html += '<tr><td><code>/new</code> 或 <code>/clear</code></td><td class="muted">重置当前对话并在 Orca Bot 下开启全新的独立会话标签页。</td></tr>';
     html += '<tr><td><code>/once &lt;问题&gt;</code></td><td class="muted">在独立单次槽位无状态运行一次指令，不读取也不污染当前持久会话。</td></tr>';
-    html += '<tr><td><code>/ps</code></td><td class="muted">原位查看本机 Orca 所有活跃 Worktree、终端状态与当前排队进度。</td></tr>';
+    if (mode === 'personal') {
+      html += '<tr><td><code>/ps</code></td><td class="muted">仅创建者本人私聊可用：查看本机 Orca 活跃 Worktree、终端状态与排队进度。</td></tr>';
+    }
     html += '</table>';
     html += '</details>';
 

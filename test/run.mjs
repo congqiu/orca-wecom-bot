@@ -663,20 +663,50 @@ await test('零表单扫码即连 + 通道级胶囊白名单隔离 + 持久多�
     check(Boolean(statelessTab), '/once 分配独立无状态槽位');
     check(statelessTab.messages.filter((m) => m.role === 'user').length === 1, '第二次 /once 自动执行 /clear 清空前次无状态上下文');
 
+    // 对外/群助手 (shared) 模式下，即使是创建者发送 /ps 也应拦截，严禁在非个人分身机器人暴露本机 Worktree
     sock1.emitServerFrame({
       cmd: 'aibot_msg_callback',
-      headers: { req_id: 'req_ps_1' },
+      headers: { req_id: 'req_ps_shared_deny' },
       body: { msgid: 'msg_6', chattype: 'single', from: { userid: 'alex' }, msgtype: 'text', text: { content: '/ps' } },
     });
     await flushAsync(60);
     check(
-      sock1.sentFrames.some((f) => f.headers?.req_id === 'req_ps_1' && f.body?.stream?.finish === true && f.body?.stream?.content?.includes('orca-wecom-bot')),
-      '/ps 返回本机 Worktree 实时状态',
+      sock1.sentFrames.some((f) => f.headers?.req_id === 'req_ps_shared_deny' && f.body?.stream?.content?.includes('个人分身') && !f.body?.stream?.content?.includes('orca-wecom-bot')),
+      '对外/群助手模式下严格拦截 /ps，不泄露本机 Worktree 信息',
     );
 
-    // 5.5 切换为「个人分身」(personal) 模式：本人单聊立即直连 Home Chat，而其他成员与群聊仍自动分流独立标签页
+    // 5.5 切换为「个人分身」(personal) 模式：本人单聊直连 Home Chat 且可使用 /ps，而其他成员与群聊严禁进入 Home Chat 或执行 /ps
     const switchPersonal = await svc.dispatchPanelRpc('wecom-bot.channel.update', { id: chId, sessionMode: 'personal' });
     assert.equal(switchPersonal.ok, true);
+
+    sock1.emitServerFrame({
+      cmd: 'aibot_msg_callback',
+      headers: { req_id: 'req_ps_alice_deny' },
+      body: { msgid: 'msg_ps_alice', chattype: 'single', from: { userid: 'alice', name: 'Alice' }, msgtype: 'text', text: { content: '/ps' } },
+    });
+    sock1.emitServerFrame({
+      cmd: 'aibot_msg_callback',
+      headers: { req_id: 'req_ps_grp_deny' },
+      body: { aibotid: 'aib_coord_1', msgid: 'msg_ps_grp', chattype: 'group', chatid: 'wr_team', from: { userid: 'alex', name: 'Alex' }, msgtype: 'text', text: { content: '/ps' } },
+    });
+    sock1.emitServerFrame({
+      cmd: 'aibot_msg_callback',
+      headers: { req_id: 'req_ps_owner_ok' },
+      body: { msgid: 'msg_ps_owner', chattype: 'single', from: { userid: 'alex', name: 'Alex' }, msgtype: 'text', text: { content: '/ps' } },
+    });
+    await flushAsync(60);
+    check(
+      sock1.sentFrames.some((f) => f.headers?.req_id === 'req_ps_alice_deny' && f.body?.stream?.content?.includes('个人分身') && !f.body?.stream?.content?.includes('orca-wecom-bot')),
+      '个人分身模式下非本人私聊同样禁止执行 /ps',
+    );
+    check(
+      sock1.sentFrames.some((f) => f.headers?.req_id === 'req_ps_grp_deny' && f.body?.stream?.content?.includes('个人分身') && !f.body?.stream?.content?.includes('orca-wecom-bot')),
+      '个人分身模式下群聊（即便是本人触发）同样禁止回显 /ps 防群内泄密',
+    );
+    check(
+      sock1.sentFrames.some((f) => f.headers?.req_id === 'req_ps_owner_ok' && f.body?.stream?.finish === true && f.body?.stream?.content?.includes('orca-wecom-bot')),
+      '个人分身模式下仅创建者本人私聊允许执行 /ps 返回本机 Worktree 实时状态',
+    );
 
     sock1.emitServerFrame({
       cmd: 'aibot_msg_callback',

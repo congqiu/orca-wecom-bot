@@ -707,6 +707,18 @@ export class WeComBotService {
     }
 
     if (slash?.kind === 'ps') {
+      const effectiveOwnerId = resolveEffectiveOwnerId(ch.config);
+      const canRunPs = Boolean(
+        ch.config.sessionMode === SESSION_MODES.PERSONAL
+        && chatKindOf(chatTarget) === 'single'
+        && effectiveOwnerId
+        && senderId
+        && senderId === effectiveOwnerId,
+      );
+      if (!canRunPs) {
+        await ch.gateway?.replyOnce(callbackReqId, '🔒 `/ps` 仅在「个人分身」模式下对创建者本人私聊开放。');
+        return;
+      }
       const streamId = `ps_${callbackReqId}`;
       if (callbackReqId) {
         await ch.gateway?.replyStream(callbackReqId, '⏳ 正在读取本机 Orca Worktree 状态…', { streamId, finish: false });
@@ -1137,9 +1149,19 @@ export class WeComBotService {
   async housekeep() {
     const budgetMs = this.settings.requestTimeoutSec * 1000;
     for (const ch of this.channels.values()) {
+      const effectiveOwnerId = resolveEffectiveOwnerId(ch.config);
       for (const expired of ch.queue.expiredTasks(budgetMs)) {
         this.logger.warn(`[${ch.config.name}] 任务超时（${this.settings.requestTimeoutSec}s）：${expired.id}`);
-        await this.finalizeTask(ch, expired.id, '⏱️ 执行超时，请稍后重试或发送 `/ps` 查看状态。');
+        const canSuggestPs = Boolean(
+          ch.config.sessionMode === SESSION_MODES.PERSONAL
+          && expired.chatKind === 'single'
+          && effectiveOwnerId
+          && expired.senderId === effectiveOwnerId,
+        );
+        const timeoutMsg = canSuggestPs
+          ? '⏱️ 执行超时，请稍后重试或发送 `/ps` 查看状态。'
+          : '⏱️ 执行超时，请稍后重试，或发送 `/new` 开启新对话。';
+        await this.finalizeTask(ch, expired.id, timeoutMsg);
       }
       ch.dedupe.prune();
     }
