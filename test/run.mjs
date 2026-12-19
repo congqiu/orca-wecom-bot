@@ -537,6 +537,7 @@ await test('零表单扫码即连 + 通道级胶囊白名单隔离 + 持久多�
     assert.equal(snap.channels.length, 1);
     assert.equal(snap.channels[0].botName, 'Coordinator');
     assert.equal(snap.channels[0].name, 'Coordinator');
+    assert.equal(snap.channels[0].sessionMode, 'shared', '新建通道默认必须为对外/群助手（保护 Home Chat）');
     assert.equal(snap.channels[0].state, GATEWAY_STATE.ONLINE);
     check(
       host._state.hostCalls.some((c) => c.method === 'statusBar.update' && c.payload?.visible === true && c.payload?.text === 'WeCom 1/1' && c.payload?.tooltip?.includes('Coordinator')),
@@ -588,35 +589,63 @@ await test('零表单扫码即连 + 通道级胶囊白名单隔离 + 持久多�
     assert.equal(extraView.name, 'Coordinator #2');
     await svc.dispatchPanelRpc('wecom-bot.channel.remove', { id: ch3Res.id });
 
+    // 5.3 默认「对外/群助手」(shared) 模式：保护 Home Chat 不被任何企微消息占用，且注入来信身份信封
     await svc.dispatchPanelRpc('wecom-bot.channel.allowUser', { id: chId, userId: 'alice' });
     sock1.emitServerFrame({
       cmd: 'aibot_msg_callback',
-      headers: { req_id: 'req_alex_1' },
-      body: { msgid: 'msg_2', chattype: 'single', from: { userid: 'alex', name: 'Alex' }, msgtype: 'text', text: { content: '主会话第一问' } },
+      headers: { req_id: 'req_alex_shared_1' },
+      body: { msgid: 'msg_2', chattype: 'single', from: { userid: 'alex', name: 'Alex' }, msgtype: 'text', text: { content: '对外模式首问' } },
     });
     await flushAsync(60);
 
+    assert.equal(sessionsDb.get('sess_home').messages.length, 1, '默认对外/群助手模式下 Home Chat 严禁被企微消息占用');
     check(
-      sock1.sentFrames.some((f) => f.cmd === 'aibot_respond_msg' && f.headers?.req_id === 'req_alex_1' && f.body?.stream?.finish === false),
+      sock1.sentFrames.some((f) => f.cmd === 'aibot_respond_msg' && f.headers?.req_id === 'req_alex_shared_1' && f.body?.stream?.finish === false),
       '先回传 stream finish:false 排队回执气泡',
     );
     check(
-      sock1.sentFrames.some((f) => f.cmd === 'aibot_respond_msg' && f.headers?.req_id === 'req_alex_1' && f.body?.stream?.finish === true && f.body?.stream?.content?.includes('回复(sess_home)：主会话第一问')),
-      '原位完结 stream finish:true 回复气泡且命中 Home Chat',
+      sock1.sentFrames.some((f) => f.cmd === 'aibot_respond_msg' && f.headers?.req_id === 'req_alex_shared_1' && f.body?.stream?.finish === true && f.body?.stream?.content?.includes('回复(sess_tab_1)：')),
+      '对外/群助手模式下首位用户也自动新建独立会话标签页 sess_tab_1',
     );
+    const tab1FirstUserMsg = sessionsDb.get('sess_tab_1').messages.find((m) => m.role === 'user').content;
+    check(
+      tab1FirstUserMsg.includes('[消息来源: 企业微信单聊 | 发言人: Alex (userid: alex) | 身份: 外部协作成员]'),
+      '未标为本人时自动注入外部协作成员身份头',
+    );
+
+    // 胶囊点击「👑 本人」标记 alex，并在同一企微群聊中测试 alex（创建者）与 alice（外部成员）双人接力对话
+    const crownRes = await svc.dispatchPanelRpc('wecom-bot.channel.setOwner', { id: chId, userId: 'alex' });
+    assert.equal(crownRes.ok, true);
+    snap = await svc.dispatchPanelRpc('wecom-bot.snapshot', {});
+    assert.equal(snap.channels.find((c) => c.id === chId).ownerUserId, 'alex');
 
     sock1.emitServerFrame({
       cmd: 'aibot_msg_callback',
-      headers: { req_id: 'req_alice_1' },
-      body: { msgid: 'msg_3', chattype: 'single', from: { userid: 'alice', name: 'Alice' }, msgtype: 'text', text: { content: '第二人提问' } },
+      headers: { req_id: 'req_grp_1' },
+      body: { aibotid: 'aib_coord_1', msgid: 'msg_grp_1', chattype: 'group', chatid: 'wr_team', from: { userid: 'alice', name: 'Alice' }, msgtype: 'text', text: { content: '群里第一问' } },
+    });
+    await flushAsync(60);
+    sock1.emitServerFrame({
+      cmd: 'aibot_msg_callback',
+      headers: { req_id: 'req_grp_2' },
+      body: { aibotid: 'aib_coord_1', msgid: 'msg_grp_2', chattype: 'group', chatid: 'wr_team', from: { userid: 'alex', name: 'Alex' }, msgtype: 'text', text: { content: '群里创建者补充' } },
     });
     await flushAsync(60);
 
+    const groupTab = sessionsDb.get('sess_tab_2');
+    const groupUserMsgs = groupTab.messages.filter((m) => m.role === 'user').map((m) => m.content);
+    assert.equal(groupUserMsgs.length, 2, '同一群聊复用独立群会话标签页');
     check(
-      sock1.sentFrames.some((f) => f.cmd === 'aibot_respond_msg' && f.headers?.req_id === 'req_alice_1' && f.body?.stream?.finish === true && f.body?.stream?.content?.includes('回复(sess_tab_1)：第二人提问')),
-      '第二位用户自动分配独立会话标签页 sess_tab_1',
+      groupUserMsgs[0].includes('企业微信群聊 (group:wr_team)') && groupUserMsgs[0].includes('Alice (userid: alice) | 身份: 外部协作成员'),
+      '群聊中普通同事发言携带群标识与外部协作成员身份',
     );
+    check(
+      groupUserMsgs[1].includes('企业微信群聊 (group:wr_team)') && groupUserMsgs[1].includes('Alex (userid: alex) | 身份: Bot 创建者本人'),
+      '群聊中创建者发言携带 Bot 创建者本人身份，与普通同事清晰区分',
+    );
+    assert.equal(sessionsDb.get('sess_home').messages.length, 1, '对外模式下创建者发言同样保持 Home Chat 纯净');
 
+    // /once 单次无状态执行与 /ps 本机状态查询
     sock1.emitServerFrame({
       cmd: 'aibot_msg_callback',
       headers: { req_id: 'req_once_1' },
@@ -630,7 +659,7 @@ await test('零表单扫码即连 + 通道级胶囊白名单隔离 + 持久多�
     });
     await flushAsync(60);
 
-    const statelessTab = sessionsDb.get('sess_tab_2');
+    const statelessTab = sessionsDb.get('sess_tab_3');
     check(Boolean(statelessTab), '/once 分配独立无状态槽位');
     check(statelessTab.messages.filter((m) => m.role === 'user').length === 1, '第二次 /once 自动执行 /clear 清空前次无状态上下文');
 
@@ -645,6 +674,18 @@ await test('零表单扫码即连 + 通道级胶囊白名单隔离 + 持久多�
       '/ps 返回本机 Worktree 实时状态',
     );
 
+    // 5.5 切换为「个人分身」(personal) 模式：本人单聊立即直连 Home Chat，而其他成员与群聊仍自动分流独立标签页
+    const switchPersonal = await svc.dispatchPanelRpc('wecom-bot.channel.update', { id: chId, sessionMode: 'personal' });
+    assert.equal(switchPersonal.ok, true);
+
+    sock1.emitServerFrame({
+      cmd: 'aibot_msg_callback',
+      headers: { req_id: 'req_alice_personal' },
+      body: { msgid: 'msg_alice_p1', chattype: 'single', from: { userid: 'alice', name: 'Alice' }, msgtype: 'text', text: { content: '个人分身下同事私聊' } },
+    });
+    await flushAsync(60);
+    assert.equal(sessionsDb.get('sess_home').messages.length, 1, '个人分身模式下非本人的同事私聊仍严禁进入 Home Chat');
+
     const SECRET_REPLY_1 = '我已启动只读 worker 查 acme-web 与 acme-agents 的 release 分支代码，等 worker 回报后给你结论。';
     const WORKER_FINAL_ANSWER = '我已经从 worker 读到的 release 分支代码证据里确认了结论：当前按会话忙闲决定，空闲时直接复用当前会话。';
     turnBehavior = (sess) => {
@@ -654,15 +695,20 @@ await test('零表单扫码即连 + 通道级胶囊白名单隔离 + 持久多�
     sock1.emitServerFrame({
       cmd: 'aibot_msg_callback',
       headers: { req_id: 'req_async_1' },
-      body: { msgid: 'msg_7', chattype: 'single', from: { userid: 'alex' }, msgtype: 'text', text: { content: '看一下现在在控制台界面选中模块触发快捷重构任务是不是新开会话了' } },
+      body: { msgid: 'msg_7', chattype: 'single', from: { userid: 'alex', name: 'Alex' }, msgtype: 'text', text: { content: '看一下现在在控制台界面选中模块触发快捷重构任务是不是新开会话了' } },
     });
     await flushAsync(60);
     turnBehavior = null;
 
+    const homeSess = sessionsDb.get('sess_home');
+    check(
+      homeSess.messages.some((m) => m.role === 'user' && m.content.includes('身份: Bot 创建者本人')),
+      '切到个人分身后创建者本人单聊直连 Home Chat 且携带本人身份标记',
+    );
+
     const storedSessionsRaw = JSON.stringify(host._state.storageMap.get(STORE_KEYS.SESSIONS_PREFIX + chId));
     check(!storedSessionsRaw.includes('控制台') && !storedSessionsRaw.includes('acme-web'), '持久化会话水位线仅存 SHA-256 摘要，零对话明文落盘');
 
-    const homeSess = sessionsDb.get('sess_home');
     homeSess.state = 'working';
     homeSess.messages.push(
       { id: 'u_wakeup', role: 'user', content: '[Subagent Report] acme-web inspection finished' },
@@ -885,6 +931,7 @@ await test('清单符合 Orca Manifest v2 规范、无保留 orca- ID 前缀、i
     'wecom-bot.channel.update',
     'wecom-bot.channel.allowUser',
     'wecom-bot.channel.revokeUser',
+    'wecom-bot.channel.setOwner',
     'wecom-bot.channel.remove',
     'wecom-bot.channel.connect',
     'wecom-bot.channel.disconnect',

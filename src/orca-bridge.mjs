@@ -660,11 +660,35 @@ function isPrimaryHomeChat(row, homeChatId = '') {
   return /^home(?:\s+chat)?$/i.test(String(row.title ?? row.name ?? '').trim());
 }
 
+export function formatCallerEnvelope(caller = null) {
+  if (!caller || typeof caller !== 'object') return '';
+  const kind = caller.chatKind === 'group' ? 'group' : 'single';
+  const chatTarget = String(caller.chatTarget ?? '').trim();
+  const senderId = String(caller.senderId ?? '').trim();
+  const senderName = String(caller.senderName ?? '').trim();
+  const isOwner = caller.isOwner === true;
+
+  const sourceLabel = kind === 'group'
+    ? `企业微信群聊${chatTarget ? ` (${chatTarget})` : ''}`
+    : '企业微信单聊';
+  let speakerLabel = '未知成员';
+  if (senderName && senderId && senderName !== senderId) {
+    speakerLabel = `${senderName} (userid: ${senderId})`;
+  } else if (senderId) {
+    speakerLabel = `userid: ${senderId}`;
+  } else if (senderName) {
+    speakerLabel = senderName;
+  }
+  const roleLabel = isOwner ? 'Bot 创建者本人' : '外部协作成员';
+  return `[消息来源: ${sourceLabel} | 发言人: ${speakerLabel} | 身份: ${roleLabel}]`;
+}
+
 export async function allocateBotSession({
   botName,
   slotLabel = '企微会话',
   occupiedIds = [],
-  preferHomeChat = true,
+  preferHomeChat = false,
+  protectHomeChat = false,
   forceFresh = false,
   runCli = createOrcaCliExecutor(),
 } = {}) {
@@ -687,7 +711,7 @@ export async function allocateBotSession({
     worktreeSelector = info.worktreeSelector;
   }
 
-  if (!forceFresh && preferHomeChat) {
+  if (!forceFresh && preferHomeChat && !protectHomeChat) {
     if (homeChatId && !occupied.has(bareSessionId(homeChatId))) {
       return { ok: true, sessionId: formatSessionSelector(homeChatId), launched: false };
     }
@@ -726,11 +750,29 @@ export async function allocateBotSession({
         root.orcaSessionId ?? root.sessionId ?? root.session_id ?? root.outcome?.sessionId ?? root.agent?.sessionId ?? root.id ?? '',
       ).trim();
       if (newId) {
-        const title = `企微 · ${String(slotLabel).slice(0, 32)}`;
+        const cleanLabel = String(slotLabel || '会话').trim();
+        const title = cleanLabel.startsWith('企微')
+          ? cleanLabel.slice(0, 36)
+          : `企微 · ${cleanLabel.slice(0, 32)}`;
         await runCli(['chat', 'rename', '--session', bareSessionId(newId), '--name', title, '--json']).catch(() => {});
         return { ok: true, sessionId: formatSessionSelector(newId), launched: true };
       }
     }
+  }
+
+  if (protectHomeChat) {
+    const nonHomeSpare = chats.find((r) => {
+      if (isPrimaryHomeChat(r, homeChatId)) return false;
+      const id = bareSessionId(sessionIdFromChatRow(r));
+      return id && !occupied.has(id);
+    });
+    if (nonHomeSpare) {
+      return { ok: true, sessionId: formatSessionSelector(sessionIdFromChatRow(nonHomeSpare)), launched: false };
+    }
+    const detail = !chatsRes.ok
+      ? summarizeCliFailure(chatsRes)
+      : `无法为 Bot「${bot}」新建独立企微会话标签页（已保护桌面主聊天 Home Chat 不被占用），请确认该 Bot 工作区已在 Orca 中就绪`;
+    return { ok: false, error: detail };
   }
 
   const fallback = homeChatId || sessionIdFromChatRow(chats[0]);
@@ -939,9 +981,11 @@ export async function runBotTurn({
   slotLabel = '企微会话',
   text,
   quoted = null,
+  caller = null,
   sessionId = '',
   occupiedIds = [],
-  preferHomeChat = true,
+  preferHomeChat = false,
+  protectHomeChat = false,
   stateless = false,
   timeoutSec = 900,
   waitSliceSec = 60,
@@ -950,14 +994,16 @@ export async function runBotTurn({
   onHeartbeat = null,
   runCli = createOrcaCliExecutor(),
 } = {}) {
+  const effectiveProtectHome = Boolean(protectHomeChat || stateless);
   let selector = sessionId ? formatSessionSelector(sessionId) : '';
   if (!selector) {
     const alloc = await allocateBotSession({
       botName,
       slotLabel,
       occupiedIds,
-      preferHomeChat: stateless ? false : preferHomeChat,
-      forceFresh: stateless,
+      preferHomeChat: effectiveProtectHome ? false : preferHomeChat,
+      protectHomeChat: effectiveProtectHome,
+      forceFresh: stateless || effectiveProtectHome,
       runCli,
     });
     if (!alloc.ok) return { ok: false, error: alloc.error };
@@ -990,6 +1036,10 @@ export async function runBotTurn({
     const quoteLines = String(quoted.text).trim().split('\n').map((l) => `> ${l}`).join('\n');
     composedPrompt = `[引用消息${badge}]\n${quoteLines}\n\n${rawQuestion}`;
   }
+  const envelope = formatCallerEnvelope(caller);
+  if (envelope) {
+    composedPrompt = `${envelope}\n${composedPrompt}`;
+  }
 
   let sendRes = await sendPromptToSession(runCli, selector, composedPrompt);
   if (!sendRes.ok && isClosedSessionError(sendRes)) {
@@ -1006,6 +1056,7 @@ export async function runBotTurn({
         slotLabel,
         occupiedIds: [...occupiedIds, selector],
         preferHomeChat: false,
+        protectHomeChat: effectiveProtectHome,
         forceFresh: true,
         runCli,
       });

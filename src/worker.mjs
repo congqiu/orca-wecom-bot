@@ -36,11 +36,35 @@ export const PLUGIN_VERSION = '0.1.0';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 export const SESSION_MODES = Object.freeze({
-  PERSISTENT: 'persistent',
+  SHARED: 'shared',
+  PERSONAL: 'personal',
   STATELESS: 'stateless',
+  PERSISTENT: 'personal',
 });
 
 export const STATELESS_SLOT = '__stateless__';
+
+export function normalizeSessionMode(raw, fallback = SESSION_MODES.SHARED) {
+  const v = String(raw ?? '').trim().toLowerCase();
+  if (v === 'stateless') return SESSION_MODES.STATELESS;
+  if (v === 'personal' || v === 'persistent') return SESSION_MODES.PERSONAL;
+  if (v === 'shared') return SESSION_MODES.SHARED;
+  return fallback;
+}
+
+export function resolveEffectiveOwnerId(config) {
+  const explicit = String(config?.ownerUserId ?? '').trim();
+  if (explicit) return explicit;
+  if (
+    config?.sessionMode === SESSION_MODES.PERSONAL
+    && config?.strictAllowlist !== false
+    && Array.isArray(config?.allowedUsers)
+    && config.allowedUsers.length === 1
+  ) {
+    return config.allowedUsers[0];
+  }
+  return '';
+}
 
 export const STORE_KEYS = Object.freeze({
   CHANNELS: 'wecomBot.channels',
@@ -143,12 +167,10 @@ export function normalizeChannelConfig(input, { isNew = false, existing = null }
   const rawName = typeof src.name === 'string' ? src.name.trim() : '';
   const name = (rawName || String(existing?.name ?? '').trim() || botName).slice(0, 60);
 
-  const rawMode = typeof src.sessionMode === 'string' && src.sessionMode.trim()
-    ? src.sessionMode.trim()
-    : (existing?.sessionMode || SESSION_MODES.PERSISTENT);
-  const sessionMode = rawMode === SESSION_MODES.STATELESS
-    ? SESSION_MODES.STATELESS
-    : SESSION_MODES.PERSISTENT;
+  const fallbackMode = existing
+    ? normalizeSessionMode(existing.sessionMode, SESSION_MODES.SHARED)
+    : SESSION_MODES.SHARED;
+  const sessionMode = normalizeSessionMode(src.sessionMode, fallbackMode);
 
   const strictAllowlist = typeof src.strictAllowlist === 'boolean'
     ? src.strictAllowlist
@@ -157,6 +179,13 @@ export function normalizeChannelConfig(input, { isNew = false, existing = null }
   const allowedUsers = src.allowedUsers !== undefined
     ? parseUserList(src.allowedUsers)
     : parseUserList(existing?.allowedUsers ?? []);
+
+  const rawOwner = src.ownerUserId !== undefined
+    ? String(src.ownerUserId ?? '').trim()
+    : String(existing?.ownerUserId ?? '').trim();
+  const ownerUserId = (rawOwner && (allowedUsers.includes(rawOwner) || !strictAllowlist))
+    ? rawOwner
+    : '';
 
   const defaultChatTarget = src.defaultChatTarget !== undefined
     ? normalizeChatTarget(src.defaultChatTarget)
@@ -178,6 +207,7 @@ export function normalizeChannelConfig(input, { isNew = false, existing = null }
     sessionMode,
     strictAllowlist,
     allowedUsers,
+    ownerUserId,
     defaultChatTarget,
     hasSecret: Boolean(secret || existing?.hasSecret),
     createdAt: existing?.createdAt || nowIso,
@@ -772,10 +802,20 @@ export class WeComBotService {
     this.#emitStatusChange();
 
     const stateless = Boolean(task.stateless) || ch.config.sessionMode === SESSION_MODES.STATELESS;
+    const effectiveOwnerId = resolveEffectiveOwnerId(ch.config);
+    const isOwner = Boolean(effectiveOwnerId && task.senderId && task.senderId === effectiveOwnerId);
+    const canBindHomeChat = Boolean(
+      !stateless
+      && ch.config.sessionMode === SESSION_MODES.PERSONAL
+      && task.chatKind === 'single'
+      && isOwner,
+    );
     const slotKey = stateless ? STATELESS_SLOT : task.chatTarget;
     const slotLabel = stateless
-      ? '单次任务'
-      : (task.chatKind === 'group' ? task.chatTarget : (task.senderName || task.senderId || task.chatTarget));
+      ? '企微 · 单次问答'
+      : (task.chatKind === 'group'
+        ? `企微群 · ${bareChatId(task.chatTarget)}`
+        : `企微 · ${task.senderName || task.senderId || bareChatId(task.chatTarget)}`);
 
     return this.#withSlotLock(ch, slotKey, async () => {
       if (!ch.queue.find(taskId)) return;
@@ -791,13 +831,15 @@ export class WeComBotService {
           for (const [k, v] of ch.sessions.entries()) {
             if (k !== slotKey && v?.sessionId) occupiedIds.push(v.sessionId);
           }
-          const preferHome = !stateless && !cur?.resetNext && occupiedIds.length === 0;
+          const allowHomeNow = canBindHomeChat && !cur?.resetNext;
+          const protectHome = !allowHomeNow;
           const res = await allocateBotSession({
             botName: ch.config.botName,
             slotLabel,
             occupiedIds,
-            preferHomeChat: preferHome,
-            forceFresh: stateless || Boolean(cur?.resetNext),
+            preferHomeChat: allowHomeNow,
+            protectHomeChat: protectHome,
+            forceFresh: stateless || protectHome || Boolean(cur?.resetNext),
             ...(this.runCli ? { runCli: this.runCli } : {}),
           });
           if (res.ok && res.sessionId) {
@@ -830,17 +872,31 @@ export class WeComBotService {
         if (k !== slotKey && v?.sessionId) occupiedIds.push(v.sessionId);
       }
 
+      const caller = {
+        chatKind: task.chatKind,
+        chatTarget: task.chatTarget,
+        senderId: task.senderId,
+        senderName: task.senderName,
+        isOwner,
+        sessionMode: ch.config.sessionMode,
+      };
+
       let lastStreamSentAt = 0;
-      this.logger.info(`[${ch.config.name}] 派发 → Bot「${ch.config.botName}」（${boundSessionId} · ${task.chatTarget}${stateless ? ' · 单次无状态' : ''}）`);
+      const roleNote = stateless
+        ? '单次无状态'
+        : (canBindHomeChat ? '创建者主聊天' : (isOwner ? '创建者独立会话' : '外部成员独立会话'));
+      this.logger.info(`[${ch.config.name}] 派发 → Bot「${ch.config.botName}」（${boundSessionId} · ${task.chatTarget} · ${roleNote}）`);
 
       const turn = await runBotTurn({
         botName: ch.config.botName,
         slotLabel,
         text: task.text,
         quoted: task.quoted,
+        caller,
         sessionId: boundSessionId,
         occupiedIds,
-        preferHomeChat: !stateless && occupiedIds.length === 0,
+        preferHomeChat: canBindHomeChat,
+        protectHomeChat: !canBindHomeChat,
         stateless,
         timeoutSec: this.settings.requestTimeoutSec,
         waitSliceSec: this.waitSliceSec,
@@ -1332,6 +1388,9 @@ export class WeComBotService {
     if (!ch) return { ok: false, errors: ['通道不存在'] };
 
     const prevBotId = ch.config.botId;
+    const prevMode = ch.config.sessionMode;
+    const prevEffectiveOwner = resolveEffectiveOwnerId(ch.config);
+
     const { ok, errors, config, secret } = normalizeChannelConfig(input, {
       isNew: false,
       existing: ch.config,
@@ -1349,6 +1408,16 @@ export class WeComBotService {
     }
 
     ch.config = config;
+    const nextEffectiveOwner = resolveEffectiveOwnerId(config);
+
+    // 切换通道角色定位（如 对外/群助手 <-> 个人分身）或变更创建者本人标识时，解绑旧持久会话槽位，使新路由（保护/共用 Home Chat）立即生效
+    if (prevMode !== config.sessionMode || prevEffectiveOwner !== nextEffectiveOwner) {
+      for (const slotKey of [...ch.sessions.keys()]) {
+        if (slotKey !== STATELESS_SLOT) ch.sessions.delete(slotKey);
+      }
+      await this.#saveChannelSessions(ch);
+    }
+
     const allowSet = new Set(config.allowedUsers);
     ch.blockedSenders = ch.blockedSenders.filter((u) => !allowSet.has(u));
     this.knownBotsCache.at = 0;
@@ -1383,7 +1452,19 @@ export class WeComBotService {
     if (!ch) return { ok: false, errors: ['通道不存在'] };
     const drop = new Set(parseUserList(userId));
     const nextUsers = ch.config.allowedUsers.filter((u) => !drop.has(u));
-    return this.updateChannel({ id: channelId, allowedUsers: nextUsers });
+    const nextOwner = drop.has(ch.config.ownerUserId) ? '' : ch.config.ownerUserId;
+    return this.updateChannel({ id: channelId, allowedUsers: nextUsers, ownerUserId: nextOwner });
+  }
+
+  async setChannelOwner(channelId, userId) {
+    const ch = this.channels.get(channelId);
+    if (!ch) return { ok: false, errors: ['通道不存在'] };
+    const uid = String(userId ?? '').trim();
+    if (!uid) {
+      return this.updateChannel({ id: channelId, ownerUserId: '' });
+    }
+    const nextUsers = parseUserList([...ch.config.allowedUsers, uid]);
+    return this.updateChannel({ id: channelId, allowedUsers: nextUsers, ownerUserId: uid });
   }
 
   async removeChannel(channelId) {
@@ -1479,6 +1560,8 @@ export class WeComBotService {
         sessionCount: persistentSessions,
         strictAllowlist: ch.config.strictAllowlist !== false,
         allowedUsers: [...ch.config.allowedUsers],
+        ownerUserId: ch.config.ownerUserId || '',
+        effectiveOwnerId: resolveEffectiveOwnerId(ch.config),
         defaultChatTarget: ch.config.defaultChatTarget || '',
         lastChatTarget: ch.lastChatTarget || '',
         blockedSenders: pendingBlocked,
@@ -1529,6 +1612,8 @@ export class WeComBotService {
         return clonePlain(await this.allowChannelUser(input?.id, input?.userId));
       case 'wecom-bot.channel.revokeUser':
         return clonePlain(await this.revokeChannelUser(input?.id, input?.userId));
+      case 'wecom-bot.channel.setOwner':
+        return clonePlain(await this.setChannelOwner(input?.id, input?.userId));
       case 'wecom-bot.channel.remove':
         return clonePlain(await this.removeChannel(input?.id));
       case 'wecom-bot.channel.connect':
@@ -1661,6 +1746,7 @@ export default async function activate(orca) {
     'wecom-bot.channel.update',
     'wecom-bot.channel.allowUser',
     'wecom-bot.channel.revokeUser',
+    'wecom-bot.channel.setOwner',
     'wecom-bot.channel.remove',
     'wecom-bot.channel.connect',
     'wecom-bot.channel.disconnect',

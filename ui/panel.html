@@ -191,6 +191,39 @@
   }
   .ch-stats code { color: var(--fg); }
 
+  .role-box {
+    margin-top: 8px;
+    padding: 7px 9px;
+    border-radius: 7px;
+    border: 1px solid var(--border);
+    background: var(--bg);
+  }
+  .role-tabs {
+    display: inline-flex;
+    gap: 4px;
+    flex-wrap: wrap;
+  }
+  .role-tab {
+    font-size: 11px;
+    padding: 3px 9px;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    background: var(--surface);
+    color: var(--fg-muted);
+    cursor: pointer;
+  }
+  .role-tab.active {
+    background: var(--primary);
+    border-color: var(--primary);
+    color: var(--primary-fg);
+    font-weight: 500;
+  }
+  .role-hint {
+    font-size: 11px;
+    color: var(--fg-muted);
+    margin-top: 5px;
+  }
+
   .allow-panel {
     margin-top: 9px;
     padding: 8px 10px;
@@ -235,7 +268,29 @@
     border: 1px solid var(--border);
     color: var(--fg);
   }
-  .user-chip button {
+  .user-chip.is-owner {
+    border-color: var(--primary);
+  }
+  .user-chip button.crown-btn {
+    border: none;
+    background: var(--subtle);
+    color: var(--fg-muted);
+    padding: 1px 5px;
+    border-radius: 999px;
+    font-size: 10px;
+    line-height: 1.3;
+    cursor: pointer;
+  }
+  .user-chip.is-owner button.crown-btn {
+    background: var(--ok-bg);
+    color: var(--ok);
+    font-weight: 600;
+  }
+  .user-chip button.crown-btn:hover {
+    background: var(--hover);
+    color: var(--fg);
+  }
+  .user-chip button.rm-btn {
     border: none;
     background: transparent;
     color: var(--fg-muted);
@@ -244,7 +299,7 @@
     line-height: 1;
     cursor: pointer;
   }
-  .user-chip button:hover { color: var(--err); }
+  .user-chip button.rm-btn:hover { color: var(--err); }
   .chip-add {
     display: inline-flex;
     align-items: center;
@@ -436,10 +491,11 @@
           <input id="inManualSecret" type="password" autocomplete="off" placeholder="仅存于本机系统密钥库">
         </div>
         <div>
-          <label class="field-label">会话模式</label>
+          <label class="field-label">机器人角色定位</label>
           <select id="inManualMode">
-            <option value="persistent" selected>持久多轮会话（推荐）</option>
-            <option value="stateless">单次无状态（每条自动清空）</option>
+            <option value="shared" selected>对外 / 群助手（默认：保护主聊天，每人/每群独立会话）</option>
+            <option value="personal">个人分身（本人单聊共用主聊天）</option>
+            <option value="stateless">单次无状态问答（每次自动清空）</option>
           </select>
         </div>
         <div>
@@ -506,6 +562,16 @@
   function makeFocusKey(f) {
     if (!f || typeof f !== 'object') return 'unknown::';
     return [f.kind || 'unknown', f.botName || '', f.workspaceName || ''].join(':');
+  }
+  function roleBadgeText(mode) {
+    if (mode === 'personal' || mode === 'persistent') return '个人分身';
+    if (mode === 'stateless') return '单次问答';
+    return '对外/群助手';
+  }
+  function roleToastText(mode) {
+    if (mode === 'personal') return '已切换为「个人分身」（本人单聊共用主聊天）';
+    if (mode === 'stateless') return '已切换为「单次无状态问答」';
+    return '已切换为「对外/群助手」（保护桌面主聊天）';
   }
   function notifyToast(msg) {
     var t = $('toast');
@@ -785,6 +851,35 @@
       });
     });
 
+    container.querySelectorAll('[data-role-mode]').forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        var cid = btn.getAttribute('data-id');
+        var nextMode = btn.getAttribute('data-role-mode');
+        callRpc('wecom-bot.channel.update', { id: cid, sessionMode: nextMode }).then(function (r) {
+          if (r && r.ok) {
+            notifyToast(roleToastText(nextMode));
+            refreshAll();
+          }
+        });
+      });
+    });
+
+    container.querySelectorAll('[data-owner-uid]').forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        var cid = btn.getAttribute('data-id');
+        var uid = btn.getAttribute('data-owner-uid');
+        var ch = ((ui.snap && ui.snap.channels) || []).filter(function (x) { return x.id === cid; })[0];
+        var clearing = ch && ch.ownerUserId === uid;
+        var nextOwner = clearing ? '' : uid;
+        callRpc('wecom-bot.channel.setOwner', { id: cid, userId: nextOwner }).then(function (r) {
+          if (r && r.ok) {
+            notifyToast(nextOwner ? ('已将 ' + uid + ' 标为 Bot 创建者本人') : '已取消本人标记');
+            refreshAll();
+          }
+        });
+      });
+    });
+
     container.querySelectorAll('[data-approve-uid]').forEach(function (btn) {
       btn.addEventListener('click', function () {
         var cid = btn.getAttribute('data-id');
@@ -868,19 +963,35 @@
   }
 
   function buildChannelCardHtml(c, showBotOwnerTag) {
-    var isStateless = c.sessionMode === 'stateless';
+    var mode = (c.sessionMode === 'personal' || c.sessionMode === 'persistent')
+      ? 'personal'
+      : (c.sessionMode === 'stateless' ? 'stateless' : 'shared');
+    var isStateless = mode === 'stateless';
     var isSettingsOpen = ui.openSettingsId === c.id;
     var allowUsers = Array.isArray(c.allowedUsers) ? c.allowedUsers : [];
     var blocked = Array.isArray(c.blockedSenders) ? c.blockedSenders : [];
     var taskTotal = Number(c.runningTasks || 0) + Number(c.pendingTasks || 0);
     var mcpBusy = ui.mcpBusyId === c.id;
     var mcpNote = ui.mcpFeedback[c.id];
+    var explicitOwner = c.ownerUserId || '';
+    var effectiveOwner = c.effectiveOwnerId || '';
+
+    var roleDesc = '';
+    if (mode === 'shared') {
+      roleDesc = '桌面主聊天（Home Chat）完全留给你自己；企微每位成员与群聊自动开启独立会话，并附带来信身份标记。';
+    } else if (mode === 'personal') {
+      roleDesc = effectiveOwner
+        ? ('企微账号 ' + effectiveOwner + ' 的单聊将直连桌面主聊天（Home Chat）；群聊与其他成员自动分流到独立标签页。')
+        : '点击下方白名单胶囊上的「设为本人」指定你的企微账号，该单聊即可直连桌面主聊天（群聊仍自动隔离）。';
+    } else {
+      roleDesc = '桌面主聊天（Home Chat）不受影响；每条企微提问均在独立单次槽位无状态执行并自动清空历史。';
+    }
 
     var html = '<div class="ch-card">';
     html += '<div class="row">';
     html += '<b style="font-size:13px">' + esc(c.name) + '</b>';
     html += stateBadgeHtml(c);
-    html += '<span class="badge">' + (isStateless ? '单次无状态' : '持久多轮') + '</span>';
+    html += '<span class="badge">' + esc(roleBadgeText(mode)) + '</span>';
     html += '<span class="spacer"></span>';
     html += '<span class="small muted">执行中 ' + esc(c.runningTasks || 0) + ' · 排队 ' + esc(c.pendingTasks || 0) + '</span>';
     html += '</div>';
@@ -892,7 +1003,10 @@
     html += '<span>企微 BotID <code class="mono">' + esc(c.botIdMasked) + '</code></span>';
     html += isStateless
       ? '<span>上下文 <code class="mono">每轮自动清空</code></span>'
-      : '<span>活跃持久会话 <code class="mono">' + esc(c.sessionCount || 0) + ' 个</code></span>';
+      : '<span>活跃企微会话 <code class="mono">' + esc(c.sessionCount || 0) + ' 个</code></span>';
+    if (effectiveOwner) {
+      html += '<span>创建者本人 <code class="mono">' + esc(effectiveOwner) + '</code></span>';
+    }
     if (c.defaultChatTarget) {
       html += '<span>默认通知 <code class="mono">' + esc(c.defaultChatTarget) + '</code></span>';
     }
@@ -903,7 +1017,20 @@
       html += '<div class="small" style="color:var(--warn);margin-top:4px">' + esc(c.detail) + '</div>';
     }
 
-    // 胶囊式连接级独立白名单面板
+    // 直观的三档机器人角色切换栏
+    html += '<div class="role-box">';
+    html += '<div class="row">';
+    html += '<span style="font-size:11px;font-weight:600">角色定位</span>';
+    html += '<div class="role-tabs">';
+    html += '<button type="button" class="role-tab' + (mode === 'shared' ? ' active' : '') + '" data-role-mode="shared" data-id="' + esc(c.id) + '">👥 对外/群助手</button>';
+    html += '<button type="button" class="role-tab' + (mode === 'personal' ? ' active' : '') + '" data-role-mode="personal" data-id="' + esc(c.id) + '">👤 个人分身</button>';
+    html += '<button type="button" class="role-tab' + (mode === 'stateless' ? ' active' : '') + '" data-role-mode="stateless" data-id="' + esc(c.id) + '">⚡ 单次问答</button>';
+    html += '</div>';
+    html += '</div>';
+    html += '<div class="role-hint">' + esc(roleDesc) + '</div>';
+    html += '</div>';
+
+    // 胶囊式连接级独立白名单面板（支持一键标为「👑 本人」）
     html += '<div class="allow-panel">';
     if (blocked.length > 0) {
       html += '<div class="blocked-alert"><span>收到未放行企微消息，点击一键加入本通道白名单：</span>';
@@ -927,12 +1054,24 @@
     html += '</div>';
 
     if (c.strictAllowlist && allowUsers.length === 0 && blocked.length === 0) {
-      html += '<div class="small muted" style="margin-top:5px">📱 用手机企微给该机器人发任意一句话，上方会立刻弹出「+ 放行」按钮；也可以在下方直接输入企微 userid 添加：</div>';
+      html += '<div class="small muted" style="margin-top:5px">📱 用手机企微给该机器人发任意一句话，上方会立刻弹出「+ 放行」按钮；放行后点击胶囊上的「设为本人」即可让 Bot 识别出创建者身份：</div>';
     }
 
     html += '<div class="chip-list">';
     html += allowUsers.map(function (u) {
-      return '<span class="user-chip"><span class="mono">' + esc(u) + '</span><button type="button" title="移除" data-revoke-uid="' + esc(u) + '" data-id="' + esc(c.id) + '">×</button></span>';
+      var isExplicitOwner = explicitOwner === u;
+      var isEffectiveOwner = effectiveOwner === u;
+      var crownLabel = isExplicitOwner ? '👑 本人' : (isEffectiveOwner ? '👑 本人(默认)' : '设为本人');
+      var crownTip = isExplicitOwner
+        ? '当前已标记为 Bot 创建者本人，点击取消标记'
+        : (isEffectiveOwner
+          ? '个人分身下唯一白名单成员默认视为本人，点击可固定标记'
+          : '点击将该企微账号标记为 Bot 创建者本人');
+      return '<span class="user-chip' + (isEffectiveOwner ? ' is-owner' : '') + '">' +
+        '<span class="mono">' + esc(u) + '</span>' +
+        '<button type="button" class="crown-btn" title="' + esc(crownTip) + '" data-owner-uid="' + esc(u) + '" data-id="' + esc(c.id) + '">' + esc(crownLabel) + '</button>' +
+        '<button type="button" class="rm-btn" title="移出白名单" data-revoke-uid="' + esc(u) + '" data-id="' + esc(c.id) + '">×</button>' +
+      '</span>';
     }).join('');
     html += '<span class="chip-add">';
     html += '<input id="add-uid-' + esc(c.id) + '" data-add-uid-input="1" data-id="' + esc(c.id) + '" placeholder="输入 userid 回车添加">';
@@ -960,9 +1099,10 @@
       html += '<div class="drawer">';
       html += '<div class="grid2">';
       html += '<div><label class="field-label">通道备注名</label><input id="set-name-' + esc(c.id) + '" value="' + esc(c.name) + '"></div>';
-      html += '<div><label class="field-label">会话模式</label><select id="set-mode-' + esc(c.id) + '">';
-      html += '<option value="persistent"' + (!isStateless ? ' selected' : '') + '>持久多轮会话（推荐）</option>';
-      html += '<option value="stateless"' + (isStateless ? ' selected' : '') + '>单次无状态（每轮自动清空）</option>';
+      html += '<div><label class="field-label">机器人角色定位</label><select id="set-mode-' + esc(c.id) + '">';
+      html += '<option value="shared"' + (mode === 'shared' ? ' selected' : '') + '>对外 / 群助手（保护主聊天 · 独立会话）</option>';
+      html += '<option value="personal"' + (mode === 'personal' ? ' selected' : '') + '>个人分身（本人单聊共用主聊天）</option>';
+      html += '<option value="stateless"' + (mode === 'stateless' ? ' selected' : '') + '>单次无状态问答（每次自动清空）</option>';
       html += '</select></div>';
       html += '<div class="full"><label class="field-label">主动通知默认推送目标（可选，如 <code>single:alex.demo</code> 或 <code>group:群chatid</code>；留空默认发给最近对话会话）</label>';
       html += '<input id="set-target-' + esc(c.id) + '" value="' + esc(c.defaultChatTarget || '') + '" placeholder="留空自动使用最近活跃会话"></div>';
@@ -985,8 +1125,9 @@
     html += '</details>';
 
     // 折叠区 2：企业微信聊天指令速查
-    html += '<details class="fold"><summary>企业微信端对话技巧与快捷指令</summary>';
+    html += '<details class="fold"><summary>企业微信端对话技巧与来信身份说明</summary>';
     html += '<table class="cmd-table">';
+    html += '<tr><td>来信身份自动识别</td><td class="muted">每条企微消息发给 Bot 时会自动携带 <code>[消息来源 | 发言人 | 身份: Bot 创建者本人 / 外部协作成员]</code> 头，群聊多人不混淆，可在 Bot 的 SOUL.md 中按身份约定权限。</td></tr>';
     html += '<tr><td>连续多轮 &amp; 子 Worker</td><td class="muted">直接发消息即带上下文；Bot 拉起子 Worker 调查代码时，后台跑完唤醒的第二段结论会自动续推回企微。</td></tr>';
     html += '<tr><td>长按引用追问</td><td class="muted">在企微长按任意机器人消息点「引用」回复，会自动携带原消息正文与任务标签。</td></tr>';
     html += '<tr><td><code>/new</code> 或 <code>/clear</code></td><td class="muted">重置当前对话并在 Orca Bot 下开启全新的独立会话标签页。</td></tr>';
@@ -1155,7 +1296,7 @@
     $('qrMsg').textContent = '扫码成功，正在自动绑定当前 Bot 并启动连接…';
     readWorkspaceHint().then(function (ws) {
       var bot = currentTargetBotName();
-      var reqBody = { scode: scode, sessionMode: 'persistent' };
+      var reqBody = { scode: scode, sessionMode: 'shared' };
       if (bot) reqBody.botName = bot;
       if (ws) reqBody.workspace = ws;
       return callRpc('wecom-bot.channel.create', reqBody);
@@ -1164,7 +1305,7 @@
       if (res && res.ok) {
         $('qrStageShared').classList.add('hidden');
         $('addMoreFold').open = false;
-        notifyToast('已绑定当前 Bot 并连接企业微信');
+        notifyToast('已绑定当前 Bot（默认保护主聊天）');
         refreshAll();
         return;
       }
@@ -1272,10 +1413,12 @@
             name: 'Coordinator',
             botName: 'Coordinator',
             botIdMasked: 'ww98…2a1',
-            sessionMode: 'persistent',
+            sessionMode: 'shared',
             sessionCount: 2,
             strictAllowlist: true,
-            allowedUsers: ['alex.demo'],
+            allowedUsers: ['alex.demo', 'lisi'],
+            ownerUserId: 'alex.demo',
+            effectiveOwnerId: 'alex.demo',
             defaultChatTarget: '',
             blockedSenders: ['zhangsan'],
             state: 'online',
@@ -1288,7 +1431,7 @@
         ],
         logs: [
           { time: '20:28:10', level: 'info', text: '[Coordinator] 已连通企业微信网关（BotID ww98…2a1）' },
-          { time: '20:28:15', level: 'info', text: '[Coordinator] 派发 → Bot「Coordinator」（orca_session_id:home · single:alex.demo）' }
+          { time: '20:28:15', level: 'info', text: '[Coordinator] 派发 → Bot「Coordinator」（orca_session_id:tab_1 · single:lisi · 外部成员独立会话）' }
         ]
       };
     }
