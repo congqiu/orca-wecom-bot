@@ -9,8 +9,13 @@ import { fileURLToPath } from 'node:url';
 
 import {
   RingLogger, clampInt, clonePlain, describeError, formatTimeHMS,
-  maskToken, newChannelId, normalizeChatTarget, parseUserList, scrubSecrets,
+  maskToken, newChannelId, newFrameReqId, normalizeChatTarget, parseUserList, scrubSecrets,
 } from './sanitize.mjs';
+import {
+  enrichInboundMediaQuote, extractOutboundMediaDirectives,
+  prepareOutboundLocalMedia, pruneStaleInboxFiles,
+  resolveInboundMessageContent, resolveMediaInboxRoot,
+} from './wecom-media.mjs';
 import {
   QR_EXPIRE_MS, QR_POLL_MS, createQrSession, queryQrSession, renderQrSvg,
 } from './qr-svg.mjs';
@@ -91,7 +96,7 @@ export const RUNTIME_DEFAULTS = Object.freeze({
   showStatusBar: true,
 });
 
-export const UNSUPPORTED_MSG_HINT = '当前仅支持文本消息，请将图片、语音或文件内容转为文字发送。';
+export const UNSUPPORTED_MSG_HINT = '当前暂不支持该消息类型（目前已支持文本、图片、文件、图文混排及语音消息）。';
 
 export function validateGatewayUrl(raw) {
   const v = String(raw ?? '').trim();
@@ -147,6 +152,8 @@ export function parseInboundSlash(rawText) {
   if (/^\/(?:new|clear|reset)(?:\s+.*)?$/i.test(stripped)) return { kind: 'reset' };
   const ps = /^\/ps(?:\s+(.*))?$/i.exec(stripped);
   if (ps) return { kind: 'ps', arg: String(ps[1] ?? '').trim() };
+  const send = /^\/send(?:\s+([\s\S]*))?$/i.exec(stripped);
+  if (send) return { kind: 'send', filePath: String(send[1] ?? '').trim() };
   const once = /^\/once(?:\s+([\s\S]*))?$/i.exec(stripped);
   if (once) return { kind: 'once', prompt: String(once[1] ?? '').trim() };
   return null;
@@ -230,6 +237,8 @@ export class WeComBotService {
     this.now = deps.now ?? (() => Date.now());
     this.runCli = deps.runCli ?? null;
     this.qrApi = deps.qrApi ?? { createQrSession, queryQrSession };
+    this.mediaFetch = deps.mediaFetch ?? null;
+    this.mediaInboxRoot = deps.mediaInboxRoot ?? resolveMediaInboxRoot();
     this.mcpSourcePath = deps.mcpSourcePath ?? path.join(__dirname, '..', 'mcp', 'notify-mcp.mjs');
 
     this.streamSafeWindowMs = deps.streamSafeWindowMs ?? STREAM_SAFE_WINDOW_MS;
@@ -598,7 +607,8 @@ export class WeComBotService {
     if (!ch?.gateway?.isOnline) return { ok: false, error: '企业微信通道未连接' };
     const chatId = bareChatId(chatTarget);
     if (!chatId) return { ok: false, error: '目标会话无效' };
-    const res = await ch.gateway.pushMarkdown(chatId, text);
+    const chatType = chatKindOf(chatTarget) === 'group' ? 2 : 1;
+    const res = await ch.gateway.pushMarkdown(chatId, text, { chatType });
     if (res.ok) {
       ch.quotes.recordOutbound({ text, chatTarget, taskTag });
       return { ok: true };
@@ -610,13 +620,65 @@ export class WeComBotService {
     if (!ch?.gateway?.isOnline) return { ok: false, error: '企业微信通道未连接' };
     const chatId = bareChatId(chatTarget);
     if (!chatId) return { ok: false, error: '目标会话无效' };
-    const res = await ch.gateway.pushCard(chatId, card);
+    const chatType = chatKindOf(chatTarget) === 'group' ? 2 : 1;
+    const res = await ch.gateway.pushCard(chatId, card, { chatType });
     if (res.ok) {
       const refText = summaryText || card?.sub_title_text || card?.main_title?.title || '';
       if (refText) ch.quotes.recordOutbound({ text: refText, chatTarget, taskTag });
       return { ok: true };
     }
     return { ok: false, error: res.error || '发送卡片失败' };
+  }
+
+  async #pushLocalFileToTarget(ch, chatTarget, rawFilePath, { callbackReqId = '', taskTag = '' } = {}) {
+    if (!ch?.gateway?.isOnline) return { ok: false, error: '企业微信通道未连接' };
+    const chatId = bareChatId(chatTarget);
+    if (!chatId) return { ok: false, error: '目标会话无效' };
+
+    const prepared = await prepareOutboundLocalMedia(rawFilePath);
+    if (!prepared.ok) {
+      this.logger.warn(`[${ch.config.name}] 准备上传文件失败：${scrubSecrets(prepared.error)}`);
+      return prepared;
+    }
+
+    const uploaded = await ch.gateway.uploadMedia(prepared.buffer, {
+      type: prepared.mediaType,
+      filename: prepared.filename,
+      md5: prepared.md5,
+    });
+    if (!uploaded.ok) {
+      const errMsg = scrubSecrets(uploaded.error || '素材分片上传失败');
+      this.logger.warn(`[${ch.config.name}] 上传素材「${prepared.filename}」失败：${errMsg}`);
+      return { ok: false, error: errMsg };
+    }
+
+    const chatType = chatKindOf(chatTarget) === 'group' ? 2 : 1;
+    let sendRes = null;
+    if (callbackReqId) {
+      sendRes = await ch.gateway.replyMedia(callbackReqId, uploaded.type || prepared.mediaType, uploaded.mediaId);
+    }
+    if (!sendRes?.ok) {
+      sendRes = await ch.gateway.pushMedia(chatId, uploaded.type || prepared.mediaType, uploaded.mediaId, { chatType });
+    }
+    if (!sendRes.ok) {
+      const errMsg = scrubSecrets(sendRes.error || '发送媒体消息失败');
+      this.logger.warn(`[${ch.config.name}] 推送媒体「${prepared.filename}」失败：${errMsg}`);
+      return { ok: false, error: errMsg };
+    }
+
+    ch.quotes.recordOutbound({
+      text: `[已发送${prepared.mediaType === 'image' ? '图片' : '文件'}: ${prepared.filename}]`,
+      chatTarget,
+      taskTag,
+    });
+    this.logger.info(`[${ch.config.name}] 已上传并发送${prepared.mediaType === 'image' ? '图片' : '文件'}「${prepared.filename}」（${prepared.sizeText} · ${uploaded.chunks} 片）→ ${chatTarget}`);
+    return {
+      ok: true,
+      filename: prepared.filename,
+      mediaType: uploaded.type || prepared.mediaType,
+      mediaId: uploaded.mediaId,
+      chunks: uploaded.chunks,
+    };
   }
 
   // ------------------------------------------------------------------ 入站消息路由
@@ -671,21 +733,52 @@ export class WeComBotService {
 
     await this.#recordLastTarget(ch, chatTarget);
 
-    const msgType = String(body?.msgtype ?? body?.msg_type ?? 'unknown').toLowerCase();
-    if (msgType !== 'text') {
+    const msgType = String(body?.msgtype ?? body?.msg_type ?? 'unknown').trim().toLowerCase();
+    const quoteType = String((body?.quote || body?.quoted_msg || body?.msg_quote)?.msgtype ?? '').trim().toLowerCase();
+    const needsMediaDownload = msgType === 'image' || msgType === 'file' || msgType === 'mixed'
+      || quoteType === 'image' || quoteType === 'file' || quoteType === 'mixed';
+
+    let preStreamId = '';
+    if (needsMediaDownload && callbackReqId) {
+      preStreamId = newFrameReqId('st_in');
+      await ch.gateway?.replyStream(callbackReqId, '📥 已收到附件，正在下载解密…', {
+        streamId: preStreamId,
+        finish: false,
+      });
+    }
+
+    const stageOpts = {
+      channelId: ch.config.id,
+      inboxRoot: this.mediaInboxRoot,
+      fetchImpl: this.mediaFetch,
+      allowHttp: /^ws:\/\//i.test(this.settings.gatewayUrl || ''),
+      now: this.now,
+    };
+    const inbound = await resolveInboundMessageContent(body, stageOpts);
+    if (!inbound.supported) {
       await ch.gateway?.replyOnce(callbackReqId, UNSUPPORTED_MSG_HINT);
       return;
     }
+    if (!inbound.ok) {
+      const errText = `⚠️ ${scrubSecrets(inbound.userError || '解析消息失败')}`;
+      if (preStreamId && callbackReqId) {
+        await ch.gateway?.replyStream(callbackReqId, errText, { streamId: preStreamId, finish: true });
+      } else {
+        await ch.gateway?.replyOnce(callbackReqId, errText);
+      }
+      return;
+    }
 
-    const rawText = typeof body?.text?.content === 'string'
-      ? body.text.content
-      : (typeof body?.content === 'string' ? body.content : '');
+    const rawText = String(inbound.promptText ?? '');
     if (!rawText.trim()) {
       await ch.gateway?.replyOnce(callbackReqId, '消息内容为空，请直接输入你的问题。');
       return;
     }
+    if (inbound.attachments?.length > 0) {
+      this.logger.info(`[${ch.config.name}] 已解密落盘 ${inbound.attachments.length} 个企微附件（${inbound.attachments.map((a) => a.filename).join('、')}）`);
+    }
 
-    const slash = parseInboundSlash(rawText);
+    const slash = msgType === 'text' ? parseInboundSlash(rawText) : null;
     if (slash?.kind === 'reset') {
       if (ch.config.sessionMode === SESSION_MODES.STATELESS) {
         await ch.gateway?.replyOnce(callbackReqId, '🧹 当前机器人已设为「单次问答」模式，每条消息都会自动清空上下文独立执行。');
@@ -741,6 +834,40 @@ export class WeComBotService {
       return;
     }
 
+    if (slash?.kind === 'send') {
+      const effectiveOwnerId = resolveEffectiveOwnerId(ch.config);
+      const canRunSend = Boolean(
+        ch.config.sessionMode === SESSION_MODES.PERSONAL
+        && chatKindOf(chatTarget) === 'single'
+        && effectiveOwnerId
+        && senderId
+        && senderId === effectiveOwnerId,
+      );
+      if (!canRunSend) {
+        await ch.gateway?.replyOnce(callbackReqId, '🔒 `/send` 仅在「个人分身」模式下对创建者本人私聊开放。');
+        return;
+      }
+      if (!slash.filePath) {
+        await ch.gateway?.replyOnce(callbackReqId, '用法：`/send <本机文件绝对路径>`（将本机图片或文件分片上传并发送到当前企微私聊）');
+        return;
+      }
+      const sId = preStreamId || `send_${callbackReqId}`;
+      if (callbackReqId) {
+        await ch.gateway?.replyStream(callbackReqId, '📤 正在读取并分片上传本机文件…', { streamId: sId, finish: false });
+      }
+      const sent = await this.#pushLocalFileToTarget(ch, chatTarget, slash.filePath);
+      const summary = sent.ok
+        ? `✅ 已回传${sent.mediaType === 'image' ? '图片' : '文件'}：\`${sent.filename}\`（共 ${sent.chunks} 片）`
+        : `❌ 上传失败：${scrubSecrets(sent.error || '未知错误')}`;
+      if (callbackReqId) {
+        const done = await ch.gateway?.replyStream(callbackReqId, summary, { streamId: sId, finish: true });
+        if (!done?.ok) await this.#pushMarkdownToTarget(ch, chatTarget, summary);
+      } else {
+        await this.#pushMarkdownToTarget(ch, chatTarget, summary);
+      }
+      return;
+    }
+
     let promptText = rawText;
     let forceStateless = false;
     if (slash?.kind === 'once') {
@@ -752,7 +879,8 @@ export class WeComBotService {
       forceStateless = true;
     }
 
-    const quoted = ch.quotes.matchInboundQuote(body, chatTarget);
+    const baseQuoted = ch.quotes.matchInboundQuote(body, chatTarget);
+    const quoted = await enrichInboundMediaQuote(body, baseQuoted, stageOpts);
     const senderName = String(body?.from?.name ?? body?.from?.alias ?? senderId ?? '').trim();
     const { task, ahead } = ch.queue.enqueue({
       text: promptText,
@@ -762,6 +890,7 @@ export class WeComBotService {
       senderName,
       msgId,
       callbackReqId,
+      streamId: preStreamId,
       quoted,
       stateless: forceStateless,
     });
@@ -972,9 +1101,21 @@ export class WeComBotService {
   async finalizeTask(ch, taskId, replyText) {
     const task = ch.queue.find(taskId);
     if (!task) return;
-    const text = String(replyText ?? '').trim();
-    if (text) {
-      await this.#deliverTaskReply(ch, task, text);
+    const raw = String(replyText ?? '').trim();
+    if (raw) {
+      const { cleanedText, files } = extractOutboundMediaDirectives(raw);
+      const textToDeliver = cleanedText || (files.length > 0 ? `📎 已生成并回传 ${files.length} 个附件。` : '');
+      if (textToDeliver) {
+        await this.#deliverTaskReply(ch, task, textToDeliver);
+      }
+      const failedFiles = [];
+      for (const item of files) {
+        const up = await this.#pushLocalFileToTarget(ch, task.chatTarget, item.path);
+        if (!up.ok) failedFiles.push(up.error);
+      }
+      if (failedFiles.length > 0) {
+        await this.#pushMarkdownToTarget(ch, task.chatTarget, `⚠️ 部分附件回传未成功：\n- ${failedFiles.join('\n- ')}`);
+      }
     }
     ch.queue.complete(taskId);
     this.#emitStatusChange();
@@ -1076,14 +1217,23 @@ export class WeComBotService {
         }
         if (res.status === 'ready' && res.text) {
           const target = cur.replyTarget || (slotKey !== STATELESS_SLOT ? slotKey : '');
-          const sent = await this.#pushMarkdownToTarget(ch, target, res.text);
-          if (sent.ok) {
+          const { cleanedText, files } = extractOutboundMediaDirectives(res.text);
+          let deliveredOk = false;
+          if (cleanedText) {
+            const sent = await this.#pushMarkdownToTarget(ch, target, cleanedText);
+            deliveredOk = Boolean(sent.ok);
+          }
+          for (const item of files) {
+            const up = await this.#pushLocalFileToTarget(ch, target, item.path);
+            if (up.ok) deliveredOk = true;
+          }
+          if (deliveredOk) {
             cur.watermarkSigs = res.watermarkSigs || [];
             cur.pendingDraft = null;
             cur.watchUntil = this.now() + this.followUpWatchWindowMs;
             cur.updatedAt = new Date(this.now()).toISOString();
             await this.#saveChannelSessions(ch);
-            this.logger.info(`[${ch.config.name}] 已自动续推异步后续结论 → ${target}（${res.text.length} 字）`);
+            this.logger.info(`[${ch.config.name}] 已自动续推异步后续结论 → ${target}（文本 ${cleanedText.length} 字 · 附件 ${files.length} 个）`);
           }
         }
       });
@@ -1092,11 +1242,15 @@ export class WeComBotService {
 
   // ------------------------------------------------------------------ 可选主动推送（POST /notify）
 
-  async handleProactiveNotify({ markdown, card, bot_name, channel_id, chat_target, chat_key, task_tag } = {}) {
+  async handleProactiveNotify({ markdown, card, file_path, file_paths, bot_name, channel_id, chat_target, chat_key, task_tag } = {}) {
     const hasMd = typeof markdown === 'string' && markdown.trim().length > 0;
     const hasCard = Boolean(card && typeof card === 'object');
-    if (!hasMd && !hasCard) {
-      return { ok: false, status: 400, error: 'markdown 或 card 至少需要提供一项' };
+    const rawFiles = [
+      ...(typeof file_path === 'string' && file_path.trim() ? [file_path.trim()] : []),
+      ...(Array.isArray(file_paths) ? file_paths.map((x) => String(x ?? '').trim()).filter(Boolean) : []),
+    ];
+    if (!hasMd && !hasCard && rawFiles.length === 0) {
+      return { ok: false, status: 400, error: 'markdown、card 或 file_path/file_paths 至少需要提供一项' };
     }
 
     let ch = null;
@@ -1134,14 +1288,28 @@ export class WeComBotService {
     }
 
     const tag = String(task_tag ?? '').trim();
-    const sent = hasCard
-      ? await this.#pushCardToTarget(ch, target, card, hasMd ? markdown.trim() : '', { taskTag: tag })
-      : await this.#pushMarkdownToTarget(ch, target, markdown.trim(), { taskTag: tag });
-    if (!sent.ok) {
-      return { ok: false, status: 502, error: scrubSecrets(sent.error || '发送失败') };
+    if (hasCard) {
+      const sent = await this.#pushCardToTarget(ch, target, card, hasMd ? markdown.trim() : '', { taskTag: tag });
+      if (!sent.ok) return { ok: false, status: 502, error: scrubSecrets(sent.error || '发送卡片失败') };
+    } else if (hasMd) {
+      const sent = await this.#pushMarkdownToTarget(ch, target, markdown.trim(), { taskTag: tag });
+      if (!sent.ok) return { ok: false, status: 502, error: scrubSecrets(sent.error || '发送失败') };
     }
-    this.logger.info(`[${ch.config.name}] 主动通知已送达 ${target}${tag ? `（${tag}）` : ''}`);
-    return { ok: true, data: { channelId: ch.config.id, chatTarget: target } };
+
+    const sentFiles = [];
+    for (const fp of rawFiles) {
+      const up = await this.#pushLocalFileToTarget(ch, target, fp, { taskTag: tag });
+      if (!up.ok) {
+        return {
+          ok: false,
+          status: up.blocked ? 403 : 400,
+          error: scrubSecrets(up.error || '上传附件失败'),
+        };
+      }
+      sentFiles.push({ filename: up.filename, mediaType: up.mediaType, mediaId: up.mediaId });
+    }
+    this.logger.info(`[${ch.config.name}] 主动通知已送达 ${target}${tag ? `（${tag}）` : ''}${sentFiles.length ? ` · 附件 ${sentFiles.length} 个` : ''}`);
+    return { ok: true, data: { channelId: ch.config.id, chatTarget: target, sentFiles } };
   }
 
   // ------------------------------------------------------------------ 定时巡检与聚焦识别
@@ -1166,6 +1334,7 @@ export class WeComBotService {
       ch.dedupe.prune();
     }
     this.#cleanupExpiredQr();
+    await pruneStaleInboxFiles({ inboxRoot: this.mediaInboxRoot, now: this.now }).catch(() => {});
   }
 
   #cleanupExpiredQr() {

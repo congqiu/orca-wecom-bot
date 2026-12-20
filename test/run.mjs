@@ -36,9 +36,17 @@ import {
   NOTIFY_MCP_NAME, buildCleanChildEnv, isAppImageMainBinary,
   isAppImageRootPath, locateOrcaCli, mountNotifyMcp, resolveFocusedTarget,
 } from '../src/orca-bridge.mjs';
+import crypto from 'node:crypto';
 import {
   STORE_KEYS, WeComBotService,
 } from '../src/worker.mjs';
+import {
+  WECOM_UPLOAD_CHUNK_BYTES, WECOM_UPLOAD_MIN_BYTES,
+  checkOutboundPathSafety, decodeWeComAesKey, decryptWeComMedia,
+  downloadAndStageWeComMedia, encryptWeComMedia, extractOutboundMediaDirectives,
+  parseContentDispositionFilename, pkcs7Pad32, pkcs7Unpad32,
+  prepareOutboundLocalMedia, pruneStaleInboxFiles, sniffMediaExtension,
+} from '../src/wecom-media.mjs';
 import {
   invokeLocalNotify, startStdioMcpServer,
 } from '../mcp/notify-mcp.mjs';
@@ -70,7 +78,7 @@ function check(cond, msg) {
 // 1. 基础脱敏、分片与日志环形缓冲
 // ===========================================================================
 
-console.log('\n[1/7] sanitize.mjs 脱敏与 Markdown 分片');
+console.log('\n[1/8] sanitize.mjs 脱敏与 Markdown 分片');
 
 await test('maskToken / scrubSecrets / parseUserList / chunkMarkdown 准确安全', () => {
   check(maskToken('bot_1234567890') === 'bot_…890', '长 token 掩码');
@@ -114,7 +122,7 @@ await test('maskToken / scrubSecrets / parseUserList / chunkMarkdown 准确安�
 // 2. 纯算法 ISO/IEC 18004 二维码编码器 & 扫码协议解析
 // ===========================================================================
 
-console.log('\n[2/7] qr-svg.mjs 纯算法二维码编码与扫码状态机');
+console.log('\n[2/8] qr-svg.mjs 纯算法二维码编码与扫码状态机');
 
 await test('Version 1 / 4 / 7 / 11 (EC-L & EC-M) 矩阵均通过 RS 零伴随式校验并无损还原字节流', () => {
   const samples = [
@@ -186,7 +194,7 @@ await test('扫码创建与轮询协议状态映射准确', async () => {
 // 3. 原生 WHATWG WebSocket 长连接客户端（wecom-ws.mjs）
 // ===========================================================================
 
-console.log('\n[3/7] wecom-ws.mjs 锁定 ALPN http/1.1 的 RFC 6455 长连接客户端');
+console.log('\n[3/8] wecom-ws.mjs 锁定 ALPN http/1.1 的 RFC 6455 长连接客户端');
 
 await test('RFC 6455 握手签名、7/16 位掩码帧编解码、半包拼接与默认 Http1WebSocket 绑定（防止 Undici h2 导致 1006）', () => {
   // RFC 6455 §4.2.2 官方标准测试向量
@@ -286,7 +294,7 @@ await test('aibot_subscribe 握手、二进制帧解码、ping/pong、20KB 流�
 // 4. 跨平台 Orca CLI 寻址与聚焦工作区识别（orca-bridge.mjs）
 // ===========================================================================
 
-console.log('\n[4/7] orca-bridge.mjs 跨平台寻址与聚焦 Bot 识别');
+console.log('\n[4/8] orca-bridge.mjs 跨平台寻址与聚焦 Bot 识别');
 
 await test('Linux AppImage 挂载路径识别、ELECTRON_RUN_AS_NODE 剥离与聚焦目标解析', async () => {
   check(isAppImageRootPath('/tmp/.mount_Orca12345'), '识别 AppImage 挂载根');
@@ -351,7 +359,7 @@ await test('Linux AppImage 挂载路径识别、ELECTRON_RUN_AS_NODE 剥离与�
 // 5. 全链路 Worker：扫码即连、通道级胶囊白名单、多轮会话、/once、/ps、异步子 Worker 自动续推
 // ===========================================================================
 
-console.log('\n[5/7] worker.mjs 全链路端到端流程与异步子 Worker 自动续推');
+console.log('\n[5/8] worker.mjs 全链路端到端流程与异步子 Worker 自动续推');
 
 await test('零表单扫码即连 + 通道级胶囊白名单隔离 + 持久多轮/流式气泡/多人隔离 + /once + /ps + 子 Worker 第二轮自动续推', async () => {
   FakeWebSocket.instances = [];
@@ -780,7 +788,7 @@ await test('零表单扫码即连 + 通道级胶囊白名单隔离 + 持久多�
 // 6. 本地主动通知回环服务、0600 权限与 stdio MCP SSRF 防护
 // ===========================================================================
 
-console.log('\n[6/7] notify-server.mjs & mcp/notify-mcp.mjs 主动推送与安全防护');
+console.log('\n[6/8] notify-server.mjs & mcp/notify-mcp.mjs 主动推送与安全防护');
 
 await test('127.0.0.1 回环鉴权、0600 runtime.json、stdio JSON-RPC 协议闭环与非回环 SSRF 拦截', async () => {
   const validLocal = makeEndpoint('http', '127.0.0.1:51234');
@@ -902,7 +910,7 @@ await test('127.0.0.1 回环鉴权、0600 runtime.json、stdio JSON-RPC 协议�
 // 7. Orca 社区收录规范、Manifest v2 与 ui/panel.html 编码及 RPC 一致性审计
 // ===========================================================================
 
-console.log('\n[7/7] orca-plugin.json 社区发布规范与 ui/panel.html 安全审计');
+console.log('\n[7/8] orca-plugin.json 社区发布规范与 ui/panel.html 安全审计');
 
 await test('清单符合 Orca Manifest v2 规范、无保留 orca- ID 前缀、icon 属于官方内置枚举、面板带 UTF-8 BOM 且 RPC 100% 闭环', () => {
   const ALLOWED_ORCA_PANEL_ICONS = new Set([
@@ -972,6 +980,473 @@ await test('清单符合 Orca Manifest v2 规范、无保留 orca- ID 前缀、i
   ]);
   for (const rpcName of rpcCallsInHtml) {
     check(validRpcs.has(rpcName), `面板调用的 RPC ${rpcName} 必须在 Worker 中有对应处理器`);
+  }
+});
+
+// ===========================================================================
+// 8. 多模态图片/文件/图文混排 AES-256-CBC 本地解密落盘与三步分片上传回传
+// ===========================================================================
+
+console.log('\n[8/8] wecom-media.mjs 多模态 AES-256-CBC 解密落盘与三步分片上传回传');
+
+await test('AES-256-CBC + 32 字节 PKCS#7 全填充长度 (1..32)、43 位无补位 aeskey、RFC 5987 中文文件名、魔数嗅探与敏感路径拦截', async () => {
+  const rawKey = crypto.randomBytes(32);
+  const key43 = rawKey.toString('base64').replace(/=+$/, '');
+  assert.equal(key43.length, 43, '企微典型 43 字符无 = Base64 aeskey');
+  assert.deepEqual(decodeWeComAesKey(key43), rawKey);
+
+  // 遍历 0..64 字节明文，完整覆盖 PKCS#7 填充长度 1..32（含 >16 字节与整块 32 字节填充）
+  for (let len = 0; len <= 64; len++) {
+    const plain = crypto.randomBytes(len);
+    const padded = pkcs7Pad32(plain);
+    assert.equal(padded.length % 32, 0);
+    const padByte = padded[padded.length - 1];
+    assert.ok(padByte >= 1 && padByte <= 32);
+    assert.deepEqual(pkcs7Unpad32(padded), plain);
+
+    if (len > 0) {
+      const enc = encryptWeComMedia(plain, key43);
+      const dec = decryptWeComMedia(enc, key43);
+      assert.deepEqual(dec, plain, `长度 ${len} (pad=${padByte}) 往返加解密须 100% 无损`);
+    }
+  }
+  check(true, 'AES-256-CBC + 32 字节 PKCS#7 全填充区间 (pad=1..32) 零误差还原');
+
+  assert.equal(
+    parseContentDispositionFilename("attachment; filename*=UTF-8''%E6%9C%88%E5%BA%A6%E6%8A%A5%E8%A1%A8_2026.csv"),
+    '月度报表_2026.csv',
+  );
+  assert.equal(
+    parseContentDispositionFilename('attachment; filename="%E6%9E%B6%E6%9E%84%E5%9B%BE.png"'),
+    '架构图.png',
+  );
+  const latin1Header = `attachment; filename="${Buffer.from('对账单.pdf', 'utf8').toString('latin1')}"`;
+  assert.equal(parseContentDispositionFilename(latin1Header), '对账单.pdf');
+
+  const pngMagic = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x01]);
+  const jpgMagic = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]);
+  const pdfMagic = Buffer.from('%PDF-1.7\nhello', 'ascii');
+  assert.equal(sniffMediaExtension(pngMagic, 'image'), '.png');
+  assert.equal(sniffMediaExtension(jpgMagic, 'image'), '.jpg');
+  assert.equal(sniffMediaExtension(pdfMagic, 'file'), '.pdf');
+  check(true, 'Content-Disposition 中文文件名解码与二进制魔数嗅探准确');
+
+  // SSRF 回环与非加密协议拦截（未注入自定义测试 fetch 时）
+  await assert.rejects(
+    () => downloadAndStageWeComMedia({ url: makeEndpoint('https', '127.0.0.1:8443', '/secret') }),
+    /安全拦截/,
+  );
+  await assert.rejects(
+    () => downloadAndStageWeComMedia({ url: makeEndpoint('http', 'media.wecom.local', '/plain'), allowHttp: false }),
+    /拒绝非加密协议/,
+  );
+  check(true, '入站媒体下载默认阻断 127.0.0.1 回环 SSRF 与明文 HTTP');
+
+  // 内联回传指令提取：忽略三反引号代码块与行内反引号，提取真实指令与本地存在图片
+  const sampleDir = path.join(TMP_HOME, 'outbound-samples');
+  fs.mkdirSync(sampleDir, { recursive: true });
+  const chartPng = path.join(sampleDir, 'chart.png');
+  const shortTxt = path.join(sampleDir, 'tiny.txt');
+  const envSecret = path.join(sampleDir, '.env.production');
+  const pemKey = path.join(sampleDir, 'server.key');
+  const symToKey = path.join(sampleDir, 'innocent.txt');
+  fs.writeFileSync(chartPng, Buffer.concat([pngMagic, Buffer.alloc(64, 0x42)]));
+  fs.writeFileSync(shortTxt, 'ok\n', 'utf8');
+  fs.writeFileSync(envSecret, 'DB_PASS=secret123\n', 'utf8');
+  fs.writeFileSync(pemKey, 'PRIVATE_KEY_DATA', 'utf8');
+  fs.symlinkSync(pemKey, symToKey);
+
+  const agentReply = [
+    '图表与报表已生成：',
+    `![耗时分布](${chartPng})`,
+    '示例代码 `[[wecom:file:/tmp/should_ignore_inline.txt]]` 不会触发上传：',
+    '```markdown',
+    '[[wecom:file:/tmp/should_ignore_fenced.txt]]',
+    '```',
+    `[[wecom:file:${shortTxt}]]`,
+    `[[wecom:image:${chartPng}]]`,
+  ].join('\n');
+
+  const extracted = extractOutboundMediaDirectives(agentReply);
+  assert.equal(extracted.files.length, 2, '自动跳过代码块/行内反引号示例并对相同路径去重');
+  assert.equal(extracted.files[0].path, chartPng);
+  assert.equal(extracted.files[1].path, shortTxt);
+  check(!extracted.cleanedText.includes('[[wecom:file:' + shortTxt), '正文已剥离真实 [[wecom:...]] 指令');
+  check(extracted.cleanedText.includes('should_ignore_inline.txt') && extracted.cleanedText.includes('should_ignore_fenced.txt'), '正文完整保留代码块中的示例文本');
+
+  const prepImg = await prepareOutboundLocalMedia(chartPng);
+  assert.equal(prepImg.ok, true);
+  assert.equal(prepImg.mediaType, 'image');
+
+  const prepTiny = await prepareOutboundLocalMedia(shortTxt);
+  assert.equal(prepTiny.ok, true);
+  assert.equal(prepTiny.mediaType, 'file');
+  assert.equal(prepTiny.size, WECOM_UPLOAD_MIN_BYTES, '1~4 字节短文本自动填充至企微最小 5 字节要求');
+
+  assert.ok(checkOutboundPathSafety('/Users/demo/.ssh/id_rsa')?.includes('安全拦截'));
+  assert.ok(checkOutboundPathSafety('/etc/passwd')?.includes('安全拦截'));
+  assert.ok(checkOutboundPathSafety('/Users/demo/.orca-wecom-bot/runtime.json')?.includes('安全拦截'));
+  const blockedEnv = await prepareOutboundLocalMedia(envSecret);
+  assert.equal(blockedEnv.ok, false);
+  assert.equal(blockedEnv.blocked, true);
+  const blockedSym = await prepareOutboundLocalMedia(symToKey);
+  assert.equal(blockedSym.ok, false);
+  assert.equal(blockedSym.blocked, true);
+  check(true, 'realpath 软链解析后严格拦截私钥、.env、/etc 与 runtime.json 外发');
+});
+
+await test('端到端：入站加密 image / file / mixed / 语音 / 引用附图落盘 (0600 + 7天清理) & 出站多分片重试回传 + wecom_notify 附件 + /send 权限门禁', async () => {
+  FakeWebSocket.instances = [];
+  FakeWebSocket.autoAuthReject = false;
+
+  let clock = Date.now();
+  const host = createFakeOrcaHost({
+    initialWorkspace: { displayName: 'coordinator-hub', branch: '' },
+  });
+  const inboxRoot = path.join(TMP_HOME, 'e2e-inbox');
+  const outboxDir = path.join(TMP_HOME, 'e2e-outbox');
+  fs.mkdirSync(outboxDir, { recursive: true });
+
+  const bigReportPath = path.join(outboxDir, 'perf_trace_2026.bin');
+  const bigReportBuf = crypto.randomBytes(WECOM_UPLOAD_CHUNK_BYTES * 2 + 77_777);
+  fs.writeFileSync(bigReportPath, bigReportBuf);
+
+  const outImgPath = path.join(outboxDir, 'flamegraph.png');
+  const outImgBuf = Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    crypto.randomBytes(2048),
+  ]);
+  fs.writeFileSync(outImgPath, outImgBuf);
+
+  const followUpCsvPath = path.join(outboxDir, 'worker_summary.csv');
+  const followUpCsvBuf = Buffer.from('module,p99_ms\ngateway,12.4\nbridge,8.1\n', 'utf8');
+  fs.writeFileSync(followUpCsvPath, followUpCsvBuf);
+
+  const dotEnvPath = path.join(outboxDir, '.env');
+  fs.writeFileSync(dotEnvPath, 'SECRET=123456', 'utf8');
+
+  const mediaCdn = new Map();
+  const registerEncryptedAsset = (urlPath, plainBuf, { disposition = '' } = {}) => {
+    const key = crypto.randomBytes(32);
+    const aeskey = key.toString('base64').replace(/=+$/, '');
+    const enc = encryptWeComMedia(plainBuf, aeskey);
+    const url = makeEndpoint('https', 'cdn.wecom.local', urlPath);
+    mediaCdn.set(url, { enc, disposition });
+    return { url, aeskey };
+  };
+
+  const inboundPngPlain = Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    Buffer.from('SCREENSHOT_PAYLOAD_2026', 'utf8'),
+  ]);
+  const inboundCsvPlain = Buffer.from('order_id,amount\nA100,99.50\n', 'utf8');
+  const mixedImgPlain = Buffer.concat([
+    Buffer.from([0xff, 0xd8, 0xff, 0xe0]),
+    Buffer.from('MIXED_JPG_CONTENT_PADDING_OVER_16_BYTES_TEST', 'utf8'),
+  ]);
+  const quotedImgPlain = Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    Buffer.from('QUOTED_BUG_IMAGE', 'utf8'),
+  ]);
+
+  const imgAsset = registerEncryptedAsset('/media/shot1', inboundPngPlain);
+  const csvAsset = registerEncryptedAsset('/media/file1', inboundCsvPlain, {
+    disposition: "attachment; filename*=UTF-8''%E6%9C%88%E5%BA%A6%E5%AF%B9%E8%B4%A6%E5%8D%95_2026.csv",
+  });
+  const mixAsset = registerEncryptedAsset('/media/mix1', mixedImgPlain);
+  const quoteAsset = registerEncryptedAsset('/media/quote1', quotedImgPlain);
+
+  const fakeMediaFetch = async (url) => {
+    const hit = mediaCdn.get(url);
+    if (!hit) return { ok: false, status: 404, headers: new Map(), arrayBuffer: async () => new ArrayBuffer(0) };
+    const headers = {
+      get(k) {
+        const lk = String(k).toLowerCase();
+        if (lk === 'content-disposition') return hit.disposition;
+        if (lk === 'content-length') return String(hit.enc.length);
+        return '';
+      },
+    };
+    return {
+      ok: true,
+      status: 200,
+      headers,
+      arrayBuffer: async () => hit.enc.buffer.slice(hit.enc.byteOffset, hit.enc.byteOffset + hit.enc.byteLength),
+    };
+  };
+
+  const sessionsDb = new Map([
+    ['sess_home', { state: 'done', messages: [{ id: 'm0', role: 'assistant', content: 'Ready' }] }],
+  ]);
+  let tabSeq = 0;
+  let reqSeq = 0;
+  let nextAssistantReply = null;
+
+  const fakeRunCli = async (args) => {
+    if (args[0] === 'bot' && args[1] === 'list') {
+      return { ok: true, code: 0, stdout: JSON.stringify({ bots: [{ id: 'b1', name: 'Coordinator', path: '/Users/demo/orca/coordinator-hub' }] }), stderr: '' };
+    }
+    if (args[0] === 'bot' && args[1] === 'chats') {
+      return {
+        ok: true,
+        code: 0,
+        stdout: JSON.stringify({
+          homeChatId: 'sess_home',
+          workspaceSelector: 'path:/Users/demo/orca/coordinator-hub',
+          chats: [{ id: 'sess_home', title: 'Home Chat', isHome: true }],
+        }),
+        stderr: '',
+      };
+    }
+    if (args[0] === 'agent' && args[1] === 'launch') {
+      const id = `sess_m_${++tabSeq}`;
+      sessionsDb.set(id, { state: 'done', messages: [] });
+      return { ok: true, code: 0, stdout: JSON.stringify({ sessionId: id }), stderr: '' };
+    }
+    if (args[0] === 'agent' && args[1] === 'read') {
+      const bare = args[2].replace(/^orca_session_id:/, '');
+      const sess = sessionsDb.get(bare);
+      return { ok: true, code: 0, stdout: JSON.stringify({ state: sess.state, messages: sess.messages }), stderr: '' };
+    }
+    if (args[0] === 'agent' && args[1] === 'send') {
+      const bare = args[2].replace(/^orca_session_id:/, '');
+      const text = args[3];
+      const sess = sessionsDb.get(bare);
+      const rid = `r_${++reqSeq}`;
+      sess.messages.push({ id: `u_${reqSeq}`, role: 'user', content: text });
+      const reply = typeof nextAssistantReply === 'function' ? nextAssistantReply(text) : `已收到(${bare})`;
+      sess.messages.push({ id: `a_${reqSeq}`, role: 'assistant', content: reply });
+      return { ok: true, code: 0, stdout: JSON.stringify({ requestId: rid }), stderr: '' };
+    }
+    if (args[0] === 'agent' && args[1] === 'wait') {
+      return { ok: true, code: 0, stdout: JSON.stringify({ status: 'done' }), stderr: '' };
+    }
+    return { ok: true, code: 0, stdout: '{}', stderr: '' };
+  };
+
+  const svc = new WeComBotService({
+    orca: host,
+    WebSocketImpl: FakeWebSocket,
+    now: () => clock,
+    runCli: fakeRunCli,
+    mediaFetch: fakeMediaFetch,
+    mediaInboxRoot: inboxRoot,
+    followUpIntervalMs: 0,
+    streamPollMs: 0,
+  });
+  await svc.start();
+
+  try {
+    const created = await svc.dispatchPanelRpc('wecom-bot.channel.create', {
+      botName: 'Coordinator',
+      botId: 'aib_media_1',
+      secret: 'sec_media_1',
+      allowedUsers: 'alex, alice',
+    });
+    assert.equal(created.ok, true);
+    await svc.dispatchPanelRpc('wecom-bot.channel.setOwner', { id: created.id, userId: 'alex' });
+    await flushAsync();
+
+    const sock = FakeWebSocket.instances[0];
+
+    // 1) 入站加密图片 + Agent 回复内联回传（1 张 PNG 图片 + 1 个 3 分片大文件，且模拟第 1 号分片网络抖动自动重试）
+    sock.failOnceChunkIndex = 1;
+    nextAssistantReply = () => [
+      '我已分析完你的截图，火焰图与完整采样文件如下：',
+      `![火焰图](${outImgPath})`,
+      `[[wecom:file:${bigReportPath}]]`,
+    ].join('\n');
+
+    sock.emitServerFrame({
+      cmd: 'aibot_msg_callback',
+      headers: { req_id: 'cb_img_1' },
+      body: {
+        msgid: 'm_img_1',
+        chattype: 'single',
+        from: { userid: 'alex', name: 'Alex' },
+        msgtype: 'image',
+        image: { url: imgAsset.url, aeskey: imgAsset.aeskey },
+      },
+    });
+    await flushAsync(140);
+    nextAssistantReply = null;
+
+    check(
+      sock.sentFrames.some((f) => f.cmd === 'aibot_respond_msg' && f.headers?.req_id === 'cb_img_1' && f.body?.stream?.content?.includes('已收到附件，正在下载解密')),
+      '入站图片第一时间推送流式下载解密回执气泡',
+    );
+
+    const tab1 = sessionsDb.get('sess_m_1');
+    const userImgPrompt = tab1.messages.find((m) => m.role === 'user').content;
+    const extractBacktickPath = (str, label) => {
+      const idx = str.indexOf(label);
+      if (idx < 0) return '';
+      const tick1 = str.indexOf('`', idx);
+      const tick2 = tick1 >= 0 ? str.indexOf('`', tick1 + 1) : -1;
+      return tick2 > tick1 ? str.slice(tick1 + 1, tick2) : '';
+    };
+    const stagedImgPath = extractBacktickPath(userImgPrompt, '本地路径:');
+    check(Boolean(stagedImgPath), '传入 Orca 会话的提示词包含解密落盘后的本地文件绝对路径');
+    assert.deepEqual(fs.readFileSync(stagedImgPath), inboundPngPlain, '落盘 PNG 明文与原始字节 100% 一致');
+    if (process.platform !== 'win32') {
+      assert.equal(fs.statSync(stagedImgPath).mode & 0o777, 0o600, '解密落盘附件权限必须严格为 0600');
+    }
+
+    const finalStream = sock.sentFrames.find(
+      (f) => f.cmd === 'aibot_respond_msg' && f.headers?.req_id === 'cb_img_1' && f.body?.stream?.finish === true,
+    );
+    check(Boolean(finalStream) && !finalStream.body.stream.content.includes('[[wecom:file:'), '最终回复气泡自动剥离内联文件指令');
+    assert.equal(sock.uploadedMedia.length, 2, '自动完成图片 + 3 分片大文件共 2 个素材上传');
+    assert.equal(sock.uploadedMedia[0].type, 'image');
+    assert.deepEqual(sock.uploadedMedia[0].buffer, outImgBuf);
+    assert.equal(sock.uploadedMedia[1].type, 'file');
+    assert.equal(sock.uploadedMedia[1].totalChunks, 3, '1.15 MiB 文件按 512 KiB 切分为 3 片并通过抖动重试');
+    assert.deepEqual(sock.uploadedMedia[1].buffer, bigReportBuf, '3 分片 Base64 重组后 MD5 与字节流零损一致');
+    check(
+      sock.sentFrames.some((f) => f.cmd === 'aibot_send_msg' && f.body?.chat_type === 1 && f.body?.msgtype === 'image' && f.body?.image?.media_id === sock.uploadedMedia[0].mediaId),
+      '单聊图片推送携带显式 chat_type: 1 与 image.media_id',
+    );
+    check(
+      sock.sentFrames.some((f) => f.cmd === 'aibot_send_msg' && f.body?.chat_type === 1 && f.body?.msgtype === 'file' && f.body?.file?.media_id === sock.uploadedMedia[1].mediaId),
+      '单聊大文件推送携带显式 chat_type: 1 与 file.media_id',
+    );
+
+    // 2) 入站加密文件（Content-Disposition 中文文件名还原）+ 图文混排 (mixed) + 语音 (voice) + 引用加密图片 (quote)
+    sock.emitServerFrame({
+      cmd: 'aibot_msg_callback',
+      headers: { req_id: 'cb_file_1' },
+      body: {
+        msgid: 'm_file_1',
+        chattype: 'single',
+        from: { userid: 'alex', name: 'Alex' },
+        msgtype: 'file',
+        file: { url: csvAsset.url, aeskey: csvAsset.aeskey },
+      },
+    });
+    await flushAsync(60);
+    sock.emitServerFrame({
+      cmd: 'aibot_msg_callback',
+      headers: { req_id: 'cb_mix_1' },
+      body: {
+        aibotid: 'aib_media_1',
+        msgid: 'm_mix_1',
+        chattype: 'group',
+        chatid: 'wr_dev_grp',
+        from: { userid: 'alice', name: 'Alice' },
+        msgtype: 'mixed',
+        mixed: {
+          msg_item: [
+            { msgtype: 'text', text: { content: '请对比这张线上报错截图：' } },
+            { msgtype: 'image', image: { url: mixAsset.url, aeskey: mixAsset.aeskey } },
+          ],
+        },
+      },
+    });
+    sock.emitServerFrame({
+      cmd: 'aibot_msg_callback',
+      headers: { req_id: 'cb_voice_quote_1' },
+      body: {
+        msgid: 'm_vq_1',
+        chattype: 'single',
+        from: { userid: 'alex', name: 'Alex' },
+        msgtype: 'voice',
+        voice: { content: '帮我看看刚才引用的那张报错图怎么修' },
+        quote: {
+          msgtype: 'image',
+          image: { url: quoteAsset.url, aeskey: quoteAsset.aeskey },
+        },
+      },
+    });
+    await flushAsync(140);
+
+    const alexPrompts = tab1.messages.filter((m) => m.role === 'user').map((m) => m.content);
+    check(alexPrompts[1].includes('月度对账单_2026.csv'), '加密文件通过 Content-Disposition 准确还原 UTF-8 中文文件名');
+    const stagedCsvPath = extractBacktickPath(alexPrompts[1], '本地路径:');
+    assert.deepEqual(fs.readFileSync(stagedCsvPath), inboundCsvPlain);
+
+    const grpTab = sessionsDb.get('sess_m_2');
+    const grpMixPrompt = grpTab.messages[0].content;
+    check(grpMixPrompt.includes('请对比这张线上报错截图：') && grpMixPrompt.includes('附图 #1:') && grpMixPrompt.includes('.jpg'), '图文混排消息保持文字与解密图片顺序并自动嗅探 .jpg 后缀');
+
+    check(
+      alexPrompts[2].includes('[企业微信语音转文字]') && alexPrompts[2].includes('帮我看看刚才引用的那张报错图怎么修') && alexPrompts[2].includes('[引用消息]') && alexPrompts[2].includes('> [企业微信发来图片]'),
+      '语音转文字与长按引用的加密图片一并解密注入上下文',
+    );
+
+    // 3) 子 Worker 异步第二轮续推中包含 [[wecom:file:...]] 时自动上传附件并显式带群聊 chat_type: 2
+    grpTab.state = 'done';
+    grpTab.messages.push(
+      { id: 'u_sub', role: 'user', content: '[Subagent wakeup]' },
+      { id: 'a_sub', role: 'assistant', content: `群内异步压测汇总已出炉\n[[wecom:file:${followUpCsvPath}]]` },
+    );
+    await svc.pollAsyncFollowUps();
+    check(
+      sock.sentFrames.some((f) => f.cmd === 'aibot_send_msg' && f.body?.chatid === 'wr_dev_grp' && f.body?.chat_type === 2 && f.body?.msgtype === 'file'),
+      '子 Worker 异步续推向企微群回传附件时携带 chat_type: 2 (群聊)',
+    );
+
+    // 4) wecom_notify / handleProactiveNotify 支持 file_path 主动推送附件，并拦截敏感文件
+    const notifyOk = await svc.handleProactiveNotify({
+      bot_name: 'Coordinator',
+      chat_target: 'single:alex',
+      markdown: '📊 定时巡检完成，详见附件 CSV',
+      file_path: followUpCsvPath,
+      task_tag: 'Nightly-CSV',
+    });
+    assert.equal(notifyOk.ok, true);
+    assert.equal(notifyOk.data.sentFiles.length, 1);
+    assert.equal(notifyOk.data.sentFiles[0].filename, 'worker_summary.csv');
+
+    const notifyBlocked = await svc.handleProactiveNotify({
+      bot_name: 'Coordinator',
+      chat_target: 'single:alex',
+      file_path: dotEnvPath,
+    });
+    assert.equal(notifyBlocked.ok, false);
+    assert.equal(notifyBlocked.status, 403, '主动推送敏感 .env 文件返回 403 安全拦截');
+
+    // 5) /send <本地路径> 严格遵循「个人分身 + 创建者本人 + 单聊」三重安全门禁（与 /ps 同级）
+    const uploadsBeforeSend = sock.uploadedMedia.length;
+    sock.emitServerFrame({
+      cmd: 'aibot_msg_callback',
+      headers: { req_id: 'cb_send_shared_deny' },
+      body: { msgid: 'm_send_1', chattype: 'single', from: { userid: 'alex' }, msgtype: 'text', text: { content: `/send ${followUpCsvPath}` } },
+    });
+    await flushAsync(60);
+    assert.equal(sock.uploadedMedia.length, uploadsBeforeSend, '对外/群助手模式下禁止执行 /send 导出本机文件');
+
+    await svc.dispatchPanelRpc('wecom-bot.channel.update', { id: created.id, sessionMode: 'personal' });
+    sock.emitServerFrame({
+      cmd: 'aibot_msg_callback',
+      headers: { req_id: 'cb_send_alice_deny' },
+      body: { msgid: 'm_send_2', chattype: 'single', from: { userid: 'alice' }, msgtype: 'text', text: { content: `/send ${followUpCsvPath}` } },
+    });
+    sock.emitServerFrame({
+      cmd: 'aibot_msg_callback',
+      headers: { req_id: 'cb_send_grp_deny' },
+      body: { aibotid: 'aib_media_1', msgid: 'm_send_3', chattype: 'group', chatid: 'wr_dev_grp', from: { userid: 'alex' }, msgtype: 'text', text: { content: `/send ${followUpCsvPath}` } },
+    });
+    await flushAsync(60);
+    assert.equal(sock.uploadedMedia.length, uploadsBeforeSend, '个人分身模式下非本人私聊与群聊同样禁止执行 /send');
+
+    sock.emitServerFrame({
+      cmd: 'aibot_msg_callback',
+      headers: { req_id: 'cb_send_owner_ok' },
+      body: { msgid: 'm_send_4', chattype: 'single', from: { userid: 'alex' }, msgtype: 'text', text: { content: `/send ${outImgPath}` } },
+    });
+    await flushAsync(100);
+    assert.equal(sock.uploadedMedia.length, uploadsBeforeSend + 1, '个人分身模式下创建者本人单聊成功执行 /send 回传图片');
+    check(
+      sock.sentFrames.some((f) => f.headers?.req_id === 'cb_send_owner_ok' && f.body?.stream?.finish === true && f.body?.stream?.content?.includes('flamegraph.png')),
+      '/send 完成后原位更新流式回执汇报文件名与分片数',
+    );
+
+    // 6) housekeep() 自动清理超过 7 天的收件箱过期解密缓存
+    clock += 8 * 24 * 60 * 60 * 1000;
+    const pruned = await pruneStaleInboxFiles({ inboxRoot, now: () => clock });
+    check(pruned.removed >= 4, '超过 7 天的本地解密附件缓存自动清理完毕');
+  } finally {
+    await svc.stop();
   }
 });
 

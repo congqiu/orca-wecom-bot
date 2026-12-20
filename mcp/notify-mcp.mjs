@@ -29,17 +29,26 @@ export function validateLoopback(rawUrl) {
 
 export const TOOL_SPEC = {
   name: 'wecom_notify',
-  description: '主动向企业微信会话推送一条 Markdown 消息或模板卡片（适用于定时巡检、构建告警、PR 审查汇总等无用户提问触发的主动通知场景）。',
+  description: '主动向企业微信会话推送 Markdown 消息、模板卡片或本机图片/文件附件（适用于定时巡检、构建告警、报告导出等主动通知场景）。',
   inputSchema: {
     type: 'object',
     properties: {
       markdown: {
         type: 'string',
-        description: '要发送的 Markdown 正文（与 card 二选一或同时提供作为引用摘要）。',
+        description: '可选：要发送的 Markdown 正文（与 card / file_path / file_paths 至少提供一项）。',
       },
       card: {
         type: 'object',
         description: '可选：企业微信 template_card 对象。',
+      },
+      file_path: {
+        type: 'string',
+        description: '可选：单个本机图片或文件的绝对路径（<= 20MB），插件将自动通过长连接分片上传并推送至企业微信。',
+      },
+      file_paths: {
+        type: 'array',
+        items: { type: 'string' },
+        description: '可选：多个本机图片或文件的绝对路径数组。',
       },
       bot_name: {
         type: 'string',
@@ -87,7 +96,7 @@ export async function invokeLocalNotify(args = {}, opts = {}) {
   }
 
   const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), 15_000);
+  const timer = setTimeout(() => ctrl.abort(), 60_000);
   try {
     const res = await fetchFn(`${baseUrl}/notify`, {
       method: 'POST',
@@ -98,6 +107,8 @@ export async function invokeLocalNotify(args = {}, opts = {}) {
       body: JSON.stringify({
         markdown: args.markdown,
         card: args.card,
+        file_path: args.file_path,
+        file_paths: args.file_paths,
         bot_name: args.bot_name,
         chat_target: args.chat_target ?? args.chat_key,
         task_tag: args.task_tag,

@@ -38,6 +38,7 @@ export class TaskQueue {
     senderName = '',
     msgId = '',
     callbackReqId = '',
+    streamId = '',
     quoted = null,
     stateless = false,
   }) {
@@ -54,7 +55,7 @@ export class TaskQueue {
       senderName: String(senderName ?? ''),
       msgId: String(msgId ?? ''),
       callbackReqId: String(callbackReqId ?? ''),
-      streamId: `st_${taskId}`,
+      streamId: String(streamId || `st_${taskId}`),
       streamOpen: Boolean(callbackReqId),
       quoted: quoted ? clonePlain(quoted) : null,
       stateless: Boolean(stateless),

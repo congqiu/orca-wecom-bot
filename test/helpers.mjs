@@ -1,6 +1,7 @@
 // 测试辅助工具：独立 ISO/IEC 18004 二维码解码校验器 + 内存版 Orca 宿主 & Fake WHATWG WebSocket。
 
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 
 export const makeEndpoint = (proto, hostPort, suffix = '') => `${proto}://${hostPort}${suffix}`;
 export const flushAsync = (ms = 20) => new Promise((r) => setTimeout(r, ms));
@@ -275,6 +276,10 @@ export class FakeWebSocket {
     this.url = url;
     this.readyState = 0;
     this.sentFrames = [];
+    this.uploadedMedia = [];
+    this._uploads = new Map();
+    this._uploadSeq = 0;
+    this.failOnceChunkIndex = -1;
     this.closed = false;
     this.closeCode = 0;
     this.onopen = null;
@@ -303,6 +308,102 @@ export class FakeWebSocket {
         } else {
           this.emitServerFrame({ headers: { req_id: reqId }, errcode: 0, errmsg: 'ok' });
         }
+      });
+      return;
+    }
+
+    if (frame.cmd === 'aibot_upload_media_init') {
+      queueMicrotask(() => {
+        if (this.closed) return;
+        const b = frame.body || {};
+        if (!b.total_size || b.total_size < 5 || !b.total_chunks || b.total_chunks > 100) {
+          this.emitServerFrame({ headers: { req_id: reqId }, errcode: 40004, errmsg: 'invalid media size or chunks' });
+          return;
+        }
+        const uploadId = `up_${++this._uploadSeq}`;
+        this._uploads.set(uploadId, {
+          type: b.type,
+          filename: b.filename,
+          totalSize: b.total_size,
+          totalChunks: b.total_chunks,
+          md5: String(b.md5 || '').toLowerCase(),
+          chunks: new Array(b.total_chunks).fill(null),
+        });
+        this.emitServerFrame({
+          headers: { req_id: reqId },
+          errcode: 0,
+          errmsg: 'ok',
+          body: { upload_id: uploadId },
+        });
+      });
+      return;
+    }
+
+    if (frame.cmd === 'aibot_upload_media_chunk') {
+      queueMicrotask(() => {
+        if (this.closed) return;
+        const b = frame.body || {};
+        const rec = this._uploads.get(b.upload_id);
+        if (!rec || !Number.isInteger(b.chunk_index) || b.chunk_index < 0 || b.chunk_index >= rec.totalChunks) {
+          this.emitServerFrame({ headers: { req_id: reqId }, errcode: 40005, errmsg: 'invalid upload_id or chunk_index' });
+          return;
+        }
+        if (this.failOnceChunkIndex === b.chunk_index) {
+          this.failOnceChunkIndex = -1;
+          this.emitServerFrame({ headers: { req_id: reqId }, errcode: 45009, errmsg: 'transient chunk network jitter' });
+          return;
+        }
+        const chunkBuf = Buffer.from(String(b.base64_data || ''), 'base64');
+        if (chunkBuf.length > 512 * 1024) {
+          this.emitServerFrame({ headers: { req_id: reqId }, errcode: 40006, errmsg: 'chunk exceeds 512KB' });
+          return;
+        }
+        rec.chunks[b.chunk_index] = chunkBuf;
+        this.emitServerFrame({ headers: { req_id: reqId }, errcode: 0, errmsg: 'ok' });
+      });
+      return;
+    }
+
+    if (frame.cmd === 'aibot_upload_media_finish') {
+      queueMicrotask(() => {
+        if (this.closed) return;
+        const b = frame.body || {};
+        const rec = this._uploads.get(b.upload_id);
+        if (!rec || rec.chunks.some((c) => !Buffer.isBuffer(c))) {
+          this.emitServerFrame({ headers: { req_id: reqId }, errcode: 40007, errmsg: 'missing upload chunks' });
+          return;
+        }
+        const merged = Buffer.concat(rec.chunks);
+        const actualMd5 = crypto.createHash('md5').update(merged).digest('hex');
+        if (merged.length !== rec.totalSize || (rec.md5 && actualMd5 !== rec.md5)) {
+          this.emitServerFrame({
+            headers: { req_id: reqId },
+            errcode: 40008,
+            errmsg: `size/md5 mismatch (${merged.length}/${rec.totalSize}, ${actualMd5}/${rec.md5})`,
+          });
+          return;
+        }
+        const mediaId = `media_${this._uploadSeq}_${actualMd5.slice(0, 8)}`;
+        this.uploadedMedia.push({
+          uploadId: b.upload_id,
+          mediaId,
+          type: rec.type,
+          filename: rec.filename,
+          totalChunks: rec.totalChunks,
+          md5: actualMd5,
+          buffer: merged,
+        });
+        this._uploads.delete(b.upload_id);
+        this.emitServerFrame({
+          headers: { req_id: reqId },
+          errcode: 0,
+          errmsg: 'ok',
+          body: {
+            type: rec.type,
+            media_id: mediaId,
+            created_at: String(Math.floor(Date.now() / 1000)),
+          },
+        });
       });
       return;
     }

@@ -710,17 +710,19 @@ export class WeComGatewayClient {
   }
 
 
-  async pushMarkdown(chatId, markdown) {
+  async pushMarkdown(chatId, markdown, { chatType = 0 } = {}) {
     const target = String(chatId ?? '').trim();
     if (!target) return { ok: false, error: '目标 chatId 为空' };
     const chunks = chunkMarkdown(markdown);
     if (chunks.length === 0) return { ok: false, error: '推送内容为空' };
+    const cType = (chatType === 1 || chatType === 2) ? chatType : 0;
     for (const part of chunks) {
       const r = await this.#requestFrame({
         cmd: 'aibot_send_msg',
         headers: { req_id: newFrameReqId('push') },
         body: {
           chatid: target,
+          ...(cType ? { chat_type: cType } : {}),
           msgtype: 'markdown',
           markdown: { content: part },
         },
@@ -730,18 +732,162 @@ export class WeComGatewayClient {
     return { ok: true, chunks: chunks.length };
   }
 
-  async pushCard(chatId, card) {
+  async pushCard(chatId, card, { chatType = 0 } = {}) {
     const target = String(chatId ?? '').trim();
     if (!target || !card || typeof card !== 'object') {
       return { ok: false, error: '无效的模板卡片参数' };
     }
+    const cType = (chatType === 1 || chatType === 2) ? chatType : 0;
     return this.#requestFrame({
       cmd: 'aibot_send_msg',
       headers: { req_id: newFrameReqId('card') },
       body: {
         chatid: target,
+        ...(cType ? { chat_type: cType } : {}),
         msgtype: 'template_card',
         template_card: card,
+      },
+    });
+  }
+
+  /**
+   * 通过企业微信长连接执行三步分片上传临时素材（init → chunk × N → finish），返回 media_id。
+   * 单个分片原始字节 <= 512 KiB，最多 100 片；按片数自适应并发并带单分片最多 2 次幂等重试。
+   */
+  async uploadMedia(fileBuffer, {
+    type = 'file',
+    filename = 'attachment.bin',
+    md5 = '',
+    chunkSize = 512 * 1024,
+    maxRetries = 2,
+  } = {}) {
+    const buf = Buffer.isBuffer(fileBuffer) ? fileBuffer : Buffer.from(fileBuffer ?? '');
+    if (buf.length < 5) {
+      return { ok: false, error: '上传素材大小不能少于 5 字节' };
+    }
+    const mediaType = /^(?:file|image|voice|video)$/.test(type) ? type : 'file';
+    const stepBytes = Math.max(1024, Math.min(512 * 1024, Number(chunkSize) || (512 * 1024)));
+    const totalChunks = Math.ceil(buf.length / stepBytes);
+    if (totalChunks > 100) {
+      return { ok: false, error: `文件分片数 (${totalChunks}) 超过企业微信 100 片上限` };
+    }
+    const digestMd5 = String(md5 || '').trim() || crypto.createHash('md5').update(buf).digest('hex');
+    const safeFilename = String(filename || 'attachment.bin').trim().slice(0, 240) || 'attachment.bin';
+    const uploadTimeoutMs = Math.max(this.ackTimeoutMs, 30_000);
+
+    const initRes = await this.#requestFrame({
+      cmd: 'aibot_upload_media_init',
+      headers: { req_id: newFrameReqId('up_init') },
+      body: {
+        type: mediaType,
+        filename: safeFilename,
+        total_size: buf.length,
+        total_chunks: totalChunks,
+        md5: digestMd5,
+      },
+    }, { timeoutMs: uploadTimeoutMs });
+    if (!initRes.ok) return initRes;
+
+    const uploadId = String(initRes.frame?.body?.upload_id ?? initRes.frame?.upload_id ?? '').trim();
+    if (!uploadId) {
+      return { ok: false, error: '企业微信未返回有效的 upload_id' };
+    }
+
+    const concurrency = totalChunks <= 4 ? totalChunks : (totalChunks <= 10 ? 3 : 2);
+    let nextIndex = 0;
+    let chunkError = null;
+
+    const uploadOneChunk = async (idx) => {
+      const start = idx * stepBytes;
+      const slice = buf.subarray(start, Math.min(buf.length, start + stepBytes));
+      const b64 = slice.toString('base64');
+      let lastRes = null;
+      for (let attempt = 0; attempt <= maxRetries; attempt++) {
+        if (chunkError) return;
+        lastRes = await this.#requestFrame({
+          cmd: 'aibot_upload_media_chunk',
+          headers: { req_id: newFrameReqId(`up_c${idx}`) },
+          body: {
+            upload_id: uploadId,
+            chunk_index: idx,
+            base64_data: b64,
+          },
+        }, { timeoutMs: uploadTimeoutMs });
+        if (lastRes.ok) return;
+      }
+      if (!chunkError) {
+        chunkError = lastRes || { ok: false, error: `上传第 ${idx + 1}/${totalChunks} 分片失败` };
+      }
+    };
+
+    const workers = Array.from({ length: Math.max(1, concurrency) }, async () => {
+      while (!chunkError) {
+        const idx = nextIndex++;
+        if (idx >= totalChunks) break;
+        await uploadOneChunk(idx);
+      }
+    });
+    await Promise.all(workers);
+    if (chunkError) return chunkError;
+
+    const finRes = await this.#requestFrame({
+      cmd: 'aibot_upload_media_finish',
+      headers: { req_id: newFrameReqId('up_fin') },
+      body: { upload_id: uploadId },
+    }, { timeoutMs: uploadTimeoutMs });
+    if (!finRes.ok) return finRes;
+
+    const mediaId = String(finRes.frame?.body?.media_id ?? finRes.frame?.media_id ?? '').trim();
+    if (!mediaId) {
+      return { ok: false, error: '企业微信合并素材后未返回 media_id' };
+    }
+    return {
+      ok: true,
+      mediaId,
+      type: String(finRes.frame?.body?.type || mediaType),
+      chunks: totalChunks,
+    };
+  }
+
+  async replyMedia(callbackReqId, mediaType, mediaId, videoMeta = null) {
+    const reqId = String(callbackReqId ?? '').trim();
+    const mid = String(mediaId ?? '').trim();
+    const mType = /^(?:file|image|voice|video)$/.test(mediaType) ? mediaType : 'file';
+    if (!reqId || !mid) return { ok: false, error: '缺少媒体回复参数' };
+    const mediaPayload = { media_id: mid };
+    if (mType === 'video' && videoMeta && typeof videoMeta === 'object') {
+      if (videoMeta.title) mediaPayload.title = String(videoMeta.title).slice(0, 64);
+      if (videoMeta.description) mediaPayload.description = String(videoMeta.description).slice(0, 512);
+    }
+    return this.#requestFrame({
+      cmd: 'aibot_respond_msg',
+      headers: { req_id: reqId },
+      body: {
+        msgtype: mType,
+        [mType]: mediaPayload,
+      },
+    });
+  }
+
+  async pushMedia(chatId, mediaType, mediaId, { chatType = 0, videoMeta = null } = {}) {
+    const target = String(chatId ?? '').trim();
+    const mid = String(mediaId ?? '').trim();
+    const mType = /^(?:file|image|voice|video)$/.test(mediaType) ? mediaType : 'file';
+    if (!target || !mid) return { ok: false, error: '目标会话或 media_id 为空' };
+    const cType = (chatType === 1 || chatType === 2) ? chatType : 0;
+    const mediaPayload = { media_id: mid };
+    if (mType === 'video' && videoMeta && typeof videoMeta === 'object') {
+      if (videoMeta.title) mediaPayload.title = String(videoMeta.title).slice(0, 64);
+      if (videoMeta.description) mediaPayload.description = String(videoMeta.description).slice(0, 512);
+    }
+    return this.#requestFrame({
+      cmd: 'aibot_send_msg',
+      headers: { req_id: newFrameReqId('media') },
+      body: {
+        chatid: target,
+        ...(cType ? { chat_type: cType } : {}),
+        msgtype: mType,
+        [mType]: mediaPayload,
       },
     });
   }
@@ -905,7 +1051,7 @@ export class WeComGatewayClient {
     }
   }
 
-  #requestFrame(frame, { sock = this.#ws } = {}) {
+  #requestFrame(frame, { sock = this.#ws, timeoutMs = 0 } = {}) {
     return new Promise((resolve) => {
       if (!sock || (typeof sock.readyState === 'number' && sock.readyState !== 1)) {
         resolve({ ok: false, error: 'WebSocket 尚未就绪' });
@@ -920,10 +1066,11 @@ export class WeComGatewayClient {
         this.#pendingAcks.delete(reqId);
       }
 
+      const budgetMs = Number(timeoutMs) > 0 ? Number(timeoutMs) : this.ackTimeoutMs;
       const timer = setTimeout(() => {
         this.#pendingAcks.delete(reqId);
-        resolve({ ok: false, timedOut: true, error: `等待企业微信网关应答超时（${this.ackTimeoutMs}ms）` });
-      }, this.ackTimeoutMs);
+        resolve({ ok: false, timedOut: true, error: `等待企业微信网关应答超时（${budgetMs}ms）` });
+      }, budgetMs);
       timer?.unref?.();
 
       this.#pendingAcks.set(reqId, {
