@@ -1710,8 +1710,8 @@ export class WeComBotService {
               : (liveOwnerSync ? cur.watchUntil : (this.now() + this.followUpWatchWindowMs));
             cur.updatedAt = new Date(this.now()).toISOString();
             await this.#saveChannelSessions(ch);
-            const tag = liveOwnerSync && cleanedText.includes('💻 **桌面端提问**')
-              ? '已同步桌面主聊天对话'
+            const tag = liveOwnerSync && cleanedText.includes('**Bot 内提问**')
+              ? '已同步 Bot 内主聊天对话'
               : '已自动续推异步后续结论';
             this.logger.info(`[${ch.config.name}] ${tag} → ${target}（文本 ${cleanedText.length} 字 · 附件 ${files.length} 个）`);
           }

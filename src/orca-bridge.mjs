@@ -1522,14 +1522,14 @@ export function formatDesktopPromptQuote(rawPrompt, maxLen = 220) {
     .join(' ');
   if (!compact) return '';
   const clipped = compact.length > maxLen ? `${compact.slice(0, maxLen)}…` : compact;
-  return `> 💻 **桌面端提问**：${clipped}`;
+  return `> 💬 **Bot 内提问**：${clipped}`;
 }
 
 /**
- * 检测已绑定会话中的后续异步回复或桌面端新对话：
+ * 检测已绑定会话中的后续异步回复或 Orca Bot 内直接发起的新对话：
  *   - `includeDesktopTurns === false`（默认）：仅续推由企业微信提问触发的异步子任务（Subagent）后台回报；
- *     一旦检测到桌面端有真人手动输入新提问，立即跳过桌面轮次并通知上层解除本轮监听（`desktop_skipped`），彻底消除 60 分钟窗口内的意外串流。
- *   - `includeDesktopTurns === true`（开启「同步桌面主聊天到本人企微」）：常驻同步桌面端新对话（附 `> 💻 **桌面端提问**` 引用头）与异步子任务结论。
+ *     一旦检测到在 Bot 内直接输入了新提问，立即跳过该轮次并通知上层解除本轮监听（`desktop_skipped`），彻底消除 60 分钟窗口内的意外串流。
+ *   - `includeDesktopTurns === true`（开启「同步 Bot 内对话到企微」）：常驻同步 Bot 主聊天内新对话（附 `> 💬 **Bot 内提问**` 引用头）与异步子任务结论。
  */
 export async function detectAsyncFollowUp({
   sessionId,

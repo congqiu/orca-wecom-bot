@@ -975,7 +975,7 @@
         var cid = chk.getAttribute('data-id');
         callRpc('wecom-bot.channel.update', { id: cid, syncDesktopChat: chk.checked }).then(function (r) {
           if (r && r.ok) {
-            notifyToast(chk.checked ? '已开启桌面主聊天常驻同步到本人企微' : '已关闭桌面对话同步（桌面直接提问不再推企微）');
+            notifyToast(chk.checked ? '已开启 Bot 内对话常驻同步到本人企微' : '已关闭 Bot 内对话同步（Bot 内直接提问不再推企微）');
             refreshAll();
           }
         });
@@ -1076,8 +1076,8 @@
     if (mode === 'personal') {
       var syncOn = Boolean(c.syncDesktopChat);
       html += '<div class="sync-strip">';
-      html += '<label class="switch-inline" style="color:var(--fg);font-weight:500" title="开启后，你在桌面端主聊天（Home Chat）直接提问与 Bot 的回复将常驻同步到 👑 本人企微私聊（无 60 分钟超时限制）；关闭时桌面直接对话不推企微，仅推送企微发起的任务与异步子任务回报">';
-      html += '<input type="checkbox" data-sync-desktop-toggle="1" data-id="' + esc(c.id) + '"' + (syncOn ? ' checked' : '') + '> 同步桌面对话到企微</label>';
+      html += '<label class="switch-inline" style="color:var(--fg);font-weight:500" title="开启后，你在 Orca Bot 主聊天（Home Chat）内直接提问与 Bot 的回复将常驻同步到 👑 本人企微私聊（无 60 分钟超时限制）；关闭时 Bot 内直接对话不推企微，仅推送企微发起的任务与异步子任务回报">';
+      html += '<input type="checkbox" data-sync-desktop-toggle="1" data-id="' + esc(c.id) + '"' + (syncOn ? ' checked' : '') + '> 同步 Bot 内对话到企微</label>';
       if (syncOn && effectiveOwner) {
         html += '<span class="badge ok" title="同步至 single:' + esc(effectiveOwner) + '">常驻 → 👑 ' + esc(shortUid(effectiveOwner)) + '</span>';
       } else if (syncOn) {
@@ -1179,7 +1179,7 @@
       html += '</select></div>';
       html += '<div class="full small muted" style="margin-top:4px">「对外/群助手」会保护桌面主聊天不被占用，企微每人/每群各自独立会话；「个人分身」会让标有 👑 的本人单聊共用桌面主聊天。</div>';
       html += '<div id="sync-row-' + esc(c.id) + '" class="full' + (mode === 'personal' ? '' : ' hidden') + '" style="margin-top:7px">';
-      html += '<label class="switch-inline" style="color:var(--fg)"><input type="checkbox" id="set-sync-desktop-' + esc(c.id) + '"' + (c.syncDesktopChat ? ' checked' : '') + '> 同步桌面主聊天（Home Chat）的新对话到 👑 本人企微私聊（常驻生效，关闭时仅推企微发起的任务）</label>';
+      html += '<label class="switch-inline" style="color:var(--fg)"><input type="checkbox" id="set-sync-desktop-' + esc(c.id) + '"' + (c.syncDesktopChat ? ' checked' : '') + '> 同步 Bot 内主聊天（Home Chat）的新对话到 👑 本人企微私聊（常驻生效，关闭时仅推企微发起的任务）</label>';
       html += '</div>';
       html += '<div class="full"><label class="field-label">默认主动推送目标（可选，如 <code>single:userid</code> 或 <code>group:群chatid</code>）</label>';
       html += '<input id="set-target-' + esc(c.id) + '" value="' + esc(c.defaultChatTarget || '') + '" placeholder="留空默认推送到最近活跃会话"></div>';

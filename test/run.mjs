@@ -2077,9 +2077,9 @@ await test('桌面主聊天同步开关（syncDesktopChat）：默认关闭时�
     assert.equal(pushedDesktop1.length, pushCountBeforeOff + 1, '超过 5 小时后桌面新对话仍常驻自动同步到本人企微');
     const syncedBody1 = pushedDesktop1[pushedDesktop1.length - 1].body?.markdown?.content || '';
     check(
-      syncedBody1.includes('> 💻 **桌面端提问**：帮我查一下网关连接池水位')
+      syncedBody1.includes('> 💬 **Bot 内提问**：帮我查一下网关连接池水位')
       && syncedBody1.includes('连接池当前活跃 12 / 100，一切正常。'),
-      '同步到企微的消息附带桌面提问引用头与完整 Bot 回复',
+      '同步到企微的消息附带 Bot 内提问引用头与完整 Bot 回复',
     );
 
     // 重复轮询零重发
