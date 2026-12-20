@@ -1028,12 +1028,18 @@ export class WeComBotService {
         : (canBindHomeChat ? '创建者主聊天' : (isOwner ? '创建者独立会话' : '外部成员独立会话'));
       this.logger.info(`[${ch.config.name}] 派发 → Bot「${ch.config.botName}」（${boundSessionId} · ${task.chatTarget} · ${roleNote}）`);
 
+      const activeSlot = ch.sessions.get(slotKey);
+      const knownWatermarks = (!stateless && Array.isArray(activeSlot?.watermarkSigs) && activeSlot.watermarkSigs.length > 0)
+        ? activeSlot.watermarkSigs
+        : null;
+
       const turn = await runBotTurn({
         botName: ch.config.botName,
         slotLabel,
         text: task.text,
         quoted: task.quoted,
         caller,
+        knownWatermarks,
         sessionId: boundSessionId,
         occupiedIds,
         preferHomeChat: canBindHomeChat,

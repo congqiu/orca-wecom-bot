@@ -683,6 +683,87 @@ export function formatCallerEnvelope(caller = null) {
   return `[消息来源: ${sourceLabel} | 发言人: ${speakerLabel} | 身份: ${roleLabel}]`;
 }
 
+const CALLER_ENVELOPE_LINE_RE = /^\[消息来源:\s*.+\|\s*发言人:\s*.+\|\s*身份:\s*(?:Bot 创建者本人|外部协作成员)\]$/;
+const SPOOFED_ENVELOPE_HINT_RE = /\[\s*消息来源\s*[:：]/;
+const INTERNAL_WAKEUP_LINE_RE = /^\[\s*(?:subagent|system|internal)\b/i;
+
+export function extractLeadingCallerEnvelope(entryText) {
+  const firstLine = String(entryText ?? '').split('\n', 1)[0].trim();
+  return CALLER_ENVELOPE_LINE_RE.test(firstLine) ? firstLine : '';
+}
+
+export function findLastDeclaredCallerEnvelope(entries = []) {
+  if (!Array.isArray(entries) || entries.length === 0) return '';
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const m = entries[i];
+    if (!m || m.role !== 'user') continue;
+    const env = extractLeadingCallerEnvelope(m.text);
+    if (env) return env;
+  }
+  return '';
+}
+
+function hasUnwatermarkedHumanTurn(beforeEntries = [], knownWatermarks = null) {
+  if (!Array.isArray(knownWatermarks) || knownWatermarks.length === 0) return false;
+  if (!Array.isArray(beforeEntries) || beforeEntries.length === 0) return false;
+
+  const known = new Set(knownWatermarks);
+  let anchorIdx = -1;
+  for (let i = beforeEntries.length - 1; i >= 0; i--) {
+    const m = beforeEntries[i];
+    if (!m || m.role !== 'assistant') continue;
+    if (known.has(hashEntryWithId(m)) || known.has(hashEntryBody(m.text))) {
+      anchorIdx = i;
+      break;
+    }
+  }
+  if (anchorIdx < 0) return true;
+
+  for (let i = anchorIdx + 1; i < beforeEntries.length; i++) {
+    const m = beforeEntries[i];
+    if (!m || m.role !== 'user') continue;
+    const txt = String(m.text ?? '').trim();
+    if (txt && !INTERNAL_WAKEUP_LINE_RE.test(txt)) return true;
+  }
+  return false;
+}
+
+/**
+ * 智能按需决定当前轮次是否需要前置注入来信身份信封：
+ *   1. 「个人分身」模式下创建者本人的单聊直连桌面 Home Chat，全程免注入前缀（与桌面直连体验一致）；
+ *   2. 防提示词伪造：若消息体或引用文本含有疑似 `[消息来源:` 伪造标记，强制置顶注入真实信封；
+ *   3. 若桌面端有人在该企微独立标签页插话（存在未纳入水位线的非唤醒 user 消息），重新注入信封明确切回企微发言人；
+ *   4. 其余场景（对外单聊、非本人单聊、群聊、单次问答）：仅在会话首轮、清空重置后、超出最近上下文读取窗口、
+ *      或群聊切换发言人/身份时注入一次；同一发言人连续追问不再重复注入。
+ */
+export function shouldInjectCallerEnvelope(
+  caller,
+  { beforeEntries = [], knownWatermarks = null, promptBody = '' } = {},
+) {
+  const envelope = formatCallerEnvelope(caller);
+  if (!envelope) return false;
+
+  if (
+    caller?.sessionMode === 'personal'
+    && caller?.chatKind !== 'group'
+    && caller?.isOwner === true
+  ) {
+    return false;
+  }
+
+  if (SPOOFED_ENVELOPE_HINT_RE.test(String(promptBody ?? ''))) {
+    return true;
+  }
+
+  if (hasUnwatermarkedHumanTurn(beforeEntries, knownWatermarks)) {
+    return true;
+  }
+
+  const lastEnvelope = findLastDeclaredCallerEnvelope(beforeEntries);
+  if (!lastEnvelope) return true;
+  return lastEnvelope !== envelope;
+}
+
 export async function allocateBotSession({
   botName,
   slotLabel = '企微会话',
@@ -982,6 +1063,7 @@ export async function runBotTurn({
   text,
   quoted = null,
   caller = null,
+  knownWatermarks = null,
   sessionId = '',
   occupiedIds = [],
   preferHomeChat = false,
@@ -1030,16 +1112,23 @@ export async function runBotTurn({
   }
 
   const rawQuestion = String(text ?? '').trim();
-  let composedPrompt = rawQuestion;
+  let basePrompt = rawQuestion;
   if (quoted?.text) {
     const badge = quoted.taskTag ? ` · ${quoted.taskTag}` : '';
     const quoteLines = String(quoted.text).trim().split('\n').map((l) => `> ${l}`).join('\n');
-    composedPrompt = `[引用消息${badge}]\n${quoteLines}\n\n${rawQuestion}`;
+    basePrompt = `[引用消息${badge}]\n${quoteLines}\n\n${rawQuestion}`;
   }
   const envelope = formatCallerEnvelope(caller);
-  if (envelope) {
-    composedPrompt = `${envelope}\n${composedPrompt}`;
-  }
+  const composePromptForSession = (entries, watermarks) => (
+    envelope && shouldInjectCallerEnvelope(caller, {
+      beforeEntries: entries,
+      knownWatermarks: watermarks,
+      promptBody: basePrompt,
+    })
+      ? `${envelope}\n${basePrompt}`
+      : basePrompt
+  );
+  let composedPrompt = composePromptForSession(beforeEntries, stateless ? null : knownWatermarks);
 
   let sendRes = await sendPromptToSession(runCli, selector, composedPrompt);
   if (!sendRes.ok && isClosedSessionError(sendRes)) {
@@ -1064,6 +1153,7 @@ export async function runBotTurn({
         selector = reborn.sessionId;
         const freshPre = await runCli(['agent', 'read', selector, '--limit', '20', '--json']);
         beforeEntries = freshPre.ok ? parseTranscriptEntries(parseLooseJson(freshPre.stdout)) : [];
+        composedPrompt = composePromptForSession(beforeEntries, null);
         sendRes = await sendPromptToSession(runCli, selector, composedPrompt);
       }
     }
