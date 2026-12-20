@@ -18,7 +18,8 @@ delete process.env.ORCA_WECOM_BOT_RUNTIME;
 
 import {
   RingLogger, chunkMarkdown, clampInt, digest24, maskToken,
-  normalizeChatTarget, parseUserList, scrubSecrets,
+  normalizeChatTarget, normalizeUserAliases, parseUserList,
+  sanitizeUserAlias, scrubSecrets, splitStreamAndContinuation,
 } from '../src/sanitize.mjs';
 import {
   buildQrMatrix, createQrSession, interpretQrPollPayload,
@@ -1041,6 +1042,8 @@ await test('清单符合 Orca Manifest v2 规范、无保留 orca- ID 前缀、i
     'wecom-bot.channel.allowUser',
     'wecom-bot.channel.revokeUser',
     'wecom-bot.channel.setOwner',
+    'wecom-bot.channel.setUserAlias',
+    'wecom-bot.channel.sendTest',
     'wecom-bot.channel.remove',
     'wecom-bot.channel.connect',
     'wecom-bot.channel.disconnect',
@@ -2112,6 +2115,202 @@ await test('桌面主聊天同步开关（syncDesktopChat）：默认关闭时�
       sock.sentFrames.filter((f) => f.cmd === 'aibot_send_msg').length,
       afterClearFrames.length,
       '关闭同步开关后桌面新对话立即停止推送到企微',
+    );
+  } finally {
+    await svc.stop();
+  }
+});
+
+await test('成员本地备注名（userAliases）、最近活跃推送目标与测试消息（sendTest）、以及超 20KB 流式气泡无损代码块续篇衔接', async () => {
+  // 1) splitStreamAndContinuation 单元测试：严格遵守 UTF-8 字节预算并在截断处自动闭合/重开代码块
+  assert.equal(sanitizeUserAlias('  张 三\n\t '), '张 三');
+  assert.deepEqual(normalizeUserAliases({ u1: '  李四 ', u2: '   ' }), { u1: '李四' });
+
+  const intro = '### 性能压测与完整补丁\n\n' + '前置分析说明段落，验证多字节中文字符切分无乱码。\n'.repeat(180);
+  const codeBlock = '```ts\n' + Array.from({ length: 420 }, (_, i) => `export const metric_${i} = "采样数据行_${i}_保持完整不丢字";`).join('\n') + '\n```\n\n结尾总结。';
+  const hugeMd = `${intro}\n${codeBlock}`;
+  check(Buffer.byteLength(hugeMd, 'utf8') > 25_000, '构造超 25KB 含跨界代码块的长回复样本');
+
+  const split = splitStreamAndContinuation(hugeMd, { maxBytes: 20_000 });
+  assert.equal(split.fitsSingle, false);
+  check(Buffer.byteLength(split.streamHead, 'utf8') <= 20_000, '流式气泡首段严格 <= 20,000 UTF-8 字节');
+  check(split.streamHead.includes('### 性能压测与完整补丁') && split.streamHead.includes('后续部分已接续在下方消息中'), '原流式气泡完整保留前半段正文与续篇提示');
+  const headFenceCount = (split.streamHead.match(/^```/gm) || []).length;
+  assert.equal(headFenceCount % 2, 0, '流式首段被截断的代码块已自动补齐闭合围栏');
+  check(split.remainder.startsWith('```ts\n') && split.remainder.endsWith('结尾总结。'), '续篇首行自动重开 ```ts 代码块并完整保留直至末尾');
+
+  // 2) 端到端：加密 userid 本地备注名（胶囊展示 + Orca 标签页自动改名 + 来信身份信封注入）+ 最近活跃目标 & 发测试消息 + 超 20KB 实流无损续篇
+  FakeWebSocket.instances = [];
+  FakeWebSocket.autoAuthReject = false;
+
+  let clock = 1_720_000_000_000;
+  const host = createFakeOrcaHost({
+    initialWorkspace: { displayName: 'coordinator-hub', branch: '' },
+  });
+
+  const sessionsDb = new Map([
+    ['sess_home', { state: 'done', messages: [{ id: 'm0', role: 'assistant', content: 'Ready' }] }],
+  ]);
+  const renamedTabs = [];
+  let tabSeq = 0;
+  let reqSeq = 0;
+  let nextReplyOverride = '';
+
+  const fakeRunCli = async (args) => {
+    if (args[0] === 'bot' && args[1] === 'list') {
+      return { ok: true, code: 0, stdout: JSON.stringify({ bots: [{ id: 'b1', name: 'Coordinator', path: '/Users/demo/orca/coordinator-hub' }] }), stderr: '' };
+    }
+    if (args[0] === 'bot' && args[1] === 'chats') {
+      return {
+        ok: true,
+        code: 0,
+        stdout: JSON.stringify({
+          homeChatId: 'sess_home',
+          workspaceSelector: 'path:/Users/demo/orca/coordinator-hub',
+          chats: [{ id: 'sess_home', title: 'Home Chat', isHome: true }],
+        }),
+        stderr: '',
+      };
+    }
+    if (args[0] === 'agent' && args[1] === 'launch') {
+      const id = `sess_ux_${++tabSeq}`;
+      sessionsDb.set(id, { state: 'done', messages: [] });
+      return { ok: true, code: 0, stdout: JSON.stringify({ sessionId: id }), stderr: '' };
+    }
+    if (args[0] === 'chat' && args[1] === 'rename') {
+      renamedTabs.push({ session: args[3], name: args[5] });
+      return { ok: true, code: 0, stdout: '{}', stderr: '' };
+    }
+    if (args[0] === 'agent' && args[1] === 'read') {
+      const bare = args[2].replace(/^orca_session_id:/, '');
+      const sess = sessionsDb.get(bare);
+      return { ok: true, code: 0, stdout: JSON.stringify({ state: sess.state, messages: sess.messages }), stderr: '' };
+    }
+    if (args[0] === 'agent' && args[1] === 'send') {
+      const bare = args[2].replace(/^orca_session_id:/, '');
+      const text = args[3];
+      const sess = sessionsDb.get(bare);
+      const rid = `rq_ux_${++reqSeq}`;
+      sess.messages.push({ id: `u_${reqSeq}`, role: 'user', content: text });
+      sess.messages.push({ id: `a_${reqSeq}`, role: 'assistant', content: nextReplyOverride || `收到：${text.split('\n').pop()}` });
+      return { ok: true, code: 0, stdout: JSON.stringify({ requestId: rid }), stderr: '' };
+    }
+    if (args[0] === 'agent' && args[1] === 'wait') {
+      return { ok: true, code: 0, stdout: JSON.stringify({ status: 'done' }), stderr: '' };
+    }
+    return { ok: true, code: 0, stdout: '{}', stderr: '' };
+  };
+
+  const svc = new WeComBotService({
+    orca: host,
+    WebSocketImpl: FakeWebSocket,
+    now: () => clock,
+    runCli: fakeRunCli,
+    followUpIntervalMs: 0,
+    streamPollMs: 0,
+  });
+  await svc.start();
+
+  try {
+    const encUid = 'woBcK099887766554433221100abcdef';
+    const created = await svc.dispatchPanelRpc('wecom-bot.channel.create', {
+      botName: 'Coordinator',
+      botId: 'aib_ux_1',
+      secret: 'sec_ux_1',
+      sessionMode: 'shared',
+      allowedUsers: encUid,
+    });
+    assert.equal(created.ok, true);
+    await flushAsync();
+    const sock = FakeWebSocket.instances[0];
+
+    // 加密 open_userid 首次单聊提问（未设备注前标签页按原始 userid 命名）
+    sock.emitServerFrame({
+      cmd: 'aibot_msg_callback',
+      headers: { req_id: 'cb_ux_1' },
+      body: { msgid: 'mux_1', chattype: 'single', from: { userid: encUid }, msgtype: 'text', text: { content: '未备注首问' } },
+    });
+    await flushAsync(50);
+
+    // 顺手给胶囊添加本地备注名「张三」 -> 自动联动重命名已打开的 Orca 会话标签页为「企微 · 张三」
+    const aliasRes = await svc.dispatchPanelRpc('wecom-bot.channel.setUserAlias', {
+      id: created.id,
+      userId: encUid,
+      alias: '张三',
+    });
+    assert.equal(aliasRes.ok, true);
+    assert.equal(aliasRes.alias, '张三');
+    await flushAsync(20);
+    check(
+      renamedTabs.some((r) => r.session === 'sess_ux_1' && r.name === '企微 · 张三'),
+      '添加本地备注名后自动将已打开的独立会话标签页重命名为「企微 · 张三」',
+    );
+
+    // 张三在群聊中发言且返回 > 20KB 超长回复 -> 身份信封携带「张三 (userid: woBcK0...)」，且超 20KB 原流式气泡保留首段正文 + 续篇补发
+    nextReplyOverride = hugeMd;
+    sock.emitServerFrame({
+      cmd: 'aibot_msg_callback',
+      headers: { req_id: 'cb_ux_grp_huge' },
+      body: {
+        aibotid: 'aib_ux_1',
+        msgid: 'mux_2',
+        chattype: 'group',
+        chatid: 'wr_arch_review',
+        from: { userid: encUid },
+        msgtype: 'text',
+        text: { content: '输出完整压测补丁' },
+      },
+    });
+    await flushAsync(80);
+    nextReplyOverride = '';
+
+    const grpUserPrompt = sessionsDb.get('sess_ux_2').messages.find((m) => m.role === 'user').content;
+    check(
+      grpUserPrompt.includes(`发言人: 张三 (userid: ${encUid})`),
+      '加密 userid 设置本地备注后，注入 Orca 的身份信封自动带上直观备注姓名「张三」',
+    );
+
+    const closedStreamFrame = sock.sentFrames.find(
+      (f) => f.cmd === 'aibot_respond_msg' && f.headers?.req_id === 'cb_ux_grp_huge' && f.body?.stream?.finish === true,
+    );
+    check(
+      Boolean(closedStreamFrame)
+      && closedStreamFrame.body.stream.content.includes('### 性能压测与完整补丁')
+      && Buffer.byteLength(closedStreamFrame.body.stream.content, 'utf8') <= 20_000,
+      '超 20KB 回复收口时原流式气泡完整保留前半段正文而不被提示语覆盖',
+    );
+    const contPushFrames = sock.sentFrames.filter(
+      (f) => f.cmd === 'aibot_send_msg' && f.body?.chatid === 'wr_arch_review',
+    );
+    check(
+      contPushFrames.length >= 1
+      && contPushFrames[0].body.markdown.content.startsWith('*(续篇')
+      && contPushFrames[contPushFrames.length - 1].body.markdown.content.includes('结尾总结。'),
+      '超 20KB 溢出部分自动标记 *(续篇)* 紧接补发至末尾且无重复重发首段',
+    );
+
+    // 最近活跃目标列表（recentTargets）与一键发测试消息（wecom-bot.channel.sendTest）
+    const snap = await svc.dispatchPanelRpc('wecom-bot.snapshot', {});
+    assert.deepEqual(snap.channels[0].userAliases, { [encUid]: '张三' });
+    assert.deepEqual(
+      snap.channels[0].recentTargets.slice(0, 2),
+      ['group:wr_arch_review', `single:${encUid}`],
+      'recentTargets 按最近活跃顺序记录群聊与单聊，供设置页一键填入',
+    );
+
+    const testDefaultRecent = await svc.dispatchPanelRpc('wecom-bot.channel.sendTest', { id: created.id });
+    assert.equal(testDefaultRecent.ok, true);
+    assert.equal(testDefaultRecent.chatTarget, 'group:wr_arch_review', '未填固定目标时发测试消息默认送达最近活跃会话');
+
+    const testExplicit = await svc.dispatchPanelRpc('wecom-bot.channel.sendTest', {
+      id: created.id,
+      chatTarget: `single:${encUid}`,
+    });
+    assert.equal(testExplicit.ok, true);
+    check(testExplicit.message.includes('张三'), '指定目标发送测试消息成功并在回执中展示成员备注名');
+    check(
+      sock.sentFrames.some((f) => f.cmd === 'aibot_send_msg' && f.body?.chatid === encUid && f.body?.markdown?.content?.includes('WeCom Bot 连通性测试消息')),
+      '企业微信网关收到格式完整的连通性自检消息',
     );
   } finally {
     await svc.stop();

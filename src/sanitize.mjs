@@ -86,13 +86,133 @@ export function describeError(err, knownSecrets = []) {
   return scrubSecrets(raw, knownSecrets);
 }
 
+export function sanitizeUserAlias(raw, maxChars = 32) {
+  const cleaned = String(raw ?? '')
+    .replace(/[\u0000-\u001f\u007f\r\n]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return cleaned ? cleaned.slice(0, maxChars) : '';
+}
+
+export function normalizeUserAliases(raw, maxEntries = 200) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const out = {};
+  let count = 0;
+  for (const [k, v] of Object.entries(raw)) {
+    if (count >= maxEntries) break;
+    const uid = String(k ?? '').trim();
+    const alias = sanitizeUserAlias(v);
+    if (!uid || !alias) continue;
+    out[uid] = alias;
+    count += 1;
+  }
+  return out;
+}
+
+function detectUnclosedCodeFence(markdownSlice) {
+  const lines = String(markdownSlice ?? '').split('\n');
+  let openMarker = '';
+  let openLine = '';
+  for (const line of lines) {
+    const m = /^ {0,3}(`{3,}|~{3,})([^\n]*)$/.exec(line);
+    if (!m) continue;
+    const marker = m[1];
+    if (!openMarker) {
+      openMarker = marker;
+      openLine = line.trimEnd();
+    } else if (marker[0] === openMarker[0] && marker.length >= openMarker.length && !m[2].trim()) {
+      openMarker = '';
+      openLine = '';
+    }
+  }
+  return openMarker ? { marker: openMarker, openLine } : null;
+}
+
+function sliceUtf8PrefixByBytes(text, maxBytes) {
+  const str = String(text ?? '');
+  if (maxBytes <= 0 || !str) return 0;
+  if (Buffer.byteLength(str, 'utf8') <= maxBytes) return str.length;
+
+  let lo = 0;
+  let hi = str.length;
+  while (lo < hi) {
+    const mid = Math.ceil((lo + hi) / 2);
+    if (Buffer.byteLength(str.slice(0, mid), 'utf8') <= maxBytes) {
+      lo = mid;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  // 避免截在 UTF-16 代理对（Emoji 等）中间
+  if (lo > 0 && lo < str.length) {
+    const code = str.charCodeAt(lo - 1);
+    if (code >= 0xd800 && code <= 0xdbff) lo -= 1;
+  }
+  return lo;
+}
+
+/**
+ * 将超出企微 stream 流式气泡上限（20,000 UTF-8 字节）的长回复无损拆分为：
+ *   - `streamHead`：保留在原流式气泡中平滑收口的前半段正文（自动闭合被截断的三反引号代码块 + 续篇提示尾注，严格 <= maxBytes）；
+ *   - `remainder`：供后续 `aibot_send_msg` 紧接补发的剩余正文（若截在代码块内则自动重开同语言代码块）。
+ */
+export function splitStreamAndContinuation(rawText, { maxBytes = 20_000 } = {}) {
+  const text = String(rawText ?? '').trim();
+  const limit = Math.max(512, Number(maxBytes) || 20_000);
+  if (!text || Buffer.byteLength(text, 'utf8') <= limit) {
+    return { fitsSingle: true, streamHead: text, remainder: '' };
+  }
+
+  const footer = '\n\n*(…内容较长，后续部分已接续在下方消息中)*';
+  const footerBytes = Buffer.byteLength(footer, 'utf8');
+  const fenceCloseReserveBytes = 24;
+  const bodyByteBudget = Math.max(128, limit - footerBytes - fenceCloseReserveBytes);
+
+  let cutIdx = sliceUtf8PrefixByBytes(text, bodyByteBudget);
+  const minNaturalIdx = Math.floor(cutIdx * 0.45);
+  const paraIdx = text.lastIndexOf('\n\n', cutIdx);
+  if (paraIdx >= minNaturalIdx) {
+    cutIdx = paraIdx;
+  } else {
+    const nlIdx = text.lastIndexOf('\n', cutIdx);
+    if (nlIdx >= minNaturalIdx) {
+      cutIdx = nlIdx;
+    }
+  }
+
+  let headBody = text.slice(0, cutIdx).trimEnd();
+  let restBody = text.slice(cutIdx).replace(/^\n+/, '').trim();
+  const unclosed = detectUnclosedCodeFence(headBody);
+  if (unclosed) {
+    headBody = `${headBody}\n${unclosed.marker}`;
+    if (restBody) {
+      restBody = `${unclosed.openLine}\n${restBody}`;
+    }
+  }
+
+  let streamHead = `${headBody}${footer}`;
+  if (Buffer.byteLength(streamHead, 'utf8') > limit) {
+    const emergencyIdx = sliceUtf8PrefixByBytes(headBody, Math.max(64, limit - footerBytes));
+    streamHead = `${headBody.slice(0, emergencyIdx).trimEnd()}${footer}`;
+  }
+
+  return {
+    fitsSingle: false,
+    streamHead,
+    remainder: restBody,
+  };
+}
+
 /**
  * 按换行优先规则切分超长 Markdown，保证每段不超过企微单条主动消息字符上限（默认 3800 字符，留足安全余量）。
  */
-export function chunkMarkdown(rawText, { maxChars = 3800, maxChunks = 6 } = {}) {
+export function chunkMarkdown(rawText, { maxChars = 3800, maxChunks = 6, labelPrefix = '' } = {}) {
   const text = String(rawText ?? '').trim();
   if (!text) return [];
-  if (text.length <= maxChars) return [text];
+  const pfx = String(labelPrefix ?? '').trim();
+  if (text.length <= maxChars) {
+    return [pfx ? `*(${pfx})*\n${text}` : text];
+  }
 
   const bodyBudget = Math.max(200, maxChars - 64);
   const rawChunks = [];
@@ -118,7 +238,11 @@ export function chunkMarkdown(rawText, { maxChars = 3800, maxChunks = 6 } = {}) 
   const total = rawChunks.length;
   return rawChunks.map((part, idx) => {
     const suffix = (truncated && idx === total - 1) ? '\n\n> ⚠️ 内容超长，后续部分已省略，请在桌面端 Orca 查看完整记录。' : '';
-    return total > 1 ? `*(${idx + 1}/${total})*\n${part}${suffix}` : `${part}${suffix}`;
+    if (total > 1) {
+      const tag = pfx ? `${pfx} ${idx + 1}/${total}` : `${idx + 1}/${total}`;
+      return `*(${tag})*\n${part}${suffix}`;
+    }
+    return pfx ? `*(${pfx})*\n${part}${suffix}` : `${part}${suffix}`;
   });
 }
 

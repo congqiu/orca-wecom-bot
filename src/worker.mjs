@@ -9,7 +9,8 @@ import { fileURLToPath } from 'node:url';
 
 import {
   RingLogger, clampInt, clonePlain, describeError, formatTimeHMS,
-  maskToken, newChannelId, newFrameReqId, normalizeChatTarget, parseUserList, scrubSecrets,
+  maskToken, newChannelId, newFrameReqId, normalizeChatTarget, normalizeUserAliases,
+  parseUserList, sanitizeUserAlias, scrubSecrets, splitStreamAndContinuation,
 } from './sanitize.mjs';
 import {
   enrichInboundMediaQuote, extractOutboundMediaDirectives,
@@ -31,9 +32,9 @@ import {
   startLoopbackNotifyServer, syncNotifyMcpScript,
 } from './notify-server.mjs';
 import {
-  EMPTY_BASELINE_WATERMARK, allocateBotSession, checkOrcaBotHealth, detectAsyncFollowUp,
-  inspectWorktreesMarkdown, listOrcaBots, mountNotifyMcp, openPluginPanel,
-  resolveBotHomeSession, resolveFocusedTarget, runBotTurn,
+  EMPTY_BASELINE_WATERMARK, allocateBotSession, bareSessionId, checkOrcaBotHealth,
+  createOrcaCliExecutor, detectAsyncFollowUp, inspectWorktreesMarkdown, listOrcaBots,
+  mountNotifyMcp, openPluginPanel, resolveBotHomeSession, resolveFocusedTarget, runBotTurn,
 } from './orca-bridge.mjs';
 
 export const PLUGIN_VERSION = '0.1.0';
@@ -78,6 +79,7 @@ export const STORE_KEYS = Object.freeze({
   QUOTES_PREFIX: 'wecomBot.quotes.',
   SESSIONS_PREFIX: 'wecomBot.sessions.',
   LAST_TARGET_PREFIX: 'wecomBot.lastTarget.',
+  RECENT_TARGETS_PREFIX: 'wecomBot.recentTargets.',
   SECRET_PREFIX: 'wecomBot.secret.',
 });
 
@@ -369,6 +371,10 @@ export function normalizeChannelConfig(input, { isNew = false, existing = null }
     ? src.syncDesktopChat
     : Boolean(existing?.syncDesktopChat);
 
+  const userAliases = src.userAliases !== undefined
+    ? normalizeUserAliases(src.userAliases)
+    : normalizeUserAliases(existing?.userAliases);
+
   const secret = typeof src.secret === 'string' ? src.secret.trim() : '';
 
   if (!botName) errors.push('未识别到要绑定的 Orca Bot，请先在 Orca 左侧打开目标 Bot 页面。');
@@ -386,6 +392,7 @@ export function normalizeChannelConfig(input, { isNew = false, existing = null }
     strictAllowlist,
     allowedUsers,
     ownerUserId,
+    userAliases,
     defaultChatTarget,
     syncDesktopChat,
     hasSecret: Boolean(secret || existing?.hasSecret),
@@ -593,6 +600,7 @@ export class WeComBotService {
       secret: secret || null,
       gateway: null,
       lastChatTarget: '',
+      recentTargets: [],
       blockedSenders: [],
       rebootInterruptedChats: [],
       sentCards: new Map(),
@@ -679,6 +687,15 @@ export class WeComBotService {
         if (typeof lastTarget === 'string' && lastTarget) ch.lastChatTarget = lastTarget;
       } catch { /* ignore */ }
 
+      try {
+        const savedRecent = await this.orca.storage.get(STORE_KEYS.RECENT_TARGETS_PREFIX + config.id);
+        if (Array.isArray(savedRecent)) {
+          ch.recentTargets = savedRecent.map(normalizeChatTarget).filter(Boolean).slice(0, 6);
+        } else if (ch.lastChatTarget) {
+          ch.recentTargets = [ch.lastChatTarget];
+        }
+      } catch { /* ignore */ }
+
       this.channels.set(config.id, ch);
     }
   }
@@ -707,10 +724,28 @@ export class WeComBotService {
     await this.orca.storage.set(STORE_KEYS.SESSIONS_PREFIX + ch.config.id, clonePlain(serialized)).catch(() => {});
   }
 
+  #resolveDisplaySenderName(ch, senderId, fromObj = null) {
+    const uid = String(senderId ?? '').trim();
+    const alias = uid ? String(ch?.config?.userAliases?.[uid] ?? '').trim() : '';
+    if (alias) return alias;
+    return String(fromObj?.name ?? fromObj?.alias ?? uid ?? '').trim();
+  }
+
   async #recordLastTarget(ch, chatTarget) {
-    if (!chatTarget || ch.lastChatTarget === chatTarget) return;
-    ch.lastChatTarget = chatTarget;
-    await this.orca.storage.set(STORE_KEYS.LAST_TARGET_PREFIX + ch.config.id, chatTarget).catch(() => {});
+    const norm = normalizeChatTarget(chatTarget);
+    if (!norm) return;
+    const prevLast = ch.lastChatTarget;
+    const prevRecent = Array.isArray(ch.recentTargets) ? ch.recentTargets : [];
+    ch.lastChatTarget = norm;
+    ch.recentTargets = [norm, ...prevRecent.filter((t) => t !== norm)].slice(0, 6);
+    const ops = [];
+    if (prevLast !== norm) {
+      ops.push(this.orca.storage.set(STORE_KEYS.LAST_TARGET_PREFIX + ch.config.id, norm).catch(() => {}));
+    }
+    if (prevRecent[0] !== norm) {
+      ops.push(this.orca.storage.set(STORE_KEYS.RECENT_TARGETS_PREFIX + ch.config.id, [...ch.recentTargets]).catch(() => {}));
+    }
+    if (ops.length > 0) await Promise.all(ops);
   }
 
   // ------------------------------------------------------------------ 网关建连与出站发送
@@ -785,12 +820,12 @@ export class WeComBotService {
     }
   }
 
-  async #pushMarkdownToTarget(ch, chatTarget, text, { taskTag = '' } = {}) {
+  async #pushMarkdownToTarget(ch, chatTarget, text, { taskTag = '', labelPrefix = '', maxChunks = 6 } = {}) {
     if (!ch?.gateway?.isOnline) return { ok: false, error: '企业微信通道未连接' };
     const chatId = bareChatId(chatTarget);
     if (!chatId) return { ok: false, error: '目标会话无效' };
     const chatType = chatKindOf(chatTarget) === 'group' ? 2 : 1;
-    const res = await ch.gateway.pushMarkdown(chatId, text, { chatType });
+    const res = await ch.gateway.pushMarkdown(chatId, text, { chatType, labelPrefix, maxChunks });
     if (res.ok) {
       ch.quotes.recordOutbound({ text, chatTarget, taskTag });
       return { ok: true };
@@ -975,7 +1010,7 @@ export class WeComBotService {
     }
     promptLines.push('请根据用户在企业微信卡片上触发的上述动作继续执行相应处理，并直接回复执行结果。');
 
-    const senderName = String(body?.from?.name ?? body?.from?.alias ?? senderId ?? '').trim();
+    const senderName = this.#resolveDisplaySenderName(ch, senderId, body?.from);
     ch.queue.enqueue({
       text: promptLines.join('\n'),
       chatTarget,
@@ -1251,7 +1286,7 @@ export class WeComBotService {
 
       const baseQuoted = ch.quotes.matchInboundQuote(body, chatTarget);
       const quoted = await enrichInboundMediaQuote(body, baseQuoted, stageOpts);
-      const senderName = String(body?.from?.name ?? body?.from?.alias ?? senderId ?? '').trim();
+      const senderName = this.#resolveDisplaySenderName(ch, senderId, body?.from);
       const { task, ahead } = ch.queue.enqueue({
         text: promptText,
         chatTarget,
@@ -1404,6 +1439,7 @@ export class WeComBotService {
       };
 
       let lastStreamSentAt = 0;
+      let streamCapFlushed = false;
       const roleNote = stateless
         ? '单次无状态'
         : (canBindHomeChat ? '创建者主聊天' : (isOwner ? '创建者独立会话' : '外部成员独立会话'));
@@ -1449,9 +1485,15 @@ export class WeComBotService {
             return;
           }
           const trimmed = String(deltaText ?? '').trim();
-          if (!trimmed || Buffer.byteLength(trimmed, 'utf8') > WECOM_STREAM_BYTE_LIMIT) return;
+          if (!trimmed) return;
+          let streamPreview = trimmed;
+          if (Buffer.byteLength(trimmed, 'utf8') > WECOM_STREAM_BYTE_LIMIT) {
+            if (streamCapFlushed) return;
+            streamPreview = splitStreamAndContinuation(trimmed, { maxBytes: WECOM_STREAM_BYTE_LIMIT }).streamHead;
+            streamCapFlushed = true;
+          }
           lastStreamSentAt = nowTs;
-          const sr = await ch.gateway.replyStream(liveTask.callbackReqId, trimmed, {
+          const sr = await ch.gateway.replyStream(liveTask.callbackReqId, streamPreview, {
             streamId: liveTask.streamId,
             finish: false,
           });
@@ -1533,22 +1575,42 @@ export class WeComBotService {
     const fitsStream = Buffer.byteLength(content, 'utf8') <= WECOM_STREAM_BYTE_LIMIT;
     const canStream = Boolean(task.streamOpen && task.callbackReqId && ch.gateway?.isOnline);
 
-    if (canStream && ageMs <= this.streamSafeWindowMs && fitsStream) {
-      const sr = await ch.gateway.replyStream(task.callbackReqId, content, {
-        streamId: task.streamId,
-        finish: true,
-      });
-      task.streamOpen = false;
-      if (sr.ok) {
-        ch.quotes.recordOutbound({ text: content, chatTarget: task.chatTarget });
-        return;
+    if (canStream && ageMs <= this.streamSafeWindowMs) {
+      if (fitsStream) {
+        const sr = await ch.gateway.replyStream(task.callbackReqId, content, {
+          streamId: task.streamId,
+          finish: true,
+        });
+        task.streamOpen = false;
+        if (sr.ok) {
+          ch.quotes.recordOutbound({ text: content, chatTarget: task.chatTarget });
+          return;
+        }
+      } else {
+        // 超出 20KB 流式上限时：原流式气泡无损保留前半段正文并闭合代码块收口，仅将溢出部分作为续篇紧接补发
+        const split = splitStreamAndContinuation(content, { maxBytes: WECOM_STREAM_BYTE_LIMIT });
+        const sr = await ch.gateway.replyStream(task.callbackReqId, split.streamHead, {
+          streamId: task.streamId,
+          finish: true,
+        });
+        task.streamOpen = false;
+        if (sr.ok) {
+          ch.quotes.recordOutbound({ text: split.streamHead, chatTarget: task.chatTarget });
+          if (split.remainder) {
+            const cont = await this.#pushMarkdownToTarget(ch, task.chatTarget, split.remainder, {
+              labelPrefix: '续篇',
+              maxChunks: 10,
+            });
+            if (!cont.ok) {
+              this.logger.warn(`[${ch.config.name}] 发送超长回复续篇失败：${scrubSecrets(cont.error || '')}`);
+            }
+          }
+          return;
+        }
       }
     } else if (canStream && ageMs <= STREAM_CLOSE_HINT_MAX_MS) {
       task.streamOpen = false;
-      const tip = !fitsStream
-        ? '✅ 回复内容较长，已自动转为分段消息发送：'
-        : '✅ 任务已完成，完整回复如下：';
-      await ch.gateway.replyStream(task.callbackReqId, tip, {
+      await ch.gateway.replyStream(task.callbackReqId, '✅ 任务已完成，完整回复如下：', {
         streamId: task.streamId,
         finish: true,
       }).catch(() => {});
@@ -2135,7 +2197,14 @@ export class WeComBotService {
     const drop = new Set(parseUserList(userId));
     const nextUsers = ch.config.allowedUsers.filter((u) => !drop.has(u));
     const nextOwner = drop.has(ch.config.ownerUserId) ? '' : ch.config.ownerUserId;
-    return this.updateChannel({ id: channelId, allowedUsers: nextUsers, ownerUserId: nextOwner });
+    const nextAliases = { ...(ch.config.userAliases || {}) };
+    for (const u of drop) delete nextAliases[u];
+    return this.updateChannel({
+      id: channelId,
+      allowedUsers: nextUsers,
+      ownerUserId: nextOwner,
+      userAliases: nextAliases,
+    });
   }
 
   async setChannelOwner(channelId, userId) {
@@ -2149,6 +2218,78 @@ export class WeComBotService {
     return this.updateChannel({ id: channelId, allowedUsers: nextUsers, ownerUserId: uid });
   }
 
+  async setChannelUserAlias(channelId, userId, rawAlias) {
+    const ch = this.channels.get(channelId);
+    if (!ch) return { ok: false, errors: ['通道不存在'] };
+    const uid = String(userId ?? '').trim();
+    if (!uid) return { ok: false, errors: ['缺少成员 userid'] };
+    const alias = sanitizeUserAlias(rawAlias);
+    const nextAliases = { ...(ch.config.userAliases || {}) };
+    if (alias) nextAliases[uid] = alias;
+    else delete nextAliases[uid];
+
+    const res = await this.updateChannel({ id: channelId, userAliases: nextAliases });
+    if (res.ok) {
+      const effectiveOwner = resolveEffectiveOwnerId(ch.config);
+      const isHomeBoundOwner = ch.config.sessionMode === SESSION_MODES.PERSONAL && uid === effectiveOwner;
+      const bound = ch.sessions.get(`single:${uid}`);
+      if (!isHomeBoundOwner && bound?.sessionId) {
+        const cli = this.runCli ?? createOrcaCliExecutor();
+        const tabTitle = `企微 · ${(alias || uid).slice(0, 32)}`;
+        Promise.resolve(
+          cli(['chat', 'rename', '--session', bareSessionId(bound.sessionId), '--name', tabTitle, '--json']),
+        ).catch(() => {});
+      }
+    }
+    return { ...res, alias };
+  }
+
+  async sendChannelTestMessage(channelId, { chatTarget = '' } = {}) {
+    const ch = this.channels.get(channelId);
+    if (!ch) return { ok: false, error: '通道不存在' };
+    if (!ch.gateway?.isOnline) {
+      return { ok: false, error: `机器人「${ch.config.name}」当前未在线，请先连接企业微信网关` };
+    }
+
+    const effectiveOwner = resolveEffectiveOwnerId(ch.config);
+    const target = normalizeChatTarget(chatTarget)
+      || ch.config.defaultChatTarget
+      || ch.lastChatTarget
+      || (effectiveOwner ? `single:${effectiveOwner}` : '')
+      || (ch.config.allowedUsers.length === 1 ? `single:${ch.config.allowedUsers[0]}` : '');
+    if (!target) {
+      return {
+        ok: false,
+        error: '尚无可用的推送目标：请先在企微给该机器人发一条消息，或在设置中填写默认推送目标',
+      };
+    }
+
+    const bare = bareChatId(target);
+    const alias = chatKindOf(target) === 'single' ? String(ch.config.userAliases?.[bare] ?? '').trim() : '';
+    const targetDisplay = alias ? `${alias} (${target})` : target;
+    const modeLabel = ch.config.sessionMode === SESSION_MODES.PERSONAL
+      ? '个人分身'
+      : (ch.config.sessionMode === SESSION_MODES.STATELESS ? '单次问答' : '对外 / 群助手');
+    const timeStr = formatTimeHMS(this.now());
+    const testMd = [
+      '🔔 **WeCom Bot 连通性测试消息**',
+      `- 机器人：\`${ch.config.name}\` → Orca Bot「${ch.config.botName}」（${modeLabel}）`,
+      `- 送达会话：\`${targetDisplay}\``,
+      `- 发送时间：${timeStr}`,
+    ].join('\n');
+
+    const sent = await this.#pushMarkdownToTarget(ch, target, testMd, { taskTag: '连通测试' });
+    if (!sent.ok) {
+      return { ok: false, error: scrubSecrets(sent.error || '发送测试消息失败') };
+    }
+    this.logger.info(`[${ch.config.name}] 测试消息已发送至 ${targetDisplay}`);
+    return {
+      ok: true,
+      chatTarget: target,
+      message: `测试消息已送达 ${alias || target}`,
+    };
+  }
+
   async removeChannel(channelId) {
     const ch = this.channels.get(channelId);
     if (!ch) return { ok: false, errors: ['通道不存在'] };
@@ -2160,6 +2301,7 @@ export class WeComBotService {
       this.orca.storage.delete(STORE_KEYS.QUOTES_PREFIX + channelId).catch(() => {}),
       this.orca.storage.delete(STORE_KEYS.SESSIONS_PREFIX + channelId).catch(() => {}),
       this.orca.storage.delete(STORE_KEYS.LAST_TARGET_PREFIX + channelId).catch(() => {}),
+      this.orca.storage.delete(STORE_KEYS.RECENT_TARGETS_PREFIX + channelId).catch(() => {}),
     ]);
     this.#secrets.delete(channelId);
     this.channels.delete(channelId);
@@ -2248,11 +2390,17 @@ export class WeComBotService {
         sessionCount: persistentSessions,
         strictAllowlist: ch.config.strictAllowlist !== false,
         allowedUsers: [...ch.config.allowedUsers],
+        userAliases: { ...(ch.config.userAliases || {}) },
         ownerUserId: ch.config.ownerUserId || '',
         effectiveOwnerId: resolveEffectiveOwnerId(ch.config),
         syncDesktopChat: Boolean(ch.config.syncDesktopChat),
         defaultChatTarget: ch.config.defaultChatTarget || '',
         lastChatTarget: ch.lastChatTarget || '',
+        recentTargets: [...new Set([
+          ...(Array.isArray(ch.recentTargets) ? ch.recentTargets : []),
+          ch.lastChatTarget || '',
+          ...(resolveEffectiveOwnerId(ch.config) ? [`single:${resolveEffectiveOwnerId(ch.config)}`] : []),
+        ].filter(Boolean))].slice(0, 6),
         blockedSenders: pendingBlocked,
         state: gw.state,
         stateLabel: gw.stateLabel,
@@ -2303,6 +2451,10 @@ export class WeComBotService {
         return clonePlain(await this.revokeChannelUser(input?.id, input?.userId));
       case 'wecom-bot.channel.setOwner':
         return clonePlain(await this.setChannelOwner(input?.id, input?.userId));
+      case 'wecom-bot.channel.setUserAlias':
+        return clonePlain(await this.setChannelUserAlias(input?.id, input?.userId, input?.alias));
+      case 'wecom-bot.channel.sendTest':
+        return clonePlain(await this.sendChannelTestMessage(input?.id, { chatTarget: input?.chatTarget }));
       case 'wecom-bot.channel.remove':
         return clonePlain(await this.removeChannel(input?.id));
       case 'wecom-bot.channel.connect':
@@ -2441,6 +2593,8 @@ export default async function activate(orca) {
     'wecom-bot.channel.allowUser',
     'wecom-bot.channel.revokeUser',
     'wecom-bot.channel.setOwner',
+    'wecom-bot.channel.setUserAlias',
+    'wecom-bot.channel.sendTest',
     'wecom-bot.channel.remove',
     'wecom-bot.channel.connect',
     'wecom-bot.channel.disconnect',

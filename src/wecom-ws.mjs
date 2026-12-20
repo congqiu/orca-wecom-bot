@@ -716,10 +716,10 @@ export class WeComGatewayClient {
   }
 
 
-  async pushMarkdown(chatId, markdown, { chatType = 0 } = {}) {
+  async pushMarkdown(chatId, markdown, { chatType = 0, labelPrefix = '', maxChunks = 6 } = {}) {
     const target = String(chatId ?? '').trim();
     if (!target) return { ok: false, error: '目标 chatId 为空' };
-    const chunks = chunkMarkdown(markdown);
+    const chunks = chunkMarkdown(markdown, { labelPrefix, maxChunks });
     if (chunks.length === 0) return { ok: false, error: '推送内容为空' };
     const cType = (chatType === 1 || chatType === 2) ? chatType : 0;
     for (const part of chunks) {
