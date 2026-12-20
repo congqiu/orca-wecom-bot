@@ -645,6 +645,10 @@
     openSettingsId: null,
     allowExpanded: {},
     editingAlias: null,
+    pendingRefresh: false,
+    lastWsHintSig: null,
+    openFolds: {},
+    cardHtmlById: {},
     testBusyId: null,
     qr: null,
     qrTimer: null,
@@ -759,9 +763,36 @@
     return false;
   }
 
+  function isLogsExpanded() {
+    var fold = $('logsFold');
+    return Boolean(fold && fold.open);
+  }
+
+  function isUserEditingControl() {
+    if (ui.editingAlias) return true;
+    var el = document.activeElement;
+    if (!el || !el.tagName) return false;
+    var tag = String(el.tagName).toUpperCase();
+    if (tag !== 'INPUT' && tag !== 'TEXTAREA' && tag !== 'SELECT') return false;
+    var type = String(el.type || '').toLowerCase();
+    if (type === 'checkbox' || type === 'radio' || type === 'button' || type === 'submit') return false;
+    var main = $('workspaceMain');
+    return Boolean(main && main.contains(el));
+  }
+
+  function makeWsHintSig(ws) {
+    if (!ws || typeof ws !== 'object') return '';
+    return String(ws.displayName || '') + '\u0000' + String(ws.branch || '');
+  }
+
   function refreshAll() {
+    ui.pendingRefresh = false;
     return readWorkspaceHint().then(function (ws) {
-      return callRpc('wecom-bot.snapshot', ws ? { workspace: ws } : {});
+      ui.lastWsHintSig = (ws && typeof ws === 'object') ? makeWsHintSig(ws) : null;
+      var req = {};
+      if (ws) req.workspace = ws;
+      if (isLogsExpanded()) req.includeLogs = true;
+      return callRpc('wecom-bot.snapshot', req);
     }).then(function (snap) {
       ui.snap = snap || {};
       syncFocusKey(ui.snap.focus);
@@ -777,6 +808,13 @@
   function checkSidebarFocus() {
     if (isPreview || document.hidden) return;
     readWorkspaceHint().then(function (ws) {
+      if (ws && typeof ws === 'object') {
+        var nextSig = makeWsHintSig(ws);
+        if (ui.focusKey && ui.lastWsHintSig === nextSig) {
+          return null;
+        }
+        ui.lastWsHintSig = nextSig;
+      }
       return callRpc('wecom-bot.focus', ws ? { workspace: ws } : {});
     }).then(function (res) {
       if (!res || !res.focus) return;
@@ -932,7 +970,9 @@
     }
 
     renderChannelCards(visibleChannels, showBotOwnerTag);
-    renderLogs(s.logs || []);
+    if (isLogsExpanded() || (Array.isArray(s.logs) && s.logs.length > 0)) {
+      renderLogs(s.logs || []);
+    }
   }
 
   function renderFallbackBotPicker(knownNames) {
@@ -963,9 +1003,75 @@
     var container = $('channelList');
     if (!list.length) {
       container.innerHTML = '';
+      ui.cardHtmlById = {};
       return;
     }
-    container.innerHTML = list.map(function (c) { return buildChannelCardHtml(c, showBotOwnerTag); }).join('');
+    var wantedIds = {};
+    list.forEach(function (c) { wantedIds[c.id] = true; });
+
+    var existingById = {};
+    Array.prototype.slice.call(container.children).forEach(function (node) {
+      var cid = node.getAttribute && node.getAttribute('data-channel-card-id');
+      if (!cid || !wantedIds[cid]) {
+        container.removeChild(node);
+        if (cid) delete ui.cardHtmlById[cid];
+      } else {
+        existingById[cid] = node;
+      }
+    });
+
+    for (var i = 0; i < list.length; i++) {
+      var c = list[i];
+      var cid = c.id;
+      var cardEl = existingById[cid];
+      var prevScrollTop = 0;
+      if (cardEl) {
+        var oldChipList = cardEl.querySelector('.chip-list');
+        if (oldChipList) prevScrollTop = oldChipList.scrollTop || 0;
+        cardEl.querySelectorAll('details[data-fold-key]').forEach(function (det) {
+          ui.openFolds[cid + ':' + det.getAttribute('data-fold-key')] = Boolean(det.open);
+        });
+      }
+      var nextHtml = buildChannelCardHtml(c, showBotOwnerTag);
+      if (!cardEl || ui.cardHtmlById[cid] !== nextHtml) {
+        var tmp = document.createElement('div');
+        tmp.innerHTML = nextHtml;
+        var freshEl = tmp.firstElementChild;
+        bindChannelCardEvents(freshEl);
+        if (cardEl && cardEl.parentNode === container) {
+          container.replaceChild(freshEl, cardEl);
+        } else {
+          container.insertBefore(freshEl, container.children[i] || null);
+        }
+        if (prevScrollTop > 0) {
+          var nextChipList = freshEl.querySelector('.chip-list');
+          if (nextChipList) nextChipList.scrollTop = prevScrollTop;
+        }
+        ui.cardHtmlById[cid] = nextHtml;
+      } else if (container.children[i] !== cardEl) {
+        container.insertBefore(cardEl, container.children[i] || null);
+      }
+    }
+
+    if (ui.editingAlias) {
+      var activeInp = container.querySelector('[data-alias-input]');
+      if (activeInp && document.activeElement !== activeInp) {
+        try {
+          activeInp.focus();
+          activeInp.select();
+        } catch (e) {}
+      }
+    }
+  }
+
+  function bindChannelCardEvents(container) {
+    container.querySelectorAll('details[data-fold-key]').forEach(function (det) {
+      det.addEventListener('toggle', function () {
+        var fcid = det.getAttribute('data-id');
+        var fkey = det.getAttribute('data-fold-key');
+        if (fcid && fkey) ui.openFolds[fcid + ':' + fkey] = Boolean(det.open);
+      });
+    });
 
     container.querySelectorAll('[data-ch-act]').forEach(function (btn) {
       btn.addEventListener('click', function () {
@@ -1141,15 +1247,6 @@
       });
     });
 
-    if (ui.editingAlias) {
-      var activeInp = container.querySelector('[data-alias-input]');
-      if (activeInp && document.activeElement !== activeInp) {
-        try {
-          activeInp.focus();
-          activeInp.select();
-        } catch (e) {}
-      }
-    }
   }
 
   function commitInlineAlias(cid, uid, overrideVal) {
@@ -1216,7 +1313,7 @@
     var explicitOwner = c.ownerUserId || '';
     var effectiveOwner = c.effectiveOwnerId || '';
 
-    var html = '<div class="ch-card">';
+    var html = '<div class="ch-card" data-channel-card-id="' + esc(c.id) + '">';
     html += '<div class="row">';
     html += '<b style="font-size:13px">' + esc(c.name) + '</b>';
     html += stateBadgeHtml(c);
@@ -1251,10 +1348,10 @@
       html += '<div class="sync-strip">';
       html += '<label class="switch-inline" style="color:var(--fg);font-weight:500" title="开启后，你在 Orca Bot 主聊天（Home Chat）内直接提问与 Bot 的回复将常驻同步到 👑 本人企微私聊（无 60 分钟超时限制）；关闭时 Bot 内直接对话不推企微，仅推送企微发起的任务与异步子任务回报">';
       html += '<input type="checkbox" data-sync-desktop-toggle="1" data-id="' + esc(c.id) + '"' + (syncOn ? ' checked' : '') + '> 同步 Bot 内对话到企微</label>';
-      if (syncOn && effectiveOwner) {
-        html += '<span class="badge ok" title="同步至 single:' + esc(effectiveOwner) + '">常驻 → 👑 ' + esc(displayUserLabel(c, effectiveOwner)) + '</span>';
+      if (!effectiveOwner) {
+        html += '<span class="badge warn" title="个人分身模式需在下方成员列表点亮 👑 才会绑定主聊天并解锁 /ps、/send">请点亮 👑 指定本人</span>';
       } else if (syncOn) {
-        html += '<span class="badge warn" title="请在下方成员列表点亮 👑 标记创建者本人">需点亮 👑 本人</span>';
+        html += '<span class="badge ok" title="同步至 single:' + esc(effectiveOwner) + '">常驻 → 👑 ' + esc(displayUserLabel(c, effectiveOwner)) + '</span>';
       } else {
         html += '<span class="small muted">仅推送企微发起的任务</span>';
       }
@@ -1300,6 +1397,9 @@
       } else if (!c.strictAllowlist && allowUsers.length === 0) {
         html += '<div class="small muted" style="margin-bottom:6px">当前所有人均可对话；如需标记 Bot 创建者本人，可添加你的 userid 并点亮 👑：</div>';
       }
+      if (mode === 'personal' && allowUsers.length > 0 && !effectiveOwner) {
+        html += '<div class="small" style="color:var(--warn);margin-bottom:6px">提示：当前为「个人分身」模式，请点击下方你的胶囊右侧 <b>👑</b> 确认本人身份（未点亮前不会共用主聊天或开放 <code>/ps</code>、<code>/send</code>）。</div>';
+      }
       if (allowUsers.length > 0) {
         html += '<div class="chip-list">';
         html += allowUsers.map(function (u) {
@@ -1317,9 +1417,7 @@
           var crownLabel = isEffectiveOwner ? '👑 本人' : '👑';
           var crownTip = isExplicitOwner
             ? '已标记为创建者本人（点击取消）'
-            : (isEffectiveOwner
-              ? '个人分身模式下唯一成员默认视为本人（点击可固定标记）'
-              : '点击标记为 Bot 创建者本人');
+            : '点击标记为 Bot 创建者本人（个人分身模式下解锁主聊天与 /ps、/send）';
           var nameTip = alias
             ? (alias + ' · ' + u + '（点击修改备注名）')
             : (u + '（点击添加本地备注名）');
@@ -1404,7 +1502,9 @@
     }
 
     // 折叠区 1：定时主动通知（可选 MCP）
-    html += '<details class="fold"><summary>定时巡检主动推送（可选挂载 <code>wecom_notify</code>）</summary>';
+    var mcpFoldOpen = Boolean(ui.openFolds[c.id + ':mcp']);
+    var tipsFoldOpen = Boolean(ui.openFolds[c.id + ':tips']);
+    html += '<details class="fold" data-fold-key="mcp" data-id="' + esc(c.id) + '"' + (mcpFoldOpen ? ' open' : '') + '><summary>定时巡检主动推送（可选挂载 <code>wecom_notify</code>）</summary>';
     html += '<div class="small muted" style="margin-top:5px">日常一问一答及子 Worker 异步回报均由本机 CLI 自动处理，<b>无需</b>挂载任何工具。仅当你希望该 Bot 在定时自动化任务中主动往企微发 Markdown、卡片或本机文件/图片（<code>file_path</code>）时，点击下方一键挂载：</div>';
     html += '<div class="toolbar"><button type="button" class="sm" data-ch-act="mount-mcp" data-id="' + esc(c.id) + '"' + (mcpBusy ? ' disabled' : '') + '>' + (mcpBusy ? '正在挂载…' : '一键挂载 wecom_notify 到「' + esc(c.botName) + '」') + '</button></div>';
     if (mcpNote) {
@@ -1414,7 +1514,7 @@
     html += '</details>';
 
     // 折叠区 2：企业微信聊天指令速查
-    html += '<details class="fold"><summary>企业微信端对话技巧与来信身份说明</summary>';
+    html += '<details class="fold" data-fold-key="tips" data-id="' + esc(c.id) + '"' + (tipsFoldOpen ? ' open' : '') + '><summary>企业微信端对话技巧与来信身份说明</summary>';
     html += '<table class="cmd-table">';
     html += '<tr><td>来信身份按需识别</td><td class="muted">「个人分身」本人单聊免注入前缀；对外单聊仅在首轮注入，群聊仅在首轮或切换发言人时注入 <code>[消息来源 | 发言人 | 身份]</code>，连续追问不重复刷屏。<div style="margin-top:4px"><button type="button" class="sm" data-copy-soul="1">复制 SOUL.md 身份规则参考模板</button></div></td></tr>';
     html += '<tr><td>工具进度 &amp; 子 Worker</td><td class="muted">长任务检索期间实时刷新工具调用步数与耗时；子 Worker 后台跑完唤醒的第二段结论自动续推；交互卡片点按钮原位更新状态并自动回传执行。</td></tr>';
@@ -1698,16 +1798,33 @@
     });
   });
 
-  $('btnRefreshLogs').addEventListener('click', function () {
-    callRpc('wecom-bot.logs').then(function (r) {
+  function fetchAndRenderLogs() {
+    return callRpc('wecom-bot.logs').then(function (r) {
       renderLogs((r && r.logs) || []);
     });
+  }
+
+  $('btnRefreshLogs').addEventListener('click', fetchAndRenderLogs);
+  $('logsFold').addEventListener('toggle', function () {
+    if ($('logsFold').open) fetchAndRenderLogs();
   });
 
+  $('workspaceMain').addEventListener('focusout', function () {
+    if (!ui.pendingRefresh) return;
+    setTimeout(function () {
+      if (ui.pendingRefresh && !isUserEditingControl()) {
+        refreshAll();
+      }
+    }, 80);
+  });
 
   if (!isPreview && typeof pluginRpc.on === 'function') {
     try {
       pluginRpc.on('wecom-bot.changed', function () {
+        if (isUserEditingControl()) {
+          ui.pendingRefresh = true;
+          return;
+        }
         clearTimeout(refreshAll._debounce);
         refreshAll._debounce = setTimeout(refreshAll, 140);
       });

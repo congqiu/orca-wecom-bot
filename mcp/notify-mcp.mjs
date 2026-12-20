@@ -136,6 +136,18 @@ export async function invokeLocalNotify(args = {}, opts = {}) {
   }
 }
 
+export const DEFAULT_MCP_PROTOCOL_VERSION = '2024-11-05';
+export const SUPPORTED_MCP_PROTOCOL_VERSIONS = Object.freeze([
+  '2024-11-05',
+  '2025-03-26',
+  '2025-06-18',
+]);
+
+export function negotiateMcpProtocolVersion(requestedVersion) {
+  const v = String(requestedVersion ?? '').trim();
+  return SUPPORTED_MCP_PROTOCOL_VERSIONS.includes(v) ? v : DEFAULT_MCP_PROTOCOL_VERSION;
+}
+
 export function startStdioMcpServer({
   input = process.stdin,
   output = process.stdout,
@@ -164,7 +176,7 @@ export function startStdioMcpServer({
         jsonrpc: '2.0',
         id,
         result: {
-          protocolVersion: params?.protocolVersion || '2024-11-05',
+          protocolVersion: negotiateMcpProtocolVersion(params?.protocolVersion),
           capabilities: { tools: {} },
           serverInfo: { name: 'orca-wecom-notify', version: '0.1.0' },
         },

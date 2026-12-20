@@ -7,6 +7,7 @@
 //    - GF(256) 本原多项式 0x11d Reed-Solomon 纠错 + BCH(15,5)/BCH(18,6) 格式/版本校验
 //    - 自动评估全部 8 种掩码惩罚分选出最易扫矩阵，并以水平游程压缩 <path> 输出明暗主题皆安全的 SVG。
 
+import { requestHttpBuffer } from './http-client.mjs';
 import { scrubSecrets } from './sanitize.mjs';
 
 export const WECOM_QR_GENERATE_ENDPOINT = 'https://work.weixin.qq.com/ai/qc/generate';
@@ -23,15 +24,15 @@ export function platformCode(platform = process.platform) {
 }
 
 export async function createQrSession({
-  fetchImpl = globalThis.fetch,
+  fetchImpl = null,
+  env = process.env,
   platform = process.platform,
   timeoutMs = 15_000,
+  requestImpl = null,
+  proxyTunnelImpl = null,
 } = {}) {
-  if (typeof fetchImpl !== 'function') {
-    return { ok: false, error: '当前运行环境不支持 fetch，无法请求企业微信二维码接口。' };
-  }
   const url = `${WECOM_QR_GENERATE_ENDPOINT}?source=${WECOM_QR_SOURCE}&plat=${platformCode(platform)}`;
-  const json = await fetchJson(url, { fetchImpl, timeoutMs });
+  const json = await fetchJson(url, { fetchImpl, env, timeoutMs, requestImpl, proxyTunnelImpl });
   const data = json && typeof json === 'object' ? json.data : null;
   const scode = typeof data?.scode === 'string' ? data.scode.trim() : '';
   const authUrl = typeof data?.auth_url === 'string' ? data.auth_url.trim() : '';
@@ -42,13 +43,16 @@ export async function createQrSession({
 }
 
 export async function queryQrSession(scode, {
-  fetchImpl = globalThis.fetch,
+  fetchImpl = null,
+  env = process.env,
   timeoutMs = 12_000,
+  requestImpl = null,
+  proxyTunnelImpl = null,
 } = {}) {
   const token = String(scode ?? '').trim();
   if (!token) return { kind: 'error', status: '', error: '缺少扫码会话标识 scode。' };
   const url = `${WECOM_QR_QUERY_ENDPOINT}?scode=${encodeURIComponent(token)}`;
-  const json = await fetchJson(url, { fetchImpl, timeoutMs });
+  const json = await fetchJson(url, { fetchImpl, env, timeoutMs, requestImpl, proxyTunnelImpl });
   return interpretQrPollPayload(json);
 }
 
@@ -82,22 +86,44 @@ export function interpretQrPollPayload(payload) {
   return { kind: 'waiting', status };
 }
 
-async function fetchJson(url, { fetchImpl, timeoutMs }) {
-  const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
-  try {
-    const res = await fetchImpl(url, { method: 'GET', signal: ctrl.signal });
-    const raw = await res.text();
-    if (!res.ok) {
-      throw new Error(`企业微信接口 HTTP ${res.status}：${scrubSecrets(raw.slice(0, 160))}`);
-    }
+async function fetchJson(url, { fetchImpl = null, env = process.env, timeoutMs = 15_000, requestImpl = null, proxyTunnelImpl = null }) {
+  let raw = '';
+  let status = 200;
+  let ok = true;
+
+  if (typeof fetchImpl === 'function') {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+    timer?.unref?.();
     try {
-      return JSON.parse(raw);
-    } catch {
-      throw new Error('企业微信接口响应不是合法 JSON，请检查本机网络或代理设置。');
+      const res = await fetchImpl(url, { method: 'GET', signal: ctrl.signal });
+      status = Number(res?.status ?? 0);
+      ok = Boolean(res?.ok);
+      raw = await res.text();
+    } finally {
+      clearTimeout(timer);
     }
-  } finally {
-    clearTimeout(timer);
+  } else {
+    const res = await requestHttpBuffer(url, {
+      method: 'GET',
+      timeoutMs,
+      maxBytes: 2 * 1024 * 1024,
+      env,
+      requestImpl,
+      proxyTunnelImpl,
+    });
+    status = res.status;
+    ok = res.ok;
+    raw = res.buffer.toString('utf8');
+  }
+
+  if (!ok) {
+    throw new Error(`企业微信接口 HTTP ${status}：${scrubSecrets(raw.slice(0, 160))}`);
+  }
+  try {
+    return JSON.parse(raw);
+  } catch {
+    throw new Error('企业微信接口响应不是合法 JSON，请检查本机网络或代理设置。');
   }
 }
 

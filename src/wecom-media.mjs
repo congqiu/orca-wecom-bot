@@ -12,13 +12,16 @@
 //        其余格式或 10~20 MiB 文件自动归类为 `file`（上限 20 MiB）确保可靠送达。
 
 import crypto from 'node:crypto';
+import dns from 'node:dns/promises';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { describeError } from './sanitize.mjs';
+import { requestHttpBuffer } from './http-client.mjs';
+import { describeError, digest24 } from './sanitize.mjs';
 
 export const WECOM_UPLOAD_CHUNK_BYTES = 512 * 1024;
 export const WECOM_UPLOAD_MAX_CHUNKS = 100;
@@ -43,6 +46,17 @@ export function resolveMediaInboxRoot(env = process.env) {
   const base = String(env?.ORCA_WECOM_BOT_HOME || '').trim()
     || path.join(env?.HOME || env?.USERPROFILE || os.homedir(), '.orca-wecom-bot');
   return path.join(base, 'inbox');
+}
+
+export function resolveScopedMediaDir(baseRoot, channelId = 'default', chatTarget = '') {
+  const safeChannel = String(channelId || 'default').replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 48) || 'default';
+  const cleanTarget = String(chatTarget ?? '').trim();
+  if (!cleanTarget) {
+    return path.join(baseRoot, safeChannel);
+  }
+  const prefix = cleanTarget.startsWith('group:') ? 'grp' : 'dm';
+  const slotSlug = `${prefix}_${digest24(cleanTarget).slice(0, 16)}`;
+  return path.join(baseRoot, safeChannel, slotSlug);
 }
 
 export function decodeWeComAesKey(aesKey) {
@@ -220,7 +234,91 @@ export function formatByteSize(bytes) {
   return `${(n / (1024 * 1024)).toFixed(2)} MB`;
 }
 
-function isDisallowedDownloadUrl(urlStr, { allowHttp = false, hasCustomFetch = false } = {}) {
+const MAX_MEDIA_REDIRECTS = 3;
+
+function checkIpv4Octets(a, b, _c, _d, allowPrivateNetwork = false) {
+  if (a === 127 || a === 0) {
+    return '安全拦截：禁止从本机回环地址 (127.0.0.0/8, 0.0.0.0/8) 拉取外部媒体';
+  }
+  if (a === 169 && b === 254) {
+    return '安全拦截：禁止从链路本地或云元数据地址 (169.254.0.0/16) 拉取外部媒体';
+  }
+  if (a === 100 && b >= 64 && b <= 127) {
+    return '安全拦截：禁止从运营商级 NAT / 云元数据网段 (100.64.0.0/10) 拉取外部媒体';
+  }
+  if (a >= 224) {
+    return '安全拦截：禁止从组播或保留地址网段拉取外部媒体';
+  }
+  if (!allowPrivateNetwork) {
+    if (a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168)) {
+      return '安全拦截：禁止从内网私有地址网段 (RFC1918) 拉取外部媒体';
+    }
+  }
+  return null;
+}
+
+function expandIpv6Words(ipStr) {
+  if (!net.isIPv6(ipStr)) return null;
+  let normalized = ipStr;
+  const v4Tail = /:(\d+\.\d+\.\d+\.\d+)$/.exec(normalized);
+  if (v4Tail && net.isIPv4(v4Tail[1])) {
+    const [o1, o2, o3, o4] = v4Tail[1].split('.').map(Number);
+    const hi = ((o1 << 8) | o2).toString(16);
+    const lo = ((o3 << 8) | o4).toString(16);
+    normalized = `${normalized.slice(0, v4Tail.index)}:${hi}:${lo}`;
+  }
+  const parts = normalized.split('::');
+  if (parts.length > 2) return null;
+  const left = parts[0] ? parts[0].split(':').filter(Boolean) : [];
+  const right = parts.length === 2 && parts[1] ? parts[1].split(':').filter(Boolean) : [];
+  const fill = 8 - (left.length + right.length);
+  if ((parts.length === 1 && fill !== 0) || fill < 0) return null;
+  const full = [...left, ...Array(fill).fill('0'), ...right];
+  if (full.length !== 8) return null;
+  return full.map((w) => Number.parseInt(w, 16));
+}
+
+export function isBlockedIpAddress(rawIp, { allowPrivateNetwork = false } = {}) {
+  const cleaned = String(rawIp ?? '').trim().replace(/^\[|\]$/g, '').split('%')[0].toLowerCase();
+  if (!cleaned) return null;
+
+  if (net.isIPv4(cleaned)) {
+    const [a, b, c, d] = cleaned.split('.').map(Number);
+    return checkIpv4Octets(a, b, c, d, allowPrivateNetwork);
+  }
+
+  const words = expandIpv6Words(cleaned);
+  if (!words) return null;
+
+  const isAllZeroPrefix = words[0] === 0 && words[1] === 0 && words[2] === 0 && words[3] === 0 && words[4] === 0;
+  if (isAllZeroPrefix && words[5] === 0 && words[6] === 0 && (words[7] === 0 || words[7] === 1)) {
+    return '安全拦截：禁止从 IPv6 本机回环或未指定地址 (::1 / ::) 拉取外部媒体';
+  }
+
+  const isV4Mapped = isAllZeroPrefix && words[5] === 0xffff;
+  const isV4Compat = isAllZeroPrefix && words[5] === 0 && (words[6] !== 0 || words[7] > 1);
+  const isNat64 = words[0] === 0x0064 && words[1] === 0xff9b && words[2] === 0 && words[3] === 0 && words[4] === 0 && words[5] === 0;
+  if (isV4Mapped || isV4Compat || isNat64) {
+    const a = (words[6] >> 8) & 0xff;
+    const b = words[6] & 0xff;
+    const c = (words[7] >> 8) & 0xff;
+    const d = words[7] & 0xff;
+    return checkIpv4Octets(a, b, c, d, allowPrivateNetwork);
+  }
+
+  if ((words[0] & 0xffc0) === 0xfe80) {
+    return '安全拦截：禁止从 IPv6 链路本地地址 (fe80::/10) 拉取外部媒体';
+  }
+  if ((words[0] & 0xff00) === 0xff00) {
+    return '安全拦截：禁止从 IPv6 组播地址 (ff00::/8) 拉取外部媒体';
+  }
+  if (!allowPrivateNetwork && (words[0] & 0xfe00) === 0xfc00) {
+    return '安全拦截：禁止从 IPv6 内网唯一本地地址 (fc00::/7) 拉取外部媒体';
+  }
+  return null;
+}
+
+export function isDisallowedDownloadUrl(urlStr, { allowHttp = false, allowPrivateNetwork = false } = {}) {
   let u;
   try {
     u = new URL(String(urlStr ?? '').trim());
@@ -230,20 +328,49 @@ function isDisallowedDownloadUrl(urlStr, { allowHttp = false, hasCustomFetch = f
   if (u.protocol !== 'https:' && !(allowHttp && u.protocol === 'http:')) {
     return `拒绝非加密协议媒体链接 (${u.protocol})`;
   }
-  if (!hasCustomFetch) {
-    const host = u.hostname.toLowerCase();
-    if (
-      host === 'localhost'
-      || host === '127.0.0.1'
-      || host === '::1'
-      || host === '[::1]'
-      || host === '0.0.0.0'
-      || host.startsWith('169.254.')
-    ) {
-      return '安全拦截：禁止从本机回环或链路本地地址拉取外部媒体';
-    }
+  if (u.username || u.password) {
+    return '安全拦截：拒绝携带内嵌凭据的媒体下载链接';
   }
+  const bareHost = u.hostname.replace(/^\[|\]$/g, '').toLowerCase();
+  if (!bareHost || bareHost === 'localhost' || bareHost.endsWith('.localhost')) {
+    return '安全拦截：禁止从本机 localhost 地址拉取外部媒体';
+  }
+  const ipReason = isBlockedIpAddress(bareHost, { allowPrivateNetwork });
+  if (ipReason) return ipReason;
   return null;
+}
+
+async function assertSafeDownloadDestination(urlStr, {
+  allowHttp = false,
+  allowPrivateNetwork = false,
+  shouldResolveDns = true,
+  lookupFn = null,
+} = {}) {
+  const staticReason = isDisallowedDownloadUrl(urlStr, { allowHttp, allowPrivateNetwork });
+  if (staticReason) throw new Error(staticReason);
+
+  const u = new URL(String(urlStr).trim());
+  const bareHost = u.hostname.replace(/^\[|\]$/g, '').toLowerCase();
+  if (net.isIP(bareHost) || !shouldResolveDns) return;
+
+  const resolver = typeof lookupFn === 'function'
+    ? lookupFn
+    : ((host) => dns.lookup(host, { all: true, verbatim: true }));
+  let records;
+  try {
+    records = await resolver(bareHost);
+  } catch (err) {
+    throw new Error(`媒体域名解析失败 (${bareHost})：${describeError(err)}`);
+  }
+  const list = Array.isArray(records) ? records : (records ? [records] : []);
+  if (list.length === 0) {
+    throw new Error(`媒体域名未解析到有效地址 (${bareHost})`);
+  }
+  for (const item of list) {
+    const addr = typeof item === 'string' ? item : String(item?.address ?? '');
+    const ipReason = isBlockedIpAddress(addr, { allowPrivateNetwork });
+    if (ipReason) throw new Error(`${ipReason} (域名 ${bareHost} 解析至 ${addr})`);
+  }
 }
 
 async function readResponseWithCap(res, maxBytes) {
@@ -296,38 +423,91 @@ export async function downloadAndStageWeComMedia({
   kind = 'file',
   filenameHint = '',
   channelId = 'default',
+  chatTarget = '',
   inboxRoot = resolveMediaInboxRoot(),
   fetchImpl = null,
+  lookupFn = null,
+  env = process.env,
+  requestImpl = null,
+  proxyTunnelImpl = null,
   allowHttp = false,
+  allowPrivateNetwork = false,
   maxBytes = WECOM_INBOUND_MAX_BYTES,
   timeoutMs = 30_000,
   now = () => Date.now(),
 } = {}) {
   const hasCustomFetch = typeof fetchImpl === 'function';
-  const fetchFn = hasCustomFetch ? fetchImpl : globalThis.fetch;
-  if (typeof fetchFn !== 'function') {
-    throw new Error('当前运行时缺少 fetch 实现');
-  }
-
-  const badReason = isDisallowedDownloadUrl(url, { allowHttp, hasCustomFetch });
-  if (badReason) throw new Error(badReason);
-
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
   timer?.unref?.();
 
   let rawBuffer;
   let disposition = '';
+  let finalUrl = String(url ?? '').trim();
   try {
-    const res = await fetchFn(String(url).trim(), {
-      method: 'GET',
-      signal: ctrl.signal,
-    });
-    if (!res?.ok) {
-      throw new Error(`下载企业微信媒体失败 (HTTP ${res?.status ?? 'unknown'})`);
+    if (hasCustomFetch) {
+      const shouldResolveDns = typeof lookupFn === 'function';
+      for (let hop = 0; hop <= MAX_MEDIA_REDIRECTS; hop++) {
+        await assertSafeDownloadDestination(finalUrl, {
+          allowHttp,
+          allowPrivateNetwork,
+          shouldResolveDns,
+          lookupFn,
+        });
+        const res = await fetchImpl(finalUrl, {
+          method: 'GET',
+          redirect: 'manual',
+          signal: ctrl.signal,
+        });
+        const st = Number(res?.status ?? 0);
+        if (st >= 300 && st < 400) {
+          try { await res?.body?.cancel?.(); } catch { /* ignore */ }
+          if (hop >= MAX_MEDIA_REDIRECTS) {
+            throw new Error(`媒体下载重定向次数超过上限 (${MAX_MEDIA_REDIRECTS})`);
+          }
+          const loc = String(res?.headers?.get?.('location') ?? '').trim();
+          if (!loc) {
+            throw new Error(`媒体下载重定向缺少 Location 响应头 (HTTP ${st})`);
+          }
+          finalUrl = new URL(loc, finalUrl).toString();
+          continue;
+        }
+        if (!res?.ok) {
+          throw new Error(`下载企业微信媒体失败 (HTTP ${res?.status ?? 'unknown'})`);
+        }
+        disposition = String(res.headers?.get?.('content-disposition') ?? '');
+        rawBuffer = await readResponseWithCap(res, maxBytes);
+        break;
+      }
+    } else {
+      const res = await requestHttpBuffer(finalUrl, {
+        method: 'GET',
+        timeoutMs,
+        maxBytes,
+        maxRedirects: MAX_MEDIA_REDIRECTS,
+        env,
+        signal: ctrl.signal,
+        onValidateUrl: (u) => isDisallowedDownloadUrl(u, { allowHttp, allowPrivateNetwork }),
+        validateHostIp: (ip) => isBlockedIpAddress(ip, { allowPrivateNetwork }),
+        lookupFn,
+        requestImpl,
+        proxyTunnelImpl,
+      });
+      if (!res.ok) {
+        throw new Error(`下载企业微信媒体失败 (HTTP ${res.status || 'unknown'})`);
+      }
+      disposition = String(res.headers.get('content-disposition') || '');
+      rawBuffer = res.buffer;
     }
-    disposition = String(res.headers?.get?.('content-disposition') ?? '');
-    rawBuffer = await readResponseWithCap(res, maxBytes);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (/重定向次数超过上限/.test(msg)) {
+      throw new Error(`媒体下载重定向次数超过上限 (${MAX_MEDIA_REDIRECTS})`);
+    }
+    if (/响应体超过大小上限/.test(msg)) {
+      throw new Error(`媒体文件超过大小上限（>${formatByteSize(maxBytes)}）`);
+    }
+    throw err;
   } finally {
     clearTimeout(timer);
   }
@@ -341,13 +521,12 @@ export async function downloadAndStageWeComMedia({
     || filenameFromUrlPath(url);
   const safeName = sanitizeMediaFilename(rawFilename, plainBuffer, kind);
 
-  const safeChannel = String(channelId || 'default').replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 48) || 'default';
-  const channelDir = path.join(inboxRoot, safeChannel);
-  await fsp.mkdir(channelDir, { recursive: true, mode: 0o700 });
+  const scopedDir = resolveScopedMediaDir(inboxRoot, channelId, chatTarget);
+  await fsp.mkdir(scopedDir, { recursive: true, mode: 0o700 });
 
   const ts = new Date(now()).toISOString().replace(/[-:]/g, '').replace(/\.\d+Z$/, '').replace('T', '-');
   const nonce = crypto.randomBytes(3).toString('hex');
-  const savedPath = path.join(channelDir, `${ts}-${nonce}-${safeName}`);
+  const savedPath = path.join(scopedDir, `${ts}-${nonce}-${safeName}`);
   await fsp.writeFile(savedPath, plainBuffer, { mode: 0o600 });
 
   const ext = path.extname(safeName).toLowerCase();
@@ -367,32 +546,47 @@ export async function pruneStaleInboxFiles({
   now = () => Date.now(),
 } = {}) {
   let removed = 0;
-  let channelDirs;
-  try {
-    channelDirs = await fsp.readdir(inboxRoot, { withFileTypes: true });
-  } catch {
-    return { removed: 0 };
-  }
   const cutoff = now() - Math.max(60_000, Number(maxAgeMs) || WECOM_INBOX_TTL_MS);
-  for (const dirEnt of channelDirs) {
-    if (!dirEnt.isDirectory()) continue;
-    const subDir = path.join(inboxRoot, dirEnt.name);
-    let files = [];
+
+  const walkDir = async (dirPath, depth) => {
+    let entries;
     try {
-      files = await fsp.readdir(subDir, { withFileTypes: true });
-    } catch { continue; }
-    for (const f of files) {
-      if (!f.isFile()) continue;
-      const fp = path.join(subDir, f.name);
-      try {
-        const st = await fsp.stat(fp);
-        if (st.mtimeMs < cutoff) {
-          await fsp.unlink(fp);
-          removed += 1;
-        }
-      } catch { /* ignore */ }
+      entries = await fsp.readdir(dirPath, { withFileTypes: true });
+    } catch {
+      return false;
     }
-  }
+    let remainingEntries = 0;
+    for (const ent of entries) {
+      const fullPath = path.join(dirPath, ent.name);
+      if (ent.isDirectory()) {
+        if (depth < 3) {
+          const childEmpty = await walkDir(fullPath, depth + 1);
+          if (childEmpty && depth >= 1) {
+            await fsp.rmdir(fullPath).catch(() => {});
+          } else {
+            remainingEntries += 1;
+          }
+        } else {
+          remainingEntries += 1;
+        }
+      } else if (ent.isFile()) {
+        try {
+          const st = await fsp.stat(fullPath);
+          if (st.mtimeMs < cutoff) {
+            await fsp.unlink(fullPath);
+            removed += 1;
+          } else {
+            remainingEntries += 1;
+          }
+        } catch {
+          remainingEntries += 1;
+        }
+      }
+    }
+    return remainingEntries === 0;
+  };
+
+  await walkDir(inboxRoot, 0);
   return { removed };
 }
 
@@ -601,24 +795,51 @@ function expandLocalFileInput(rawSpec, env = process.env) {
 export function checkOutboundPathSafety(resolvedPath, env = process.env) {
   const norm = String(resolvedPath ?? '').replace(/\\/g, '/');
   const lower = norm.toLowerCase();
-  const base = path.basename(norm);
+  const base = norm.split('/').pop() || path.basename(norm);
   const baseLower = base.toLowerCase();
 
   // 禁止导出插件本地鉴权描述符与常见密钥/系统敏感文件
-  if (lower.startsWith('/etc/') || lower.startsWith('/private/etc/')) {
-    return '安全拦截：禁止向企业微信上传系统配置目录 (/etc) 中的文件';
+  if (
+    lower.startsWith('/etc/')
+    || lower.startsWith('/private/etc/')
+    || /^[a-z]:\/windows\/(?:system32\/config|repair)(?:\/|$)/i.test(lower)
+  ) {
+    return '安全拦截：禁止向企业微信上传系统配置目录中的敏感文件';
+  }
+  if (baseLower === '.git' || lower.endsWith('/.git')) {
+    return '安全拦截：禁止向企业微信上传 Git 仓库元数据目录 (.git)';
   }
   const blockedDirSegments = [
+    '/.git/', '/.svn/', '/.hg/',
     '/.ssh/', '/.gnupg/', '/.aws/', '/.kube/', '/.docker/',
+    '/.orca/', '/.hermes/', '/.config/orca/', '/.config/git/',
+    '/.config/gh/', '/.config/gcloud/', '/.gcloud/', '/.aliyun/', '/.azure/', '/.oci/',
+    '/.claude/', '/.codex/', '/.gemini/', '/.cursor/', '/.continue/',
+    '/.local/share/keyrings/', '/.password-store/',
+    '/.config/google-chrome/', '/.config/chromium/', '/.mozilla/firefox/',
+    '/library/keychains/', '/library/cookies/',
+    '/library/application support/google/chrome/', '/library/application support/chromium/',
+    '/library/application support/firefox/', '/library/application support/arc/',
+    '/library/application support/1password/', '/library/application support/bitwarden/',
+    '/appdata/roaming/gh/', '/appdata/roaming/gcloud/', '/appdata/roaming/orca/',
+    '/appdata/roaming/microsoft/credentials/', '/appdata/roaming/microsoft/protect/',
+    '/appdata/local/microsoft/credentials/',
+    '/appdata/local/google/chrome/user data/', '/appdata/local/microsoft/edge/user data/',
+    '/windows/system32/config/', '/windows/repair/',
     '/etc/shadow', '/etc/passwd', '/etc/sudoers', '/private/etc/', '/var/db/',
   ];
   for (const seg of blockedDirSegments) {
     if (lower.includes(seg)) {
-      return '安全拦截：禁止向企业微信上传系统或密钥目录中的敏感文件';
+      return '安全拦截：禁止向企业微信上传系统、宿主配置、凭据库或密钥目录中的敏感文件';
     }
   }
 
-  if (lower.endsWith('/.orca-wecom-bot/runtime.json') || baseLower === 'runtime.json' && lower.includes('orca-wecom-bot')) {
+  const orcaHomeEnv = String(env?.ORCA_HOME || '').trim().replace(/\\/g, '/').replace(/\/+$/, '');
+  if (orcaHomeEnv && (norm === orcaHomeEnv || norm.startsWith(`${orcaHomeEnv}/`))) {
+    return '安全拦截：禁止上传 Orca 宿主配置目录中的敏感文件';
+  }
+
+  if (lower.endsWith('/.orca-wecom-bot/runtime.json') || (baseLower === 'runtime.json' && lower.includes('orca-wecom-bot'))) {
     return '安全拦截：禁止上传插件内部鉴权文件 runtime.json';
   }
   const rtEnv = String(env?.ORCA_WECOM_BOT_RUNTIME || '').trim().replace(/\\/g, '/');
@@ -627,10 +848,17 @@ export function checkOutboundPathSafety(resolvedPath, env = process.env) {
   }
 
   if (
+    /^\.(?:bash|zsh|sh|ash|dash|fish|csh|tcsh|ksh|python|node_repl|psql|mysql|sqlite|rediscli)_history$/i.test(base)
+    || /^(?:fish_history|\.lesshst)$/i.test(base)
+  ) {
+    return `安全拦截：禁止向企业微信上传终端或交互历史记录文件 (${base})`;
+  }
+
+  if (
     /^\.env(?:\..+)?$/i.test(base)
     || /^id_(?:rsa|ed25519|ecdsa|dsa)(?:\..+)?$/i.test(base)
     || /\.(?:pem|key|p12|pfx|kdbx)$/i.test(base)
-    || /^(?:\.npmrc|\.netrc|\.pypirc|credentials\.json|secrets\.json)$/i.test(base)
+    || /^(?:\.npmrc|\.netrc|\.pypirc|\.gitconfig|\.git-credentials|credentials\.json|secrets\.json|hosts\.yml|logins\.json|key4\.db|cookies\.sqlite|login data)$/i.test(base)
   ) {
     return `安全拦截：禁止向企业微信上传疑似凭证或私钥文件 (${base})`;
   }
@@ -638,7 +866,25 @@ export function checkOutboundPathSafety(resolvedPath, env = process.env) {
   return null;
 }
 
-export async function prepareOutboundLocalMedia(rawPath, { env = process.env } = {}) {
+export function isPathWithinAnyRoot(targetRealPath, allowedRealRoots = []) {
+  if (!Array.isArray(allowedRealRoots) || allowedRealRoots.length === 0) return false;
+  const normTarget = String(targetRealPath ?? '').replace(/\\/g, '/').replace(/\/+$/, '');
+  if (!normTarget) return false;
+  const caseFold = process.platform === 'win32';
+  const lhs = caseFold ? normTarget.toLowerCase() : normTarget;
+
+  for (const rawRoot of allowedRealRoots) {
+    const normRoot = String(rawRoot ?? '').replace(/\\/g, '/').replace(/\/+$/, '');
+    if (!normRoot) continue;
+    const rhs = caseFold ? normRoot.toLowerCase() : normRoot;
+    if (lhs === rhs || lhs.startsWith(`${rhs}/`)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export async function prepareOutboundLocalMedia(rawPath, { env = process.env, allowedRoots = null } = {}) {
   const candidate = expandLocalFileInput(rawPath, env);
   if (!candidate || !path.isAbsolute(candidate)) {
     return { ok: false, error: `无效的本地文件绝对路径：${rawPath}` };
@@ -659,6 +905,22 @@ export async function prepareOutboundLocalMedia(rawPath, { env = process.env } =
   const unsafe = checkOutboundPathSafety(realPath, env);
   if (unsafe) {
     return { ok: false, blocked: true, error: unsafe };
+  }
+
+  if (Array.isArray(allowedRoots)) {
+    const resolvedRoots = await Promise.all(
+      allowedRoots
+        .map((r) => String(r ?? '').trim())
+        .filter(Boolean)
+        .map((r) => fsp.realpath(r).catch(() => path.resolve(r))),
+    );
+    if (!isPathWithinAnyRoot(realPath, resolvedRoots)) {
+      return {
+        ok: false,
+        blocked: true,
+        error: `安全拦截：非本人私聊会话仅允许回传当前 Bot 工作区或临时输出目录内生成的文件 (${path.basename(realPath)})`,
+      };
+    }
   }
 
   if (stat.size === 0) {

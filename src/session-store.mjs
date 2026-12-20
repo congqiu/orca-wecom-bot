@@ -161,6 +161,16 @@ export class TaskQueue {
     return { running, pending, deniedOtherSender };
   }
 
+  abortInFlight(reason = 'plugin_stop') {
+    let abortedCount = 0;
+    for (const ctrl of this.#controllers.values()) {
+      abortedCount += 1;
+      try { ctrl.abort(reason); } catch { /* ignore */ }
+    }
+    this.#controllers.clear();
+    return abortedCount;
+  }
+
   clearAll() {
     const dropped = [...this.tasks];
     for (const ctrl of this.#controllers.values()) {
@@ -262,6 +272,7 @@ export class MessageDeduplicator {
 function normalizeQuoteLine(str) {
   return String(str ?? '')
     .replace(/[`*_>#~-]/g, ' ')
+    .replace(/(?:\.{2,}|…)+$/g, '')
     .replace(/\s+/g, ' ')
     .trim();
 }
@@ -310,10 +321,18 @@ export class QuoteRegistry {
     const needle = normalizeQuoteLine(rawQuoted).slice(0, 120);
     let matchedTag = '';
     if (needle) {
+      const needleSlice = needle.slice(0, 48);
       for (let i = this.records.length - 1; i >= 0; i--) {
         const rec = this.records[i];
         if (rec.chatTarget && chatTarget && rec.chatTarget !== chatTarget) continue;
-        if (rec.fingerprint.includes(needle.slice(0, 48)) || needle.includes(rec.fingerprint.slice(0, 48))) {
+        const fp = String(rec.fingerprint || '');
+        if (!fp) continue;
+        const isExact = fp === needle;
+        const isLongFuzzy = !isExact
+          && fp.length >= 14
+          && needleSlice.length >= 14
+          && (fp.includes(needleSlice) || needle.includes(fp.slice(0, 48)));
+        if (isExact || isLongFuzzy) {
           matchedTag = rec.taskTag || '';
           break;
         }
@@ -343,6 +362,10 @@ export class QuoteRegistry {
       }));
   }
 
+  exportRows() {
+    return clonePlain(this.records);
+  }
+
   #prune(nowTs) {
     this.records = this.records
       .filter((r) => (nowTs - r.at) <= QUOTE_TTL_MS)
@@ -351,7 +374,7 @@ export class QuoteRegistry {
 
   #save() {
     if (typeof this.onPersist === 'function') {
-      try { Promise.resolve(this.onPersist(clonePlain(this.records))).catch(() => {}); } catch { /* ignore */ }
+      try { Promise.resolve(this.onPersist(this.records)).catch(() => {}); } catch { /* ignore */ }
     }
   }
 }

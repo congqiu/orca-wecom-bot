@@ -68,9 +68,35 @@ export async function saveRuntimeDescriptor({ endpoint, token, version = '0.1.0'
   return target;
 }
 
-export async function clearRuntimeDescriptor(env = process.env) {
+export async function clearRuntimeDescriptor(opts = {}, maybeEnv = process.env) {
+  const isOptionsObj = Boolean(
+    opts
+    && typeof opts === 'object'
+    && ('expectedToken' in opts || 'expectedPid' in opts || 'env' in opts),
+  );
+  const env = isOptionsObj ? (opts.env ?? maybeEnv) : (opts || process.env);
+  const expectedToken = isOptionsObj ? String(opts.expectedToken ?? '').trim() : '';
+  const expectedPid = isOptionsObj ? Number(opts.expectedPid || 0) : 0;
   const target = runtimeDescriptorPath(env);
+
+  if (expectedToken || expectedPid > 0) {
+    try {
+      const raw = await fs.readFile(target, 'utf8');
+      const parsed = JSON.parse(raw);
+      if (expectedToken && String(parsed?.token ?? '') !== expectedToken) {
+        return { removed: false, reason: 'token_mismatch' };
+      }
+      if (expectedPid > 0 && Number(parsed?.pid || 0) !== expectedPid) {
+        return { removed: false, reason: 'pid_mismatch' };
+      }
+    } catch (err) {
+      if (err?.code === 'ENOENT') return { removed: false, reason: 'missing' };
+      return { removed: false, reason: 'unreadable' };
+    }
+  }
+
   await fs.unlink(target).catch(() => {});
+  return { removed: true };
 }
 
 export async function syncNotifyMcpScript(sourceScriptPath, env = process.env) {

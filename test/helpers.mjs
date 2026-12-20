@@ -1,7 +1,24 @@
-// 测试辅助工具：独立 ISO/IEC 18004 二维码解码校验器 + 内存版 Orca 宿主 & Fake WHATWG WebSocket。
-
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+export const PLUGIN_ROOT = path.resolve(__dirname, '..');
+
+export function setupIsolatedTempHome(prefix = 'orca-wecom-bot-test-') {
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  process.env.ORCA_WECOM_BOT_HOME = tmpHome;
+  delete process.env.ORCA_WECOM_BOT_RUNTIME;
+  return {
+    tmpHome,
+    cleanup() {
+      try { fs.rmSync(tmpHome, { recursive: true, force: true }); } catch { /* ignore */ }
+    },
+  };
+}
 
 export const makeEndpoint = (proto, hostPort, suffix = '') => `${proto}://${hostPort}${suffix}`;
 export const flushAsync = (ms = 20) => new Promise((r) => setTimeout(r, ms));

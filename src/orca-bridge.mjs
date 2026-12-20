@@ -1,647 +1,66 @@
-// 本机 Orca CLI 原生直连引擎：
-//   - 跨平台（macOS / Linux AppImage & deb/rpm / Windows）定位当前 Orca 实例自带 CLI，剥离 AppImage 挂载根与 ELECTRON_RUN_AS_NODE 污染
-//   - Bot 列表探测与当前聚焦工作区识别（配合 workspace.readContext 实现「点进哪个 Bot 就只配哪个 Bot」）
+// 本机 Orca CLI 会话驱动、按需身份信封、实时工具进度与异步续推水位线引擎：
+//   - 跨平台寻址、子进程执行器与工作区/MCP 辅助统一由 ./orca-cli-locator.mjs 提供并在此完整重导出
 //   - 持久多轮会话（自动绑定 Home Chat + 多用户独立会话标签页 + 关闭自愈）与单次无状态会话（复用单槽位原地 /clear）
-//   - 生成期间增量流式读取 + 子 Worker 异步完成后唤醒的第二段/第三段回复自动追踪（SHA-256 脱敏摘要水位）
-//   - /ps 实时查询本机 Worktree 运行状态 & 可选主动推送 MCP（wecom_notify）一键挂载
-
-import fs from 'node:fs';
-import os from 'node:os';
-import path from 'node:path';
-import { execFile } from 'node:child_process';
-
-import { digest24, scrubSecrets } from './sanitize.mjs';
-
-export const NOTIFY_MCP_NAME = 'wecom-notify';
-
-export function isAppImageRootPath(dirPath) {
-  const norm = String(dirPath ?? '').trim().replace(/\\/g, '/').replace(/\/+$/, '');
-  return /^\/tmp\/\.mount_[^/]+(?:\/usr\/bin)?$/.test(norm);
-}
-
-export function isAppImageMainBinary(filePath) {
-  const norm = String(filePath ?? '').trim().replace(/\\/g, '/');
-  return /^\/tmp\/\.mount_[^/]+\/(?:orca-ide|orca|Orca)$/.test(norm);
-}
-
-export function buildCleanChildEnv(
-  baseEnv = process.env,
-  { platform = process.platform, runAsNode = false } = {},
-) {
-  const home = baseEnv.HOME || baseEnv.USERPROFILE || os.homedir() || '';
-  const sep = platform === 'win32' ? ';' : ':';
-  const extraPaths = [
-    home ? path.join(home, '.local', 'bin') : '',
-    home ? path.join(home, '.orca', 'bin') : '',
-    '/opt/homebrew/bin',
-    '/usr/local/bin',
-    '/opt/Orca/resources/bin',
-    '/opt/orca-ide/resources/bin',
-    '/opt/orca/resources/bin',
-    '/Applications/Orca.app/Contents/Resources/bin',
-  ].filter(Boolean);
-
-  const existing = String(baseEnv.PATH ?? baseEnv.Path ?? '')
-    .split(sep)
-    .map((p) => p.trim())
-    .filter((p) => Boolean(p) && !isAppImageRootPath(p));
-
-  for (const dir of extraPaths) {
-    if (!existing.includes(dir)) existing.push(dir);
-  }
-
-  const env = { ...baseEnv, PATH: existing.join(sep) };
-  delete env.ELECTRON_RUN_AS_NODE;
-  delete env.NODE_OPTIONS;
-  delete env.NODE_REPL_EXTERNAL_MODULE;
-  if (runAsNode) env.ELECTRON_RUN_AS_NODE = '1';
-  return env;
-}
-
-export function candidateResourcesDirs({
-  platform = process.platform,
-  env = process.env,
-  execPath = process.execPath,
-  resourcesPath = process.resourcesPath || '',
-  cwd = process.cwd(),
-} = {}) {
-  const out = [];
-  const pushDir = (d) => {
-    const s = String(d ?? '').trim();
-    if (s && !out.includes(s)) out.push(s);
-  };
-
-  if (resourcesPath) pushDir(resourcesPath);
-  if (env.APPDIR) pushDir(path.join(env.APPDIR, 'resources'));
-
-  const cwdMount = /^(\/tmp\/\.mount_[^/]+)(?:\/|$)/.exec(String(cwd ?? '').replace(/\\/g, '/'));
-  if (cwdMount) pushDir(path.join(cwdMount[1], 'resources'));
-
-  const binPath = String(execPath ?? '').trim();
-  if (binPath) {
-    const execMount = /^(\/tmp\/\.mount_[^/]+)(?:\/|$)/.exec(binPath.replace(/\\/g, '/'));
-    if (execMount) pushDir(path.join(execMount[1], 'resources'));
-
-    if (platform === 'darwin') {
-      const norm = binPath.replace(/\\/g, '/');
-      let pos = norm.indexOf('.app/Contents/');
-      while (pos >= 0) {
-        const bundleRoot = norm.slice(0, pos + '.app'.length);
-        pushDir(path.join(bundleRoot, 'Contents', 'Resources'));
-        pos = norm.indexOf('.app/Contents/', pos + 1);
-      }
-    } else {
-      const dir = path.dirname(binPath);
-      pushDir(path.join(dir, 'resources'));
-      pushDir(path.join(path.dirname(dir), 'resources'));
-    }
-  }
-  return out;
-}
-
-export function locateOrcaCli({
-  platform = process.platform,
-  env = process.env,
-  execPath = process.execPath,
-  resourcesPath = process.resourcesPath || '',
-  cwd = process.cwd(),
-  existsSync = fs.existsSync,
-} = {}) {
-  const exists = (p) => {
-    try { return Boolean(p && existsSync(p)); } catch { return false; }
-  };
-
-  const manualBin = String(env.ORCA_CLI_BIN || '').trim();
-  if (manualBin && !isAppImageMainBinary(manualBin)) {
-    return { command: manualBin, prefixArgs: [], runAsNode: false };
-  }
-
-  const binName = platform === 'linux'
-    ? 'orca-ide'
-    : (platform === 'win32' ? 'orca.exe' : 'orca');
-
-  for (const resDir of candidateResourcesDirs({ platform, env, execPath, resourcesPath, cwd })) {
-    const launcher = path.join(resDir, 'bin', binName);
-    if (exists(launcher)) {
-      return { command: launcher, prefixArgs: [], runAsNode: false };
-    }
-    const cliEntry = path.join(resDir, 'app.asar.unpacked', 'out', 'cli', 'index.js');
-    if (execPath && exists(cliEntry) && exists(execPath)) {
-      return { command: execPath, prefixArgs: [cliEntry], runAsNode: true };
-    }
-  }
-
-  const home = env.HOME || env.USERPROFILE || os.homedir() || '';
-
-  if (platform === 'linux') {
-    const paths = [
-      home ? path.join(home, '.local', 'bin', 'orca-ide') : '',
-      '/usr/local/bin/orca-ide',
-      '/usr/bin/orca-ide',
-      '/opt/Orca/resources/bin/orca-ide',
-      '/opt/orca-ide/resources/bin/orca-ide',
-      '/opt/orca/resources/bin/orca-ide',
-    ].filter(Boolean);
-    for (const p of paths) {
-      if (!isAppImageMainBinary(p) && exists(p)) {
-        return { command: p, prefixArgs: [], runAsNode: false };
-      }
-    }
-    return { command: 'orca-ide', prefixArgs: [], runAsNode: false };
-  }
-
-  if (platform === 'darwin') {
-    const paths = [
-      '/Applications/Orca.app/Contents/Resources/bin/orca',
-      home ? path.join(home, 'Applications', 'Orca.app', 'Contents', 'Resources', 'bin', 'orca') : '',
-      '/opt/homebrew/bin/orca',
-      '/usr/local/bin/orca',
-      home ? path.join(home, '.local', 'bin', 'orca') : '',
-      home ? path.join(home, '.orca', 'bin', 'orca') : '',
-    ].filter(Boolean);
-    for (const p of paths) {
-      if (exists(p)) return { command: p, prefixArgs: [], runAsNode: false };
-    }
-    return { command: 'orca', prefixArgs: [], runAsNode: false };
-  }
-
-  if (platform === 'win32') {
-    const localApp = env.LOCALAPPDATA || (home ? path.join(home, 'AppData', 'Local') : '');
-    const candidate = localApp ? path.join(localApp, 'Programs', 'Orca', 'resources', 'bin', 'orca.exe') : '';
-    if (candidate && exists(candidate)) {
-      return { command: candidate, prefixArgs: [], runAsNode: false };
-    }
-  }
-
-  return { command: 'orca', prefixArgs: [], runAsNode: false };
-}
-
-export function locateNodeRuntime({
-  platform = process.platform,
-  env = process.env,
-  existsSync = fs.existsSync,
-  readdirSync = fs.readdirSync,
-} = {}) {
-  const exists = (p) => {
-    try { return Boolean(p && existsSync(p)); } catch { return false; }
-  };
-  const exe = platform === 'win32' ? 'node.exe' : 'node';
-  const sep = platform === 'win32' ? ';' : ':';
-  const pathDirs = String(env.PATH ?? env.Path ?? '')
-    .split(sep)
-    .map((d) => d.trim())
-    .filter((d) => Boolean(d) && !isAppImageRootPath(d));
-
-  for (const d of pathDirs) {
-    if (exists(path.join(d, exe))) return 'node';
-  }
-
-  const home = env.HOME || env.USERPROFILE || os.homedir() || '';
-  const wellKnown = [
-    '/opt/homebrew/bin/node',
-    '/usr/local/bin/node',
-    '/usr/bin/node',
-    home ? path.join(home, '.volta', 'bin', exe) : '',
-    home ? path.join(home, '.local', 'share', 'mise', 'shims', exe) : '',
-    home ? path.join(home, '.asdf', 'shims', exe) : '',
-    home ? path.join(home, '.local', 'share', 'fnm', 'aliases', 'default', 'bin', exe) : '',
-    home ? path.join(home, '.fnm', 'aliases', 'default', 'bin', exe) : '',
-  ].filter(Boolean);
-
-  for (const p of wellKnown) {
-    if (exists(p)) return p;
-  }
-
-  if (home && platform !== 'win32') {
-    const nvmRoot = env.NVM_DIR || path.join(home, '.nvm');
-    const verRoot = path.join(nvmRoot, 'versions', 'node');
-    try {
-      const vers = readdirSync(verRoot)
-        .filter((v) => /^v\d+\./.test(v))
-        .sort((a, b) => b.localeCompare(a, undefined, { numeric: true }));
-      for (const v of vers) {
-        const candidate = path.join(verRoot, v, 'bin', 'node');
-        if (exists(candidate)) return candidate;
-      }
-    } catch { /* no nvm */ }
-  }
-
-  return 'node';
-}
-
-export function createOrcaCliExecutor({ timeoutMs = 25_000, env = process.env } = {}) {
-  return (args, opts = {}) => new Promise((resolve) => {
-    const spec = locateOrcaCli({ env });
-    const childEnv = buildCleanChildEnv(env, { runAsNode: spec.runAsNode });
-    const home = env.HOME || env.USERPROFILE || os.homedir() || '';
-    let cwd = os.tmpdir();
-    try { if (home && fs.existsSync(home)) cwd = home; } catch { /* use tmpdir */ }
-
-    const budget = Number(opts?.timeoutMs) > 0 ? Number(opts.timeoutMs) : timeoutMs;
-    execFile(spec.command, [...spec.prefixArgs, ...args], {
-      timeout: budget,
-      maxBuffer: 2 * 1024 * 1024,
-      env: childEnv,
-      cwd,
-      windowsHide: true,
-    }, (err, stdout, stderr) => {
-      const out = String(stdout ?? '');
-      const errOut = String(stderr ?? '');
-      if (!err) {
-        resolve({ ok: true, code: 0, stdout: out, stderr: errOut, error: '' });
-        return;
-      }
-      resolve({
-        ok: false,
-        code: typeof err.code === 'number' ? err.code : (err.code || 1),
-        stdout: out,
-        stderr: errOut,
-        error: String(err.message || err),
-        notFound: err.code === 'ENOENT',
-      });
-    });
-  });
-}
-
-// ===========================================================================
-// JSON 解析与辅助函数
-// ===========================================================================
-
-export function parseLooseJson(raw) {
-  const s = String(raw ?? '').trim();
-  if (!s) return null;
-  try { return JSON.parse(s); } catch { /* try finding json root */ }
-  const idx = s.search(/[\[{]/);
-  if (idx > 0) {
-    try { return JSON.parse(s.slice(idx)); } catch { /* ignore */ }
-  }
-  return null;
-}
-
-function unwrapPayload(parsed) {
-  if (!parsed || typeof parsed !== 'object') return parsed;
-  if (parsed.result && typeof parsed.result === 'object') return parsed.result;
-  if (parsed.data && typeof parsed.data === 'object') return parsed.data;
-  return parsed;
-}
-
-function summarizeCliFailure(res, secrets = []) {
-  const joined = [res?.stderr, res?.stdout, res?.error]
-    .map((x) => String(x ?? '').trim())
-    .filter(Boolean)
-    .join(' | ');
-  return scrubSecrets(joined.slice(0, 320) || `退出码 ${res?.code ?? 1}`, secrets);
-}
-
-export function formatSessionSelector(idOrSelector) {
-  const s = String(idOrSelector ?? '').trim();
-  if (!s) return '';
-  return s.startsWith('orca_session_id:') ? s : `orca_session_id:${s}`;
-}
-
-export function bareSessionId(idOrSelector) {
-  const s = String(idOrSelector ?? '').trim();
-  return s.startsWith('orca_session_id:') ? s.slice('orca_session_id:'.length) : s;
-}
-
-function pathTail(rawPath) {
-  const clean = String(rawPath ?? '')
-    .trim()
-    .replace(/^(?:path|folder|id|name):/i, '')
-    .replace(/[\\/]+$/, '');
-  if (!clean) return '';
-  const segs = clean.split(/[\\/]/).filter(Boolean);
-  return segs.length ? segs[segs.length - 1] : '';
-}
-
-function normalizeWorktreeSelector(raw) {
-  const s = String(raw ?? '').trim();
-  if (!s) return '';
-  if (/^(?:id|path|folder|branch|name):/.test(s)) return s;
-  if (s.startsWith('/') || /^[A-Za-z]:[\\/]/.test(s)) return `path:${s}`;
-  return s;
-}
-
-// ===========================================================================
-// Bot 探测、聚焦工作区匹配与可选主动通知 MCP 挂载
-// ===========================================================================
-
-export function parseBotsArray(parsed) {
-  const root = unwrapPayload(parsed);
-  if (Array.isArray(root)) return root;
-  if (!root || typeof root !== 'object') return [];
-  for (const key of ['bots', 'items', 'rows', 'list']) {
-    if (Array.isArray(root[key])) return root[key];
-  }
-  return [];
-}
-
-export async function listOrcaBots({ runCli = createOrcaCliExecutor() } = {}) {
-  const res = await runCli(['bot', 'list', '--json'], { timeoutMs: 6000 });
-  if (!res.ok) return { ok: false, bots: [] };
-  const rawList = parseBotsArray(parseLooseJson(res.stdout));
-  const bots = [];
-  for (const item of rawList) {
-    if (!item || typeof item !== 'object') continue;
-    const name = String(item.name ?? item.displayName ?? item.handle ?? '').trim();
-    if (!name) continue;
-    const dir = String(
-      item.path ?? item.folder ?? item.folderPath ?? item.directory ?? item.cwd ?? item.worktreePath ?? item.folderSelector ?? item.workspaceSelector ?? '',
-    ).trim();
-    bots.push({
-      id: String(item.id ?? item.botId ?? '').trim(),
-      name,
-      displayName: String(item.displayName ?? name).trim(),
-      handle: String(item.handle ?? '').trim(),
-      workspaceId: String(item.workspaceId ?? item.folderId ?? '').trim(),
-      path: dir,
-      folderBase: pathTail(dir),
-    });
-  }
-  return { ok: true, bots };
-}
-
-/**
- * 将 Orca `workspace.readContext` 返回的工作区信息匹配为当前聚焦对象：
- *   - `{ kind: 'bot', botName, workspaceName, branch }`
- *   - `{ kind: 'project', botName: '', workspaceName, branch }`
- *   - `{ kind: 'unknown', botName: '', workspaceName, branch }`
- */
-export function resolveFocusedTarget(workspaceCtx, knownBots = [], configuredBotNames = []) {
-  if (!workspaceCtx || typeof workspaceCtx !== 'object') {
-    return { kind: 'unknown', botName: '', workspaceName: '', branch: '' };
-  }
-  const workspaceName = String(workspaceCtx.displayName ?? '').trim();
-  const branch = String(workspaceCtx.branch ?? '').trim();
-  if (!workspaceName) {
-    return { kind: 'unknown', botName: '', workspaceName: '', branch };
-  }
-
-  const lower = workspaceName.toLowerCase();
-  const bots = Array.isArray(knownBots) ? knownBots : [];
-  for (const bot of bots) {
-    if (!bot || typeof bot !== 'object') continue;
-    const aliases = [bot.name, bot.displayName, bot.handle, bot.folderBase, bot.id, bot.workspaceId]
-      .map((v) => String(v ?? '').trim())
-      .filter(Boolean);
-    if (aliases.some((a) => a.toLowerCase() === lower)) {
-      return {
-        kind: 'bot',
-        botName: String(bot.name || bot.displayName || workspaceName).trim(),
-        workspaceName,
-        branch,
-      };
-    }
-  }
-
-  if (!branch && Array.isArray(configuredBotNames)) {
-    const matchedCfg = configuredBotNames
-      .map((x) => String(x ?? '').trim())
-      .find((n) => n && n.toLowerCase() === lower);
-    if (matchedCfg) {
-      return { kind: 'bot', botName: matchedCfg, workspaceName, branch };
-    }
-  }
-
-  if (branch || bots.length > 0) {
-    return { kind: 'project', botName: '', workspaceName, branch };
-  }
-  return { kind: 'unknown', botName: '', workspaceName, branch };
-}
-
-export async function checkOrcaBotHealth({ botName, runCli = createOrcaCliExecutor() } = {}) {
-  const target = String(botName ?? '').trim();
-  if (!target) return { ok: false, error: '未指定 Orca Bot 名称' };
-
-  const chatsRes = await runCli(['bot', 'chats', '--bot', target, '--json']);
-  if (chatsRes.notFound) {
-    return { ok: false, error: '未找到本机 orca / orca-ide CLI，请确认 Orca 正在运行' };
-  }
-  if (chatsRes.ok) {
-    const { chats } = parseBotChats(parseLooseJson(chatsRes.stdout));
-    return {
-      ok: true,
-      botName: target,
-      chatCount: chats.length,
-      message: `本机 CLI 直连正常：Orca Bot「${target}」就绪（现有会话 ${chats.length} 个）`,
-    };
-  }
-
-  const list = await listOrcaBots({ runCli });
-  if (list.ok) {
-    const hit = list.bots.find((b) => b.name.toLowerCase() === target.toLowerCase());
-    if (hit) {
-      return {
-        ok: true,
-        botName: hit.name,
-        chatCount: 0,
-        message: `本机 CLI 直连正常：已识别 Orca Bot「${hit.name}」`,
-      };
-    }
-    const sample = list.bots.map((b) => b.name).slice(0, 6);
-    return {
-      ok: false,
-      error: `本机 Orca 中未找到 Bot「${target}」${sample.length ? `（可用：${sample.join('、')}）` : ''}`,
-    };
-  }
-  return { ok: false, error: `Orca CLI 检测失败：${summarizeCliFailure(chatsRes)}` };
-}
-
-export function buildMcpShellCommand(scriptPath, { nodeBin = 'node' } = {}) {
-  const quote = (v) => {
-    const s = String(v ?? '').trim();
-    return /\s/.test(s) ? `"${s.replace(/"/g, '\\"')}"` : s;
-  };
-  return `${quote(nodeBin || 'node')} ${quote(scriptPath)}`;
-}
-
-export function parsePluginKeyFromList(parsed, { pluginId = 'wecom-bot', pluginRoot = '' } = {}) {
-  const root = unwrapPayload(parsed);
-  let rows = [];
-  if (Array.isArray(root)) rows = root;
-  else if (root && typeof root === 'object') {
-    for (const k of ['plugins', 'items', 'rows', 'list', 'installed']) {
-      if (Array.isArray(root[k])) { rows = root[k]; break; }
-    }
-  }
-  const normRoot = String(pluginRoot || '').replace(/\\/g, '/').replace(/\/+$/, '');
-  let fallbackKey = '';
-  for (const item of rows) {
-    if (!item || typeof item !== 'object') continue;
-    const key = String(item.pluginKey ?? item.key ?? item.qualifiedId ?? item.id ?? '').trim();
-    const bareId = String(item.manifestId ?? item.id ?? '').trim();
-    const matchesId = bareId === pluginId || key === pluginId || key.endsWith(`.${pluginId}`);
-    if (!matchesId) continue;
-    const candKey = key.includes('.') ? key : `local.${pluginId}`;
-    const itemPath = String(item.path ?? item.rootPath ?? item.pluginRoot ?? item.dir ?? '').replace(/\\/g, '/').replace(/\/+$/, '');
-    if (normRoot && itemPath && itemPath === normRoot) return candKey;
-    if (!fallbackKey || item.enabled !== false) fallbackKey = candKey;
-  }
-  return fallbackKey || `local.${pluginId}`;
-}
-
-export async function openPluginPanel({
-  pluginKey = '',
-  pluginId = 'wecom-bot',
-  panelId = 'main',
-  pluginRoot = '',
-  runCli = createOrcaCliExecutor(),
-} = {}) {
-  let key = String(pluginKey || '').trim();
-  if (!key || !key.includes('.')) {
-    const listRes = await runCli(['plugin', 'list', '--json'], { timeoutMs: 5000 });
-    if (listRes.ok) {
-      key = parsePluginKeyFromList(parseLooseJson(listRes.stdout), { pluginId, pluginRoot });
-    } else {
-      key = `local.${pluginId}`;
-    }
-  }
-  let openRes = await runCli(['plugin', 'open', key, '--panel', panelId, '--json'], { timeoutMs: 6000 });
-  if (!openRes.ok && /unknown option.*--json|unexpected argument.*--json/i.test(`${openRes.stderr}\n${openRes.stdout}`)) {
-    openRes = await runCli(['plugin', 'open', key, '--panel', panelId], { timeoutMs: 6000 });
-  }
-  if (openRes.ok) return { ok: true, pluginKey: key };
-  return { ok: false, pluginKey: key, error: summarizeCliFailure(openRes) };
-}
-
-export async function mountNotifyMcp({
-  botName,
-  mcpScriptPath,
-  nodeBin,
-  runCli = createOrcaCliExecutor(),
-} = {}) {
-  const bot = String(botName ?? '').trim();
-  const script = String(mcpScriptPath ?? '').trim();
-  if (!bot) return { ok: false, error: '缺少目标 Orca Bot 名称。' };
-  if (!script) return { ok: false, error: '主动通知 MCP 脚本路径未就绪。' };
-
-  const nodeExe = nodeBin || locateNodeRuntime();
-  const cmdStr = buildMcpShellCommand(script, { nodeBin: nodeExe });
-
-  const addRes = await runCli(['bot', 'tools', 'add', cmdStr, '--name', NOTIFY_MCP_NAME, '--bot', bot]);
-  if (addRes.notFound) {
-    return { ok: false, error: '未找到本机 orca / orca-ide CLI。' };
-  }
-  if (addRes.ok) {
-    return { ok: true, botName: bot, action: 'added' };
-  }
-
-  const combined = `${addRes.stdout}\n${addRes.stderr}\n${addRes.error}`;
-  if (/already exists|duplicate|conflict|已存在/i.test(combined)) {
-    let rmRes = await runCli(['bot', 'tools', 'remove', NOTIFY_MCP_NAME, '--bot', bot]);
-    if (!rmRes.ok) {
-      rmRes = await runCli(['bot', 'tools', 'rm', NOTIFY_MCP_NAME, '--bot', bot]);
-    }
-    if (rmRes.ok) {
-      const reAdd = await runCli(['bot', 'tools', 'add', cmdStr, '--name', NOTIFY_MCP_NAME, '--bot', bot]);
-      if (!reAdd.ok) {
-        return { ok: false, error: `更新主动通知 MCP 失败：${summarizeCliFailure(reAdd)}` };
-      }
-      return { ok: true, botName: bot, action: 'updated' };
-    }
-    return { ok: true, botName: bot, action: 'already_exists' };
-  }
-
-  return { ok: false, error: `挂载主动通知 MCP 失败：${summarizeCliFailure(addRes)}` };
-}
-
-// ===========================================================================
-// /ps 本机 Worktree 运行状态查询
-// ===========================================================================
-
-export async function inspectWorktreesMarkdown({
-  limit = 12,
-  queueOverview = null,
-  knownSecrets = [],
-  runCli = createOrcaCliExecutor(),
-} = {}) {
-  const cap = Math.max(1, Math.min(30, Number(limit) || 12));
-  let res = await runCli(['worktree', 'ps', '--limit', String(cap), '--json']);
-  if (!res.ok && /unknown option.*--limit|unexpected argument.*--limit/i.test(`${res.stderr}\n${res.stdout}`)) {
-    res = await runCli(['worktree', 'ps', '--json']);
-  }
-
-  const lines = ['### 📊 Orca 运行状态'];
-  if (queueOverview && typeof queueOverview === 'object') {
-    lines.push(`- **企业微信队列**：执行中 **${Number(queueOverview.running || 0)}** · 排队 **${Number(queueOverview.pending || 0)}**`);
-  }
-
-  if (res.notFound) {
-    lines.push('- ⚠️ 未找到本机 `orca` / `orca-ide` CLI。');
-    return { ok: false, count: 0, markdown: lines.join('\n') };
-  }
-  if (!res.ok) {
-    const err = summarizeCliFailure(res, knownSecrets);
-    lines.push(`- ⚠️ 读取 Worktree 状态失败：${err}`);
-    return { ok: false, count: 0, markdown: lines.join('\n') };
-  }
-
-  const root = unwrapPayload(parseLooseJson(res.stdout));
-  const list = Array.isArray(root)
-    ? root
-    : (Array.isArray(root?.worktrees) ? root.worktrees : (Array.isArray(root?.items) ? root.items : []));
-  const totalCount = Number.isFinite(Number(root?.totalCount)) ? Number(root.totalCount) : list.length;
-
-  if (list.length === 0) {
-    lines.push('- **活跃工作区**：当前没有打开的 Worktree。');
-    return { ok: true, count: 0, markdown: lines.join('\n') };
-  }
-
-  const liveCount = list.filter((w) => Number(w?.liveTerminalCount || 0) > 0 || Boolean(w?.hasAttachedPty)).length;
-  const unreadCount = list.filter((w) => Boolean(w?.unread)).length;
-  lines.push(`- **工作区概览**：共 **${totalCount}** 个（活跃 **${liveCount}** · 未读 **${unreadCount}**）`, '');
-
-  for (let i = 0; i < list.length; i++) {
-    const w = list[i] || {};
-    const terms = Number(w.liveTerminalCount || 0);
-    const active = terms > 0 || Boolean(w.hasAttachedPty);
-    const dot = active ? '🟢' : '⚪';
-    const repo = scrubSecrets(String(w.repo || w.projectName || w.displayName || 'workspace').trim(), knownSecrets);
-    const br = scrubSecrets(String(w.branch || w.name || '—').trim(), knownSecrets);
-    const tags = [`终端 ${terms}`];
-    if (w.hasAttachedPty) tags.push('PTY 活跃');
-    if (w.unread) tags.push('🔴未读');
-    lines.push(`${i + 1}. ${dot} **${repo}** · \`${br}\`（${tags.join(' · ')}）`);
-
-    const preview = String(w.preview || w.comment || '').replace(/\s+/g, ' ').trim();
-    if (preview) {
-      const safePreview = scrubSecrets(preview.slice(0, 120), knownSecrets);
-      lines.push(`   > ${safePreview}${preview.length > 120 ? '…' : ''}`);
-    }
-  }
-
-  if (Boolean(root?.truncated) || totalCount > list.length) {
-    lines.push(`\n*（仅展示前 ${list.length}/${totalCount} 个工作区）*`);
-  }
-
-  return { ok: true, count: totalCount, markdown: lines.join('\n') };
-}
-
-// ===========================================================================
-// 会话分配、执行与子 Worker 异步回报追踪
-// ===========================================================================
-
-export function parseBotChats(parsed) {
-  const root = unwrapPayload(parsed);
-  if (Array.isArray(root)) return { chats: root, homeChatId: '', worktreeSelector: '' };
-  if (!root || typeof root !== 'object') return { chats: [], homeChatId: '', worktreeSelector: '' };
-
-  let chats = [];
-  for (const k of ['chats', 'items', 'sessions', 'rows']) {
-    if (Array.isArray(root[k])) { chats = root[k]; break; }
-  }
-  const homeChatId = String(
-    root.homeChatId ?? root.homeSessionId ?? root.home_chat_id ?? root.bot?.homeChatId ?? '',
-  ).trim();
-  const rawFolder = String(
-    root.workspaceSelector ?? root.folderSelector ?? root.workspaceId ?? root.folderId ?? root.worktree ?? root.bot?.workspaceId ?? root.bot?.path ?? '',
-  ).trim();
-  return {
-    chats,
-    homeChatId,
-    worktreeSelector: normalizeWorktreeSelector(rawFolder),
-  };
-}
+//   - 生成期间增量流式读取（严格后置锚点 + 单调工具步数）+ 子 Worker 异步回报与桌面主聊天同步（无纯文本哈希误吞）
+
+import { digest24, sanitizeEnvelopeToken, scrubSecrets } from './sanitize.mjs';
+import {
+  NOTIFY_MCP_NAME,
+  bareSessionId,
+  buildCleanChildEnv,
+  buildMcpShellCommand,
+  candidateResourcesDirs,
+  checkOrcaBotHealth,
+  createOrcaCliExecutor,
+  defaultOrcaCliExecutor,
+  formatSessionSelector,
+  inspectWorktreesMarkdown,
+  isAppImageMainBinary,
+  isAppImageRootPath,
+  listOrcaBots,
+  locateNodeRuntime,
+  locateOrcaCli,
+  mountNotifyMcp,
+  normalizeWorktreeSelector,
+  openPluginPanel,
+  parseBotChats,
+  parseBotsArray,
+  parseLooseJson,
+  parsePluginKeyFromList,
+  resolveFocusedTarget,
+  stripSelectorPrefix,
+  summarizeCliFailure,
+  unwrapPayload,
+} from './orca-cli-locator.mjs';
+
+export {
+  NOTIFY_MCP_NAME,
+  bareSessionId,
+  buildCleanChildEnv,
+  buildMcpShellCommand,
+  candidateResourcesDirs,
+  checkOrcaBotHealth,
+  createOrcaCliExecutor,
+  defaultOrcaCliExecutor,
+  formatSessionSelector,
+  inspectWorktreesMarkdown,
+  isAppImageMainBinary,
+  isAppImageRootPath,
+  listOrcaBots,
+  locateNodeRuntime,
+  locateOrcaCli,
+  mountNotifyMcp,
+  normalizeWorktreeSelector,
+  openPluginPanel,
+  parseBotChats,
+  parseBotsArray,
+  parseLooseJson,
+  parsePluginKeyFromList,
+  resolveFocusedTarget,
+  stripSelectorPrefix,
+  summarizeCliFailure,
+  unwrapPayload,
+};
 
 function sessionIdFromChatRow(row) {
   if (!row || typeof row !== 'object') return '';
@@ -663,9 +82,9 @@ function isPrimaryHomeChat(row, homeChatId = '') {
 export function formatCallerEnvelope(caller = null) {
   if (!caller || typeof caller !== 'object') return '';
   const kind = caller.chatKind === 'group' ? 'group' : 'single';
-  const chatTarget = String(caller.chatTarget ?? '').trim();
-  const senderId = String(caller.senderId ?? '').trim();
-  const senderName = String(caller.senderName ?? '').trim();
+  const chatTarget = sanitizeEnvelopeToken(caller.chatTarget, 64);
+  const senderId = sanitizeEnvelopeToken(caller.senderId, 64);
+  const senderName = sanitizeEnvelopeToken(caller.senderName, 36);
   const isOwner = caller.isOwner === true;
 
   const sourceLabel = kind === 'group'
@@ -684,7 +103,7 @@ export function formatCallerEnvelope(caller = null) {
 }
 
 const CALLER_ENVELOPE_LINE_RE = /^\[消息来源:\s*.+\|\s*发言人:\s*.+\|\s*身份:\s*(?:Bot 创建者本人|外部协作成员)\]$/;
-const SPOOFED_ENVELOPE_HINT_RE = /\[\s*消息来源\s*[:：]/;
+const SPOOFED_ENVELOPE_HINT_RE = /\[\s*(?:消息来源|发言人|身份)\s*[:：]|身份\s*[:：]\s*(?:Bot\s*)?创建者/i;
 const INTERNAL_WAKEUP_LINE_RE = /^\[\s*(?:subagent|system|internal)\b/i;
 
 export const EMPTY_BASELINE_WATERMARK = '__seeded_empty__';
@@ -714,6 +133,50 @@ export function findLastDeclaredCallerEnvelope(entries = []) {
   return '';
 }
 
+function hasRealEntryId(entry) {
+  const id = String(entry?.id ?? '').trim();
+  return Boolean(id && id !== 'single' && id !== 'raw');
+}
+
+function entryWatermarkSig(entries, index) {
+  const m = entries[index];
+  const text = String(m?.text ?? '').trim();
+  if (hasRealEntryId(m)) {
+    return digest24(`entry|${String(m.id).trim()}|${text}`);
+  }
+  let ordinal = 0;
+  let prevUser = '';
+  for (let k = 0; k <= index; k++) {
+    const item = entries[k];
+    if (!item) continue;
+    if (item.role === 'user' && k < index) {
+      prevUser = String(item.text ?? '').trim();
+      ordinal = 0;
+    } else if (item.role === 'assistant' && String(item.text ?? '').trim() === text) {
+      ordinal += 1;
+    }
+  }
+  return digest24(`keyless|${ordinal}|${prevUser.slice(0, 120)}|${text}`);
+}
+
+export function computeAssistantWatermarks(entries = []) {
+  if (!Array.isArray(entries) || entries.length === 0) return [];
+  const assistantIndices = [];
+  for (let i = 0; i < entries.length; i++) {
+    const m = entries[i];
+    if (m && m.role === 'assistant' && String(m.text ?? '').trim()) {
+      assistantIndices.push(i);
+    }
+  }
+  const tailIndices = assistantIndices.slice(-16);
+  const out = [];
+  for (const idx of tailIndices) {
+    const sig = entryWatermarkSig(entries, idx);
+    if (!out.includes(sig)) out.push(sig);
+  }
+  return out;
+}
+
 function hasUnwatermarkedHumanTurn(beforeEntries = [], knownWatermarks = null) {
   if (!Array.isArray(knownWatermarks) || knownWatermarks.length === 0) return false;
   if (!Array.isArray(beforeEntries) || beforeEntries.length === 0) return false;
@@ -723,7 +186,7 @@ function hasUnwatermarkedHumanTurn(beforeEntries = [], knownWatermarks = null) {
   for (let i = beforeEntries.length - 1; i >= 0; i--) {
     const m = beforeEntries[i];
     if (!m || m.role !== 'assistant') continue;
-    if (known.has(hashEntryWithId(m)) || known.has(hashEntryBody(m.text))) {
+    if (known.has(entryWatermarkSig(beforeEntries, i))) {
       anchorIdx = i;
       break;
     }
@@ -741,7 +204,7 @@ function hasUnwatermarkedHumanTurn(beforeEntries = [], knownWatermarks = null) {
 /**
  * 智能按需决定当前轮次是否需要前置注入来信身份信封：
  *   1. 「个人分身」模式下创建者本人的单聊直连桌面 Home Chat，全程免注入前缀（与桌面直连体验一致）；
- *   2. 防提示词伪造：若消息体或引用文本含有疑似 `[消息来源:` 伪造标记，强制置顶注入真实信封；
+ *   2. 防提示词伪造：若消息体或引用文本含有疑似 `[消息来源:` / `[身份:` / `身份: Bot 创建者` 伪造标记，强制置顶注入真实信封；
  *   3. 若桌面端有人在该企微独立标签页插话（存在未纳入水位线的非唤醒 user 消息），重新注入信封明确切回企微发言人；
  *   4. 其余场景（对外单聊、非本人单聊、群聊、单次问答）：仅在会话首轮、清空重置后、超出最近上下文读取窗口、
  *      或群聊切换发言人/身份时注入一次；同一发言人连续追问不再重复注入。
@@ -774,13 +237,10 @@ export function shouldInjectCallerEnvelope(
   return lastEnvelope !== envelope;
 }
 
-/**
- * 只读定位目标 Bot 的主聊天（Home Chat）会话 ID，不新建任何标签页（供「同步桌面主聊天到企微」初始化基线使用）。
- */
 export async function resolveBotHomeSession({
   botName,
   occupiedIds = [],
-  runCli = createOrcaCliExecutor(),
+  runCli = defaultOrcaCliExecutor,
 } = {}) {
   const bot = String(botName ?? '').trim();
   if (!bot) return { ok: false, error: '未指定目标 Orca Bot 名称' };
@@ -809,7 +269,7 @@ export async function allocateBotSession({
   preferHomeChat = false,
   protectHomeChat = false,
   forceFresh = false,
-  runCli = createOrcaCliExecutor(),
+  runCli = defaultOrcaCliExecutor,
 } = {}) {
   const bot = String(botName ?? '').trim();
   if (!bot) return { ok: false, error: '未指定目标 Orca Bot 名称' };
@@ -929,16 +389,34 @@ function flattenContentBlocks(content) {
   return '';
 }
 
+function extractRawTranscriptRows(parsed) {
+  const root = unwrapPayload(parsed);
+  if (Array.isArray(root)) return root;
+  if (root && typeof root === 'object') {
+    for (const k of ['messages', 'turns', 'transcript', 'items', 'entries', 'history']) {
+      if (Array.isArray(root[k])) return root[k];
+    }
+  }
+  return [];
+}
+
+function rawRowQuickSig(row) {
+  if (!row || typeof row !== 'object') return '';
+  const id = String(row.id ?? row.messageId ?? row.turnId ?? '').trim();
+  const role = String(row.role ?? row.author ?? row.sender ?? row.type ?? '').trim().toLowerCase();
+  const text = typeof row.user === 'string'
+    ? row.user
+    : (typeof row.assistant === 'string'
+      ? row.assistant
+      : flattenContentBlocks(row.content ?? row.text ?? row.body ?? row.message));
+  return `${id}|${role}|${text.slice(0, 96)}|${text.length}`;
+}
+
 export function parseTranscriptEntries(parsed, fallbackText = '') {
   const root = unwrapPayload(parsed);
-  let rows = [];
-  if (Array.isArray(root)) {
-    rows = root;
-  } else if (root && typeof root === 'object') {
-    for (const k of ['messages', 'turns', 'transcript', 'items', 'entries', 'history']) {
-      if (Array.isArray(root[k])) { rows = root[k]; break; }
-    }
-    if (rows.length === 0 && typeof (root.reply ?? root.output ?? root.text) === 'string') {
+  const rows = extractRawTranscriptRows(parsed);
+  if (rows.length === 0 && root && typeof root === 'object' && !Array.isArray(root)) {
+    if (typeof (root.reply ?? root.output ?? root.text) === 'string') {
       const one = String(root.reply ?? root.output ?? root.text).trim();
       return one ? [{ id: 'single', role: 'assistant', text: one }] : [];
     }
@@ -984,42 +462,89 @@ function cleanToolDisplayName(rawName, knownSecrets = []) {
 }
 
 /**
- * 在大模型尚未产出最终回复正文前，从会话最新轮次的原始消息块中提取工具调用步数与思考状态，
- * 用于在长耗时编码/检索任务中实时刷新企业微信流式气泡，避免界面长时间静止。
+ * 在大模型尚未产出最终回复正文前，从会话最新轮次的原始消息块中提取工具调用步数与思考状态：
+ *   - 优先基于 `lastBeforeRowSig` 定位上轮末尾锚点，避免连续发送相同短语（如“继续”）误统计上轮工具块；
+ *   - 支持 `minToolCount` 单调递增水位，即使超长工具链滚动超出单次窗口也不会出现步数回跳。
  */
 export function inspectLiveTurnProgress(
   parsed,
-  { beforeCount = 0, userPrompt = '', elapsedSec = 0, knownSecrets = [] } = {},
+  {
+    beforeCount = 0,
+    lastBeforeRowSig = '',
+    userPrompt = '',
+    elapsedSec = 0,
+    minToolCount = 0,
+    knownSecrets = [],
+  } = {},
 ) {
-  const root = unwrapPayload(parsed);
-  let rows = [];
-  if (Array.isArray(root)) {
-    rows = root;
-  } else if (root && typeof root === 'object') {
-    for (const k of ['messages', 'turns', 'transcript', 'items', 'entries', 'history']) {
-      if (Array.isArray(root[k])) { rows = root[k]; break; }
-    }
-  }
-
+  const rows = extractRawTranscriptRows(parsed);
   const snippet = String(userPrompt ?? '').trim().slice(0, 48);
-  const floor = Math.max(0, Number(beforeCount || 0) - 2);
-  let userIdx = -1;
-  for (let i = rows.length - 1; i >= floor; i--) {
-    const m = rows[i];
-    if (!m || typeof m !== 'object') continue;
+
+  const isMatchingUserRow = (m) => {
+    if (!m || typeof m !== 'object') return false;
     const rawRole = String(m.role ?? m.author ?? m.sender ?? m.type ?? '').toLowerCase();
     const isUser = rawRole === 'user' || rawRole === 'human' || rawRole === 'owner' || typeof m.user === 'string';
-    if (!isUser) continue;
+    if (!isUser) return false;
     const txt = typeof m.user === 'string'
       ? m.user
       : flattenContentBlocks(m.content ?? m.text ?? m.body ?? m.message);
-    if (!snippet || txt.includes(snippet)) {
-      userIdx = i;
-      break;
+    return !snippet || txt.includes(snippet);
+  };
+
+  let tailRows = [];
+  if (lastBeforeRowSig) {
+    let anchorRowIdx = -1;
+    for (let i = rows.length - 1; i >= 0; i--) {
+      if (rawRowQuickSig(rows[i]) === lastBeforeRowSig) {
+        anchorRowIdx = i;
+        break;
+      }
+    }
+    if (anchorRowIdx >= 0) {
+      const postAnchor = rows.slice(anchorRowIdx + 1);
+      let relUserIdx = -1;
+      for (let i = postAnchor.length - 1; i >= 0; i--) {
+        if (isMatchingUserRow(postAnchor[i])) {
+          relUserIdx = i;
+          break;
+        }
+      }
+      tailRows = relUserIdx >= 0 ? postAnchor.slice(relUserIdx + 1) : postAnchor;
+    } else {
+      let userIdx = -1;
+      for (let i = rows.length - 1; i >= 0; i--) {
+        if (isMatchingUserRow(rows[i])) {
+          userIdx = i;
+          break;
+        }
+      }
+      tailRows = userIdx >= 0 ? rows.slice(userIdx + 1) : rows;
+    }
+  } else {
+    const floor = Math.max(0, Number(beforeCount || 0));
+    let userIdx = -1;
+    for (let i = rows.length - 1; i >= floor; i--) {
+      if (isMatchingUserRow(rows[i])) {
+        userIdx = i;
+        break;
+      }
+    }
+    if (userIdx >= 0) {
+      tailRows = rows.slice(userIdx + 1);
+    } else if (floor === 0) {
+      tailRows = rows;
+    } else {
+      let anyUserIdx = -1;
+      for (let i = rows.length - 1; i >= 0; i--) {
+        if (isMatchingUserRow(rows[i])) {
+          anyUserIdx = i;
+          break;
+        }
+      }
+      tailRows = anyUserIdx >= 0 ? rows.slice(anyUserIdx + 1) : rows;
     }
   }
 
-  const tailRows = userIdx >= 0 ? rows.slice(userIdx + 1) : rows.slice(Math.max(0, Number(beforeCount || 0)));
   let toolCount = 0;
   let toolResultOnlyCount = 0;
   let latestTool = '';
@@ -1080,7 +605,8 @@ export function inspectLiveTurnProgress(
     }
   }
 
-  const effectiveTools = toolCount > 0 ? toolCount : toolResultOnlyCount;
+  const observedNow = toolCount > 0 ? toolCount : toolResultOnlyCount;
+  const effectiveTools = Math.max(Math.max(0, Number(minToolCount) || 0), observedNow);
   const sec = Math.max(0, Math.round(Number(elapsedSec) || 0));
   let statusText = '';
   if (effectiveTools > 0) {
@@ -1115,84 +641,77 @@ export function parseTurnRunState(parsed) {
   return 'unknown';
 }
 
-function hashEntryWithId(m) {
-  return digest24(`entry|${m?.id || ''}|${String(m?.text ?? '').trim()}`);
-}
-
-function hashEntryBody(text) {
-  return digest24(`body|${String(text ?? '').trim()}`);
-}
-
-export function computeAssistantWatermarks(entries = []) {
-  if (!Array.isArray(entries) || entries.length === 0) return [];
-  const tail = entries
-    .filter((m) => m && m.role === 'assistant' && String(m.text ?? '').trim())
-    .slice(-12);
-  const out = [];
-  for (const m of tail) {
-    const d1 = hashEntryWithId(m);
-    const d2 = hashEntryBody(m.text);
-    if (!out.includes(d1)) out.push(d1);
-    if (!out.includes(d2)) out.push(d2);
-  }
-  return out;
-}
-
 function quickSig(m) {
   return m ? `${m.id || ''}|${m.role}|${m.text.slice(0, 96)}|${m.text.length}` : '';
 }
 
+function findBeforeAnchorIndex(afterEntries, beforeEntries) {
+  const beforeCount = Array.isArray(beforeEntries) ? beforeEntries.length : 0;
+  if (beforeCount === 0 || !Array.isArray(afterEntries) || afterEntries.length === 0) {
+    return -1;
+  }
+  const lastSig = quickSig(beforeEntries[beforeCount - 1]);
+  const prevSig = beforeCount >= 2 ? quickSig(beforeEntries[beforeCount - 2]) : '';
+
+  if (prevSig) {
+    for (let i = afterEntries.length - 1; i >= 1; i--) {
+      if (quickSig(afterEntries[i]) === lastSig && quickSig(afterEntries[i - 1]) === prevSig) {
+        return i;
+      }
+    }
+  }
+  for (let i = afterEntries.length - 1; i >= 0; i--) {
+    if (quickSig(afterEntries[i]) === lastSig) {
+      return i;
+    }
+  }
+  return -1;
+}
+
+/**
+ * 从轮次后转录记录中提取本轮新增的 Assistant 回复：
+ *   - 严格先定位 `beforeEntries` 末尾锚点（`anchorIdx`），仅在 `anchorIdx + 1` 之后提取本轮消息，
+ *     彻底杜绝连续两轮发送相同短消息（如“继续”、“好的”）时误把上一轮旧回复推送到本轮流式气泡。
+ */
 export function pickTurnAssistantText(afterEntries, { beforeEntries = [], userPrompt = '' } = {}) {
   if (!Array.isArray(afterEntries) || afterEntries.length === 0) return '';
   const beforeCount = Array.isArray(beforeEntries) ? beforeEntries.length : 0;
-  const lastBeforeSig = beforeCount > 0 ? quickSig(beforeEntries[beforeCount - 1]) : '';
   const snippet = String(userPrompt ?? '').trim().slice(0, 48);
 
-  let userIdx = -1;
-  const floor = Math.max(0, beforeCount - 2);
-  for (let i = afterEntries.length - 1; i >= floor; i--) {
-    if (afterEntries[i].role === 'user' && (!snippet || afterEntries[i].text.includes(snippet))) {
-      userIdx = i;
-      break;
-    }
-  }
-  if (userIdx < 0) {
-    for (let i = afterEntries.length - 1; i >= 0; i--) {
-      if (afterEntries[i].role === 'user' && (!snippet || afterEntries[i].text.includes(snippet))) {
+  const pickAssistantsFromSlice = (slice) => {
+    if (slice.length === 0) return '';
+    let userIdx = -1;
+    for (let i = slice.length - 1; i >= 0; i--) {
+      if (slice[i].role === 'user' && (!snippet || slice[i].text.includes(snippet))) {
         userIdx = i;
         break;
       }
     }
-  }
-  if (userIdx >= 0) {
-    return afterEntries
-      .slice(userIdx + 1)
-      .filter((m) => m.role === 'assistant' && m.text.trim())
-      .map((m) => m.text.trim())
-      .join('\n\n');
-  }
-
-  if (lastBeforeSig) {
-    for (let i = afterEntries.length - 1; i >= 0; i--) {
-      if (quickSig(afterEntries[i]) === lastBeforeSig) {
-        return afterEntries
-          .slice(i + 1)
-          .filter((m) => m.role === 'assistant' && m.text.trim())
-          .map((m) => m.text.trim())
-          .join('\n\n');
+    if (userIdx < 0) {
+      for (let i = slice.length - 1; i >= 0; i--) {
+        if (slice[i].role === 'user') {
+          userIdx = i;
+          break;
+        }
       }
     }
-  }
-
-  if (beforeCount === 0) {
-    return afterEntries
+    const target = userIdx >= 0 ? slice.slice(userIdx + 1) : slice;
+    return target
       .filter((m) => m.role === 'assistant' && m.text.trim())
       .map((m) => m.text.trim())
       .join('\n\n');
+  };
+
+  if (beforeCount > 0) {
+    const anchorIdx = findBeforeAnchorIndex(afterEntries, beforeEntries);
+    if (anchorIdx >= 0) {
+      return pickAssistantsFromSlice(afterEntries.slice(anchorIdx + 1));
+    }
+    // 单轮新增条目极多导致 beforeEntries 滚出当前读取窗口时，窗口内消息全部属于当前轮
+    return pickAssistantsFromSlice(afterEntries);
   }
 
-  const last = afterEntries[afterEntries.length - 1];
-  return (last?.role === 'assistant' && quickSig(last) !== lastBeforeSig) ? last.text.trim() : '';
+  return pickAssistantsFromSlice(afterEntries);
 }
 
 function isClosedSessionError(res) {
@@ -1240,7 +759,7 @@ export async function runBotTurn({
   now = () => Date.now(),
   onStreamDelta = null,
   onHeartbeat = null,
-  runCli = createOrcaCliExecutor(),
+  runCli = defaultOrcaCliExecutor,
 } = {}) {
   const effectiveProtectHome = Boolean(protectHomeChat || stateless);
   let selector = sessionId ? formatSessionSelector(sessionId) : '';
@@ -1258,11 +777,19 @@ export async function runBotTurn({
     selector = alloc.sessionId;
   }
 
-  let beforeEntries = [];
-  const preRead = await runCli(['agent', 'read', selector, '--limit', '20', '--json']);
-  if (preRead.ok) {
-    beforeEntries = parseTranscriptEntries(parseLooseJson(preRead.stdout));
-  }
+  const capturePreSnapshot = async () => {
+    const r = await runCli(['agent', 'read', selector, '--limit', '40', '--json']);
+    if (!r.ok) return { entries: [], lastRowSig: '' };
+    const parsed = parseLooseJson(r.stdout);
+    const rawRows = extractRawTranscriptRows(parsed);
+    const lastRowSig = rawRows.length > 0 ? rawRowQuickSig(rawRows[rawRows.length - 1]) : '';
+    return {
+      entries: parseTranscriptEntries(parsed),
+      lastRowSig,
+    };
+  };
+
+  let { entries: beforeEntries, lastRowSig: lastBeforeRowSig } = await capturePreSnapshot();
 
   // 单次无状态执行：在同一专用槽位原地发 /clear 清空历史，避免侧边栏不断堆积临时标签页
   if (stateless && beforeEntries.length > 0) {
@@ -1272,8 +799,9 @@ export async function runBotTurn({
       if (clrId) {
         await runCli(['agent', 'wait', clrId, '--timeout', '15', '--json'], { timeoutMs: 20_000 }).catch(() => {});
       }
-      const postClr = await runCli(['agent', 'read', selector, '--limit', '20', '--json']);
-      beforeEntries = postClr.ok ? parseTranscriptEntries(parseLooseJson(postClr.stdout)) : [];
+      const postSnap = await capturePreSnapshot();
+      beforeEntries = postSnap.entries;
+      lastBeforeRowSig = postSnap.lastRowSig;
     }
   }
 
@@ -1317,8 +845,9 @@ export async function runBotTurn({
       });
       if (reborn.ok) {
         selector = reborn.sessionId;
-        const freshPre = await runCli(['agent', 'read', selector, '--limit', '20', '--json']);
-        beforeEntries = freshPre.ok ? parseTranscriptEntries(parseLooseJson(freshPre.stdout)) : [];
+        const freshSnap = await capturePreSnapshot();
+        beforeEntries = freshSnap.entries;
+        lastBeforeRowSig = freshSnap.lastRowSig;
         composedPrompt = composePromptForSession(beforeEntries, null);
         sendRes = await sendPromptToSession(runCli, selector, composedPrompt);
       }
@@ -1349,6 +878,8 @@ export async function runBotTurn({
   let lastSnapshot = '';
   let lastStatusSig = '';
   let lastStatusPushAt = 0;
+  let maxObservedTools = 0;
+  let latestObservedToolName = '';
   let reading = false;
   let settled = false;
 
@@ -1363,14 +894,17 @@ export async function runBotTurn({
     ).catch(() => {});
   };
 
+  const isPluginStopAbort = () => signal?.reason === 'plugin_stop';
+
   if (signal?.aborted) {
-    await steerAbortSession();
+    if (!isPluginStopAbort()) await steerAbortSession();
     return {
       ok: false,
       aborted: true,
+      stopReason: String(signal?.reason ?? ''),
       sessionId: selector,
       requestId,
-      error: '已按指令中止任务',
+      error: isPluginStopAbort() ? '插件已停止' : '已按指令中止任务',
     };
   }
 
@@ -1378,7 +912,11 @@ export async function runBotTurn({
     if (reading || settled || signal?.aborted || typeof onStreamDelta !== 'function') return;
     reading = true;
     try {
-      const r = await runCli(['agent', 'read', selector, '--limit', '25', '--json'], { timeoutMs: 8000 });
+      const readLimit = Math.min(180, Math.max(40, 40 + maxObservedTools * 2));
+      const r = await runCli(
+        ['agent', 'read', selector, '--limit', String(readLimit), '--json'],
+        { timeoutMs: 8000, ...(signal ? { signal } : {}) },
+      );
       if (!r.ok || settled || signal?.aborted) return;
       const parsedJson = parseLooseJson(r.stdout);
       const entries = parseTranscriptEntries(parsedJson);
@@ -1395,17 +933,28 @@ export async function runBotTurn({
       const elapsedSec = Math.max(0, Math.round((nowMs - turnStartedAt) / 1000));
       const prog = inspectLiveTurnProgress(parsedJson, {
         beforeCount: beforeEntries.length,
+        lastBeforeRowSig,
         userPrompt: rawQuestion,
         elapsedSec,
+        minToolCount: maxObservedTools,
         knownSecrets,
       });
-      if (!prog.statusText) return;
-      const sig = `${prog.toolCount}|${prog.latestTool}|${prog.hasThinking ? 1 : 0}`;
+      if (prog.toolCount > maxObservedTools) {
+        maxObservedTools = prog.toolCount;
+      }
+      if (prog.latestTool) {
+        latestObservedToolName = prog.latestTool;
+      }
+      const statusText = (maxObservedTools > 0 && !prog.latestTool && latestObservedToolName)
+        ? `⏳ 正在处理中…（已执行 ${maxObservedTools} 步工具调用 · 当前 \`${latestObservedToolName}\`${elapsedSec >= 4 ? ` · ${elapsedSec}s` : ''}）`
+        : prog.statusText;
+      if (!statusText) return;
+      const sig = `${maxObservedTools}|${prog.latestTool || latestObservedToolName}|${prog.hasThinking ? 1 : 0}`;
       const stepChanged = sig !== '0||0' && sig !== lastStatusSig;
       if (stepChanged || (nowMs - lastStatusPushAt) >= 6000) {
         lastStatusSig = sig;
         lastStatusPushAt = nowMs;
-        await Promise.resolve(onStreamDelta(prog.statusText)).catch(() => {});
+        await Promise.resolve(onStreamDelta(statusText)).catch(() => {});
       }
     } finally {
       reading = false;
@@ -1436,7 +985,7 @@ export async function runBotTurn({
       const slice = Math.min(sliceMax, maxSec - spentSec);
       const waitPromise = runCli(
         ['agent', 'wait', requestId, '--timeout', String(slice), '--json'],
-        { timeoutMs: (slice + 15) * 1000 },
+        { timeoutMs: (slice + 15) * 1000, ...(signal ? { signal } : {}) },
       );
       const waitRes = signal
         ? await Promise.race([waitPromise, waitForAbortSignal()])
@@ -1468,13 +1017,14 @@ export async function runBotTurn({
   }
 
   if (aborted) {
-    await steerAbortSession();
+    if (!isPluginStopAbort()) await steerAbortSession();
     return {
       ok: false,
       aborted: true,
+      stopReason: String(signal?.reason ?? ''),
       sessionId: selector,
       requestId,
-      error: '已按指令中止任务',
+      error: isPluginStopAbort() ? '插件已停止' : '已按指令中止任务',
     };
   }
 
@@ -1490,7 +1040,8 @@ export async function runBotTurn({
     };
   }
 
-  const finalRead = await runCli(['agent', 'read', selector, '--limit', '40', '--json']);
+  const finalLimit = Math.min(200, Math.max(60, 48 + maxObservedTools * 2));
+  const finalRead = await runCli(['agent', 'read', selector, '--limit', String(finalLimit), '--json']);
   let afterEntries = [];
   let reply = '';
   if (finalRead.ok) {
@@ -1528,7 +1079,7 @@ export function formatDesktopPromptQuote(rawPrompt, maxLen = 220) {
 /**
  * 检测已绑定会话中的后续异步回复或 Orca Bot 内直接发起的新对话：
  *   - `includeDesktopTurns === false`（默认）：仅续推由企业微信提问触发的异步子任务（Subagent）后台回报；
- *     一旦检测到在 Bot 内直接输入了新提问，立即跳过该轮次并通知上层解除本轮监听（`desktop_skipped`），彻底消除 60 分钟窗口内的意外串流。
+ *     一旦检测到在 Bot 内直接输入了新提问，立即跳过该轮次并通知上层解除本轮监听（`desktop_skipped`）。
  *   - `includeDesktopTurns === true`（开启「同步 Bot 内对话到企微」）：常驻同步 Bot 主聊天内新对话（附 `> 💬 **Bot 内提问**` 引用头）与异步子任务结论。
  */
 export async function detectAsyncFollowUp({
@@ -1538,27 +1089,42 @@ export async function detectAsyncFollowUp({
   minStableMs = 3500,
   includeDesktopTurns = false,
   now = Date.now(),
-  runCli = createOrcaCliExecutor(),
+  runCli = defaultOrcaCliExecutor,
 } = {}) {
   const selector = formatSessionSelector(sessionId);
   if (!selector) return { status: 'idle' };
 
-  const readRes = await runCli(['agent', 'read', selector, '--limit', '50', '--json'], { timeoutMs: 8000 });
-  if (!readRes.ok) {
+  const INITIAL_LIMIT = 60;
+  const EXPANDED_LIMIT = 240;
+
+  const readWindow = async (limit) => {
+    const r = await runCli(['agent', 'read', selector, '--limit', String(limit), '--json'], { timeoutMs: 8000 });
+    if (!r.ok) return { ok: false, res: r, parsed: null, rawRows: [], entries: [] };
+    const p = parseLooseJson(r.stdout);
+    return {
+      ok: true,
+      res: r,
+      parsed: p,
+      rawRows: extractRawTranscriptRows(p),
+      entries: parseTranscriptEntries(p, r.stdout),
+    };
+  };
+
+  let win = await readWindow(INITIAL_LIMIT);
+  if (!win.ok) {
     return {
       status: 'error',
-      closed: isClosedSessionError(readRes),
-      error: summarizeCliFailure(readRes),
+      closed: isClosedSessionError(win.res),
+      error: summarizeCliFailure(win.res),
     };
   }
 
-  const parsed = parseLooseJson(readRes.stdout);
-  const entries = parseTranscriptEntries(parsed, readRes.stdout);
+  let { parsed, rawRows, entries } = win;
   if (entries.length === 0) {
     const hadNonEmptyBaseline = Array.isArray(watermarkSigs)
       && watermarkSigs.length > 0
       && !(watermarkSigs.length === 1 && watermarkSigs[0] === EMPTY_BASELINE_WATERMARK);
-    if (includeDesktopTurns && hadNonEmptyBaseline) {
+    if (includeDesktopTurns && hadNonEmptyBaseline && rawRows.length < INITIAL_LIMIT) {
       return { status: 'baseline', watermarkSigs: [EMPTY_BASELINE_WATERMARK] };
     }
     return { status: 'idle' };
@@ -1574,12 +1140,24 @@ export async function detectAsyncFollowUp({
 
   const known = new Set(watermarkSigs);
   const isEmptyBaseline = known.size === 1 && known.has(EMPTY_BASELINE_WATERMARK);
-  let anchorIdx = -1;
-  for (let i = entries.length - 1; i >= 0; i--) {
-    if (entries[i].role !== 'assistant') continue;
-    if (known.has(hashEntryWithId(entries[i])) || known.has(hashEntryBody(entries[i].text))) {
-      anchorIdx = i;
-      break;
+  const findKnownAnchor = (list) => {
+    for (let i = list.length - 1; i >= 0; i--) {
+      if (list[i].role !== 'assistant') continue;
+      if (known.has(entryWatermarkSig(list, i))) return i;
+    }
+    return -1;
+  };
+
+  let activeLimit = INITIAL_LIMIT;
+  let anchorIdx = findKnownAnchor(entries);
+  if (!isEmptyBaseline && anchorIdx < 0 && rawRows.length >= INITIAL_LIMIT) {
+    const expanded = await readWindow(EXPANDED_LIMIT);
+    if (expanded.ok && expanded.entries.length > 0) {
+      parsed = expanded.parsed;
+      rawRows = expanded.rawRows;
+      entries = expanded.entries;
+      activeLimit = EXPANDED_LIMIT;
+      anchorIdx = findKnownAnchor(entries);
     }
   }
 
@@ -1593,46 +1171,64 @@ export async function detectAsyncFollowUp({
     for (let i = entries.length - 1; i >= 0; i--) {
       if (entries[i].role === 'user') { lastUser = i; break; }
     }
-    if (lastUser < 0) {
+    if (lastUser >= 0) {
+      tailStartIdx = lastUser;
+    } else if (rawRows.length >= activeLimit) {
+      // 单轮包含大量工具调用导致本轮 user 与上轮水位锚点均滑出原始行窗口时，保留当前窗口内的最终回复而不误判为 baseline
+      tailStartIdx = 0;
+    } else {
       const seeded = computeAssistantWatermarks(entries);
       return {
         status: 'baseline',
         watermarkSigs: seeded.length > 0 ? seeded : [EMPTY_BASELINE_WATERMARK],
       };
     }
-    tailStartIdx = lastUser;
   }
 
   const tail = entries.slice(tailStartIdx);
   if (tail.length === 0) return { status: 'idle' };
 
-  const isFreshAssistant = (m) => (
-    m.role === 'assistant'
-    && Boolean(m.text.trim())
-    && !known.has(hashEntryWithId(m))
-    && !known.has(hashEntryBody(m.text))
-  );
+  const isFreshAssistantAt = (absIdx) => {
+    const m = entries[absIdx];
+    return Boolean(
+      m
+      && m.role === 'assistant'
+      && m.text.trim()
+      && !known.has(entryWatermarkSig(entries, absIdx)),
+    );
+  };
 
-  const firstHumanInTail = tail.findIndex(
+  const firstHumanRelIdx = tail.findIndex(
     (m) => m.role === 'user' && !isInternalWakeupText(m.text),
   );
 
-  let effectiveTail = tail;
+  let effectiveEndAbsIdx = entries.length;
   let watermarkCutoff = entries.length;
   let disarmWatch = false;
 
-  if (!includeDesktopTurns && firstHumanInTail >= 0) {
-    effectiveTail = tail.slice(0, firstHumanInTail);
-    const preHumanAssistants = effectiveTail.filter(isFreshAssistant);
-    if (preHumanAssistants.length === 0) {
+  if (!includeDesktopTurns && firstHumanRelIdx >= 0) {
+    effectiveEndAbsIdx = tailStartIdx + firstHumanRelIdx;
+    let hasPreHumanFresh = false;
+    for (let abs = tailStartIdx; abs < effectiveEndAbsIdx; abs++) {
+      if (isFreshAssistantAt(abs)) {
+        hasPreHumanFresh = true;
+        break;
+      }
+    }
+    if (!hasPreHumanFresh) {
       return { status: 'desktop_skipped' };
     }
-    watermarkCutoff = tailStartIdx + firstHumanInTail;
+    watermarkCutoff = effectiveEndAbsIdx;
     disarmWatch = true;
   }
 
-  const freshAssistants = effectiveTail.filter(isFreshAssistant);
-  if (freshAssistants.length === 0) return { status: 'idle' };
+  const freshAssistantTexts = [];
+  for (let abs = tailStartIdx; abs < effectiveEndAbsIdx; abs++) {
+    if (isFreshAssistantAt(abs)) {
+      freshAssistantTexts.push(entries[abs].text.trim());
+    }
+  }
+  if (freshAssistantTexts.length === 0) return { status: 'idle' };
 
   let draftText = '';
   if (includeDesktopTurns) {
@@ -1645,7 +1241,8 @@ export async function detectAsyncFollowUp({
       renderedBlocks.push(currentPromptQuote ? `${currentPromptQuote}\n\n${body}` : body);
       currentReplies = [];
     };
-    for (const m of effectiveTail) {
+    for (let abs = tailStartIdx; abs < effectiveEndAbsIdx; abs++) {
+      const m = entries[abs];
       if (m.role === 'user') {
         if (!isInternalWakeupText(m.text)) {
           flushSegment();
@@ -1653,14 +1250,14 @@ export async function detectAsyncFollowUp({
         }
         continue;
       }
-      if (isFreshAssistant(m)) {
+      if (isFreshAssistantAt(abs)) {
         currentReplies.push(m.text.trim());
       }
     }
     flushSegment();
     draftText = renderedBlocks.join('\n\n');
   } else {
-    draftText = freshAssistants.map((m) => m.text.trim()).join('\n\n');
+    draftText = freshAssistantTexts.join('\n\n');
   }
 
   const since = (pendingDraft && pendingDraft.text === draftText && Number.isFinite(pendingDraft.since))

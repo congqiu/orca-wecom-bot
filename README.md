@@ -23,7 +23,7 @@
 - **智能按需来信身份信封 + 白名单胶囊一键标「👑 本人」**：在面板白名单胶囊点亮 `👑 本人` 后，「个人分身」下的本人单聊与桌面直连完全一致、零前缀噪音；对外单聊仅在**会话首轮**（或重置/超长上下文刷新后）注入一次 `[消息来源: ... | 发言人: ... | 身份: ...]`，同一人连续追问不再重复刷屏；群聊仅在首轮或**切换发言人**时按需注入（若检测到疑似伪造 `[消息来源:` 提示词注入则强制置顶真实信封）。
 - **子 Worker 异步回报自动续推**：当协调者（Coordinator）Bot 启动后台子 Worker 调查代码或跑测试、先回复一句「已启动 worker，等回报后给你结论」结束首轮时，插件通过 SHA-256 增量水位线持续追踪该会话——一旦子 Worker 完成唤醒 Bot 产出第二轮、第三轮结论，自动接力推送到你的企业微信，全程无需二次催问。
 - **双向多模态收发（图片 / 文件 / 图文混排 / 语音）**：
-  - **入站本地 `AES-256-CBC` 解密落盘**：用户在企业微信发送截图（`image`）、文档（`file`）、图文混排（`mixed`）、语音（`voice` 转文字）或长按引用历史图片/文件时，插件先即时推送 `📥 已收到附件，正在下载解密…` 流式回执，随后在本地完成 `AES-256-CBC`（32 字节 `PKCS#7` 填充剥离、RFC 5987 中文文件名还原与魔数后缀嗅探）解密，以 `0600` 权限存入 `~/.orca-wecom-bot/inbox/<channelId>/`（超过 7 天自动清理），并将本地文件绝对路径传入 Orca 会话供大模型直接读取分析。
+  - **入站本地 `AES-256-CBC` 解密落盘**：用户在企业微信发送截图（`image`）、文档（`file`）、图文混排（`mixed`）、语音（`voice` 转文字）或长按引用历史图片/文件时，插件先即时推送 `📥 已收到附件，正在下载解密…` 流式回执，随后在本地完成 `AES-256-CBC`（32 字节 `PKCS#7` 填充剥离、RFC 5987 中文文件名还原与魔数后缀嗅探）解密，以 `0600` 权限按会话哈希槽隔离存入 `~/.orca-wecom-bot/inbox/<channelId>/<会话哈希槽>/`（超过 7 天自动清理），并将本地文件绝对路径传入 Orca 会话供大模型直接读取分析。
   - **出站 WebSocket 三步分片上传回传**：完整实现企业微信长连接 `aibot_upload_media_init` → `chunk`（≤512 KiB/片，自适应并发与抖动重试）→ `finish`（MD5 完整性校验）协议，支持三种零门槛回传方式：
     1. **Agent 回复内联自动提取（免 MCP）**：在首轮回复或子 Worker 异步续推回复中附上 `[[wecom:file:/本机绝对路径]]`、`[[wecom:image:/本机绝对路径]]` 或本地磁盘图片 `![说明](/本机绝对路径.png)`（代码块与行内反引号中的示例自动忽略），插件自动剥离标签并将对应图片（≤10 MB 原生图片气泡）或文件（≤20 MB 原生文件气泡）上传回传到当前企微单聊/群聊；
     2. **`wecom_notify` 主动推送附件**：定时巡检生成报表或截图后，通过 `file_path` / `file_paths` 参数连同 Markdown 或卡片一并推送；
@@ -112,40 +112,51 @@
 ## 安全与隐私设计
 
 1. **零外部中转**：除连接企业微信官方网关（默认 `wss://openws.work.weixin.qq.com`，私有化部署可在插件设置中自定义 `gatewayUrl`）与官方扫码建连端点外，所有消息均在本机内存与本机 `orca` CLI 之间流转。
-2. **默认白名单拦截（Fail-Closed）**：新建通道默认开启 `strictAllowlist: true`。在桌面端明确点击放行前，任何企微账号发来的消息都会被礼貌拦截，不会触发本机 Agent 执行。
+2. **默认白名单拦截（Fail-Closed）与显式 `👑 本人` 提权门禁**：新建通道默认开启 `strictAllowlist: true`，在桌面端明确放行前任何企微账号都会被礼貌拦截；「个人分身」模式下的 `Home Chat` 绑定、`/ps` 与 `/send` 本机权限严格要求在面板显式点亮 `👑 本人`，不会因白名单仅有单人而隐式自动提权。
 3. **群聊 `aibotid` 强校验**：在多机器人共存的企微群聊中，严格核对入站回调的 `aibotid` 与当前通道 `botId`，杜绝跨机器人误响应。
-4. **回环鉴权、媒体抗 SSRF 与敏感路径出站拦截**：本地主动通知端口强制绑定 `127.0.0.1`，每次启动生成 256-bit 随机 Bearer Token 并以 `0600` 权限原子写入 `~/.orca-wecom-bot/runtime.json`（比对采用 `crypto.timingSafeEqual`）；入站媒体下载默认强制 `https:` 并拦截 `127.0.0.1` / `localhost` / `169.254.*` 回环与链路本地地址（单文件上限 25 MiB）；出站上传在 `realpath` 解析软链后严格拦截 `~/.ssh`、`~/.gnupg`、`~/.aws`、`~/.kube`、`/etc/*`、`.env*`、各类私钥证书（`.pem`/`.key`/`id_rsa`）与插件 `runtime.json`。
-5. **全链路脱敏与零明文水位线**：所有日志、错误提示及引用快照自动擦除已注册机器人的 `Secret`；异步续推水位线仅持久化 `SHA-256` 截断指纹（`watermarkSigs`），不在插件存储中留存历史对话明文。
+4. **来信身份信封消毒与按会话隔离的非本人外发根目录白名单**：所有拼入身份信封的企微昵称与备注名均剥离控制字符、换行与信封定界符（`|` / `[` / `]` / `(` / `)`），并检测伪造 `[身份: Bot 创建者]` 提示词强制重注真实信封；入站附件按 `inbox/<channelId>/<会话哈希槽>` 严格隔离落盘，非 `👑 本人` 私聊会话（对外模式、多人企微群聊、外部成员单聊）的回复内联附件指令仅允许回传当前会话专属收发目录、当前通道 `outbox/<channelId>` 或目标 Bot 自身工作区目录内生成的文件，严禁跨会话读取他人私聊附件或宿主机 `/tmp` 等全局路径。
+5. **回环鉴权、单次原子 DNS 抗重绑定校验与敏感路径纵深拦截**：本地主动通知端口强制绑定 `127.0.0.1`，每次启动生成 256-bit 随机 Bearer Token 并以 `0600` 权限原子写入 `~/.orca-wecom-bot/runtime.json`（退出清理时校验归属 Token 防多实例误删，比对采用 `crypto.timingSafeEqual`）；入站媒体下载与扫码请求共享企业级 `HTTP(S)_PROXY` `CONNECT` 隧道回退能力，默认强制 `https:` 并在逐跳重定向与底层 Socket 自定义 `lookup` 中完成单次原子 DNS 校验（消除二次解析的 DNS Rebinding TOCTOU 窗口），拦截全量回环（`127.0.0.0/8` / `::1` / IPv4-mapped IPv6）、链路本地与云元数据网段（`169.254.0.0/16` / `100.64.0.0/10`）及内网私网段（非私有化网关时）；出站上传在 `realpath` 解析软链后严格拦截 `~/.ssh`、`~/.gnupg`、`~/.aws`、`~/.kube`、`~/.config/gh`、`~/.config/gcloud`、`~/.aliyun`、`~/.claude` / `~/.codex` / `~/.gemini`、`~/.orca`、`~/Library/Keychains`、浏览器凭据库、Windows 系统配置目录、`/.git/` / `/.svn/` / `/.hg/` 仓库元数据、`.env*`、`.gitconfig` / `.git-credentials`、各类终端历史、私钥证书与插件 `runtime.json`。
+6. **全链路精准脱敏与零明文水位线**：所有日志、错误提示及引用快照自动擦除已注册机器人的 `Secret`、URL 内嵌凭据（`user:pass@`）与敏感查询参数（保留普通 URL 路径便于排障）；异步续推水位线仅持久化 `SHA-256` 截断指纹（`watermarkSigs`），不在插件存储中留存历史对话明文。
 
 ## 目录结构
 
 ```text
 orca-wecom-bot/
 ├── orca-plugin.json        # Orca Manifest v2 插件清单（id: "wecom-bot"）
+├── package.json            # 零第三方运行时依赖的 ESM 工程与脚本定义（npm test / npm run check）
+├── jsconfig.json           # Node 22 ESM 静态类型与编辑器跳转配置
 ├── src/
-│   ├── worker.mjs          # 插件主控 Worker：生命周期、面板 RPC、入站路由、队列调度与异步续推
-│   ├── orca-bridge.mjs     # 本机 Orca CLI 跨平台寻址、会话分配、流式采样、SHA-256 水位线与 MCP 挂载
-│   ├── wecom-ws.mjs        # 锁定 HTTP/1.1 ALPN 的 RFC 6455 企业微信长连接客户端与三步分片上传协议
-│   ├── wecom-media.mjs     # 入站媒体 AES-256-CBC (32 字节 PKCS#7) 解密落盘、出站路径安检与内联指令提取
+│   ├── worker.mjs          # 插件主控 Worker：生命周期、有状态锁与世代守卫、防抖持久化与并发续推编排
+│   ├── worker-helpers.mjs  # 无状态协议解析、配置归一化、单一权限边界、卡片交互与退避/LRU 淘汰纯函数
+│   ├── orca-cli-locator.mjs# 跨平台 Orca CLI / Node 运行时寻址、AppImage 净化与 ENOENT 自愈闭包缓存
+│   ├── orca-bridge.mjs     # 会话分配、按需身份信封、后缀锚点转录采样与 SHA-256 水位线引擎
+│   ├── http-client.mjs     # 零依赖 HTTP(S) 请求引擎：单次原子 DNS 抗重绑定校验与企业代理 CONNECT 隧道复用
+│   ├── wecom-ws.mjs        # 锁定 HTTP/1.1 ALPN 的 RFC 6455 长连接客户端（黑洞自动回退代理 + 三步分片上传）
+│   ├── wecom-media.mjs     # 入站媒体按会话隔离 AES-256-CBC 解密落盘、逐跳抗 SSRF 与出站根目录/凭据安检
 │   ├── qr-svg.mjs          # 企业微信官方扫码会话接口 + 纯算法 ISO/IEC 18004 二维码 SVG 编码器
 │   ├── session-store.mjs   # 持久化任务队列、消息幂等去重器与出站长按引用注册表
-│   ├── notify-server.mjs   # 127.0.0.1 本地主动通知 HTTP 回环服务与 0600 runtime.json 管理
-│   └── sanitize.mjs        # 凭据脱敏、白名单解析、Markdown UTF-8 安全分片与环形日志缓冲
+│   ├── notify-server.mjs   # 127.0.0.1 本地主动通知 HTTP 回环服务与多实例安全 runtime.json 管理
+│   └── sanitize.mjs        # 凭据与敏感参数脱敏、信封消毒、代码块安全分片与环形日志缓冲
 ├── mcp/
 │   └── notify-mcp.mjs      # 可选单工具（wecom_notify）stdio JSON-RPC 2.0 MCP 服务
 ├── ui/
-│   └── panel.html          # 上下文感知的 Bot 专属配置面板（含 UTF-8 BOM 防乱码与亮/暗双主题适配）
+│   └── panel.html          # 上下文感知的 Bot 专属配置面板（含 UTF-8 BOM、聚焦去重与增量卡片刷新）
 ├── test/
-│   └── run.mjs             # 零网络依赖的离线全链路自动化测试套件
+│   ├── check-syntax.mjs    # 跨平台全量 ESM 语法、零依赖约束与面板 UTF-8 BOM 静态校验
+│   ├── run.mjs             # 跨平台 node:test 统一入口（支持转发 --test-name-pattern 等过滤参数）
+│   └── 01..06-*.test.mjs   # 6 组零网络依赖的模块化单元与端到端回归测试套件
 └── LICENSE                 # Apache-2.0 开源许可证
 ```
 
 ## 本地验证与社区发布
 
-运行完整离线测试套件（覆盖二维码矩阵编码、WebSocket 协议帧状态机、Linux AppImage CLI 寻址、扫码即连、通道级胶囊白名单、多轮会话隔离、子 Worker 异步回报自动续推、`wecom_notify` 鉴权与 SSRF 防护、面板安全审计）：
+运行语法/BOM 静态检查与完整离线 `node:test` 测试套件（覆盖二维码矩阵编码、WebSocket 黑洞代理回退与分片重组、跨平台 CLI 寻址缓存、身份信封防注入、逐跳 CIDR 抗 SSRF、非本人外发根目录隔离、锁前流式秒回执、会话世代防覆盖、多通道并发续推与面板安全审计）：
 
 ```bash
-node test/run.mjs
+npm run check
+npm test
+# 按关键字单独过滤运行某条用例：
+node test/run.mjs --test-name-pattern="P0-1"
 ```
 
 如需发布到 [Orca 官方社区插件目录](https://orca.dev/plugins/add)：

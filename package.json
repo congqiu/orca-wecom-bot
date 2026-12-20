@@ -1,0 +1,18 @@
+{
+  "name": "orca-wecom-bot",
+  "version": "0.1.0",
+  "private": true,
+  "description": "通过本机 Orca CLI 将每个 Orca Bot 原生直连到企业微信（WeCom）智能机器人的零依赖插件",
+  "license": "Apache-2.0",
+  "type": "module",
+  "main": "src/worker.mjs",
+  "engines": {
+    "node": ">=22.0.0",
+    "orca": ">=1.4.248"
+  },
+  "scripts": {
+    "check": "node test/check-syntax.mjs",
+    "test": "node test/run.mjs"
+  },
+  "dependencies": {}
+}

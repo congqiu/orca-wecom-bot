@@ -12,6 +12,7 @@ import http from 'node:http';
 import https from 'node:https';
 import tls from 'node:tls';
 
+import { openProxyConnectTunnel, resolveEnvProxyUrl } from './http-client.mjs';
 import {
   chunkMarkdown, describeError, maskToken, newFrameReqId, scrubSecrets,
 } from './sanitize.mjs';
@@ -152,75 +153,35 @@ export function decodeWireFrames(buffer) {
   };
 }
 
-function shouldBypassProxy(hostname, noProxyRaw = '') {
-  const host = String(hostname ?? '').toLowerCase();
-  if (!host || host === '127.0.0.1' || host === 'localhost' || host === '::1') return true;
-  const rules = String(noProxyRaw ?? '')
-    .split(',')
-    .map((s) => s.trim().toLowerCase())
-    .filter(Boolean);
-  for (const rule of rules) {
-    if (rule === '*') return true;
-    const clean = rule.split(':')[0];
-    if (host === clean) return true;
-    const suffix = clean.startsWith('.') ? clean : `.${clean}`;
-    if (host.endsWith(suffix)) return true;
-  }
-  return false;
-}
-
-function resolveEnvProxyUrl(targetUrl, env = process.env) {
-  const noProxy = env.NO_PROXY || env.no_proxy || '';
-  if (shouldBypassProxy(targetUrl.hostname, noProxy)) return null;
-  const isTls = targetUrl.protocol === 'wss:';
-  const raw = isTls
-    ? (env.HTTPS_PROXY || env.https_proxy || env.HTTP_PROXY || env.http_proxy || '')
-    : (env.HTTP_PROXY || env.http_proxy || '');
-  const trimmed = String(raw).trim();
-  if (!trimmed) return null;
-  try {
-    const u = new URL(trimmed);
-    if (u.protocol === 'http:' || u.protocol === 'https:') return u;
-  } catch { /* ignore non-http proxy */ }
-  return null;
-}
-
-function openProxyConnectTunnel(proxyUrl, targetHost, targetPort, timeoutMs) {
-  return new Promise((resolve, reject) => {
-    const isProxyTls = proxyUrl.protocol === 'https:';
-    const headers = { Host: `${targetHost}:${targetPort}` };
-    if (proxyUrl.username || proxyUrl.password) {
-      const cred = `${decodeURIComponent(proxyUrl.username)}:${decodeURIComponent(proxyUrl.password)}`;
-      headers['Proxy-Authorization'] = `Basic ${Buffer.from(cred, 'utf8').toString('base64')}`;
+function peekFirstFrameRequiredBytes(chunks, totalBytes) {
+  if (totalBytes < 2) return Infinity;
+  const needHdr = Math.min(totalBytes, 14);
+  let hdr;
+  if (chunks[0].length >= needHdr) {
+    hdr = chunks[0];
+  } else {
+    hdr = Buffer.allocUnsafe(needHdr);
+    let copied = 0;
+    for (const c of chunks) {
+      const take = Math.min(c.length, needHdr - copied);
+      c.copy(hdr, copied, 0, take);
+      copied += take;
+      if (copied >= needHdr) break;
     }
-    const req = (isProxyTls ? https : http).request({
-      host: proxyUrl.hostname,
-      port: Number(proxyUrl.port) || (isProxyTls ? 443 : 80),
-      method: 'CONNECT',
-      path: `${targetHost}:${targetPort}`,
-      headers,
-    });
-    const timer = setTimeout(() => {
-      req.destroy(new Error('HTTP 代理 CONNECT 隧道超时'));
-    }, timeoutMs);
-    timer?.unref?.();
-
-    req.once('connect', (res, socket, head) => {
-      clearTimeout(timer);
-      if (res.statusCode !== 200) {
-        socket.destroy();
-        reject(new Error(`HTTP 代理拒绝 CONNECT 隧道 (HTTP ${res.statusCode})`));
-        return;
-      }
-      if (head && head.length > 0) socket.unshift(head);
-      resolve(socket);
-    });
-    req.once('error', (err) => {
-      clearTimeout(timer);
-      reject(err);
-    });
-    req.end();
-  });
+  }
+  if ((hdr[0] & 0x70) !== 0) return 0;
+  const maskBytes = (hdr[1] & 0x80) !== 0 ? 4 : 0;
+  const len7 = hdr[1] & 0x7f;
+  if (len7 < 126) return 2 + maskBytes + len7;
+  if (len7 === 126) {
+    if (hdr.length < 4) return Infinity;
+    const len16 = hdr.readUInt16BE(2);
+    return len16 > MAX_INBOUND_FRAME_BYTES ? 0 : (4 + maskBytes + len16);
+  }
+  if (hdr.length < 10) return Infinity;
+  const len64 = hdr.readBigUInt64BE(2);
+  if (len64 > BigInt(MAX_INBOUND_FRAME_BYTES)) return 0;
+  return 10 + maskBytes + Number(len64);
 }
 
 /**
@@ -235,13 +196,27 @@ export class Http1WebSocket {
   #socket = null;
   #req = null;
   #handshakeTimer = null;
-  #rxBuf = Buffer.alloc(0);
+  #directProbeTimeoutMs = 4500;
+  #requestImpl = null;
+  #proxyTunnelImpl = null;
+  #rxChunks = [];
+  #rxBytes = 0;
   #fragChunks = [];
+  #fragBytes = 0;
   #fragOpcode = 0;
 
-  constructor(url, { handshakeTimeoutMs = 15_000, env = process.env } = {}) {
+  constructor(url, {
+    handshakeTimeoutMs = 15_000,
+    directProbeTimeoutMs = 4500,
+    env = process.env,
+    requestImpl = null,
+    proxyTunnelImpl = null,
+  } = {}) {
     this.url = String(url ?? '');
     this.readyState = Http1WebSocket.CONNECTING;
+    this.#directProbeTimeoutMs = Math.max(20, Number(directProbeTimeoutMs) || 4500);
+    this.#requestImpl = typeof requestImpl === 'function' ? requestImpl : null;
+    this.#proxyTunnelImpl = typeof proxyTunnelImpl === 'function' ? proxyTunnelImpl : null;
     this.onopen = null;
     this.onmessage = null;
     this.onerror = null;
@@ -270,8 +245,10 @@ export class Http1WebSocket {
     this.#clearHandshakeTimer();
 
     if (this.#req) {
-      try { this.#req.destroy(); } catch { /* ignore */ }
+      const pendingReq = this.#req;
       this.#req = null;
+      pendingReq.on?.('error', () => {});
+      try { pendingReq.destroy(); } catch { /* ignore */ }
     }
 
     const wasOpen = this.readyState === Http1WebSocket.OPEN;
@@ -321,7 +298,7 @@ export class Http1WebSocket {
       return;
     }
 
-    // 默认优先直连（避免开发机为海外 AI 工具配置的代理劫持国内企微长连接），直连网络不可达且存在代理配置时自动回退代理隧道
+    // 默认优先直连（避免开发机为海外 AI 工具配置的代理劫持国内企微长连接），直连不可达或黑洞超时且存在代理配置时自动回退代理隧道
     await this.#attemptUpgrade(target, timeoutMs, null, proxyUrl);
   }
 
@@ -333,22 +310,51 @@ export class Http1WebSocket {
     const reqPath = `${target.pathname || '/'}${target.search || ''}`;
     const secKey = crypto.randomBytes(16).toString('base64');
     const expectedAccept = computeSecWebSocketAccept(secKey);
+    const attemptBudgetMs = fallbackProxyUrl
+      ? Math.min(timeoutMs, this.#directProbeTimeoutMs)
+      : timeoutMs;
+
+    let fallbackTriggered = false;
+    const switchToFallbackProxy = () => {
+      if (fallbackTriggered || !fallbackProxyUrl || this.readyState !== Http1WebSocket.CONNECTING) {
+        return false;
+      }
+      fallbackTriggered = true;
+      this.#clearHandshakeTimer();
+      const curReq = this.#req;
+      this.#req = null;
+      if (curReq) {
+        curReq.removeAllListeners?.('upgrade');
+        curReq.removeAllListeners?.('response');
+        curReq.on?.('error', () => {});
+        try { curReq.destroy(); } catch { /* ignore */ }
+      }
+      this.#attemptUpgrade(target, timeoutMs, fallbackProxyUrl, null).catch((e) => this.#abortWithError(e));
+      return true;
+    };
 
     this.#clearHandshakeTimer();
     this.#handshakeTimer = setTimeout(() => {
-      this.#abortWithError(new Error(`WebSocket 握手超时 (${timeoutMs}ms)`));
-    }, timeoutMs);
+      if (switchToFallbackProxy()) return;
+      this.#abortWithError(new Error(`WebSocket 握手超时 (${attemptBudgetMs}ms)`));
+    }, attemptBudgetMs);
     this.#handshakeTimer?.unref?.();
 
     let rawTunnel = null;
     if (activeProxyUrl) {
       try {
-        rawTunnel = await openProxyConnectTunnel(activeProxyUrl, target.hostname, port, timeoutMs);
+        const tunnelFn = this.#proxyTunnelImpl || openProxyConnectTunnel;
+        rawTunnel = await tunnelFn(activeProxyUrl, target.hostname, port, attemptBudgetMs, {
+          onRequest: (proxyReq) => { this.#req = proxyReq; },
+        });
+        this.#req = null;
         if (this.readyState !== Http1WebSocket.CONNECTING) {
           rawTunnel.destroy();
           return;
         }
       } catch (err) {
+        this.#req = null;
+        if (this.readyState !== Http1WebSocket.CONNECTING) return;
         this.#abortWithError(err);
         return;
       }
@@ -360,7 +366,8 @@ export class Http1WebSocket {
     }
 
     const transport = isSecure ? https : http;
-    const req = transport.request({
+    const makeReq = this.#requestImpl || ((opts) => transport.request(opts));
+    const req = makeReq({
       host: target.hostname,
       port,
       path: reqPath,
@@ -387,6 +394,10 @@ export class Http1WebSocket {
     this.#req = req;
 
     req.once('upgrade', (res, socket, head) => {
+      if (fallbackTriggered) {
+        socket.destroy();
+        return;
+      }
       this.#req = null;
       this.#clearHandshakeTimer();
 
@@ -422,22 +433,25 @@ export class Http1WebSocket {
     });
 
     req.once('response', (res) => {
+      if (fallbackTriggered) {
+        res.resume();
+        return;
+      }
       this.#req = null;
       res.resume();
       this.#abortWithError(new Error(`网关未升级 WebSocket（返回 HTTP ${res.statusCode}）`));
     });
 
     req.once('error', (err) => {
-      this.#req = null;
+      if (fallbackTriggered) return;
+      if (this.#req === req) this.#req = null;
       const code = String(err?.code ?? '');
       const canFallbackProxy = Boolean(
         fallbackProxyUrl
         && this.readyState === Http1WebSocket.CONNECTING
-        && /^(?:ENETUNREACH|EHOSTUNREACH|ETIMEDOUT|ECONNREFUSED|ENOTFOUND|EAI_AGAIN)$/.test(code),
+        && /^(?:ENETUNREACH|EHOSTUNREACH|ETIMEDOUT|ECONNREFUSED|ENOTFOUND|EAI_AGAIN|ECONNRESET)$/.test(code),
       );
-      if (canFallbackProxy) {
-        this.#clearHandshakeTimer();
-        this.#attemptUpgrade(target, timeoutMs, fallbackProxyUrl, null).catch((e) => this.#abortWithError(e));
+      if (canFallbackProxy && switchToFallbackProxy()) {
         return;
       }
       this.#abortWithError(err);
@@ -447,17 +461,27 @@ export class Http1WebSocket {
   }
 
   #consumeChunk(chunk) {
-    if (this.readyState === Http1WebSocket.CLOSED) return;
-    this.#rxBuf = this.#rxBuf.length > 0 ? Buffer.concat([this.#rxBuf, chunk]) : chunk;
+    if (this.readyState === Http1WebSocket.CLOSED || !chunk || chunk.length === 0) return;
+    const bufChunk = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    this.#rxChunks.push(bufChunk);
+    this.#rxBytes += bufChunk.length;
+
+    const needed = peekFirstFrameRequiredBytes(this.#rxChunks, this.#rxBytes);
+    if (this.#rxBytes < needed) return;
+
+    const combined = this.#rxChunks.length === 1
+      ? this.#rxChunks[0]
+      : Buffer.concat(this.#rxChunks, this.#rxBytes);
 
     let decoded;
     try {
-      decoded = decodeWireFrames(this.#rxBuf);
+      decoded = decodeWireFrames(combined);
     } catch (err) {
       this.#abortWithError(err);
       return;
     }
-    this.#rxBuf = decoded.rest;
+    this.#rxChunks = decoded.rest.length > 0 ? [decoded.rest] : [];
+    this.#rxBytes = decoded.rest.length;
 
     for (const frame of decoded.frames) {
       this.#dispatchWireFrame(frame);
@@ -499,10 +523,21 @@ export class Http1WebSocket {
         this.#abortWithError(new Error('收到无起始帧的 WebSocket 分片续帧'));
         return;
       }
+      const nextTotal = this.#fragBytes + payload.length;
+      if (nextTotal > MAX_INBOUND_FRAME_BYTES) {
+        this.#abortWithError(new Error(`入站 WebSocket 分片累计体积超限 (${nextTotal} bytes)`));
+        return;
+      }
       this.#fragChunks.push(payload);
+      this.#fragBytes = nextTotal;
     } else if (opcode === 0x1 || opcode === 0x2) {
+      if (this.#fragOpcode !== 0) {
+        this.#abortWithError(new Error('WebSocket 分片消息尚未闭合前收到新起始数据帧'));
+        return;
+      }
       this.#fragOpcode = opcode;
       this.#fragChunks = [payload];
+      this.#fragBytes = payload.length;
     } else {
       return;
     }
@@ -511,9 +546,10 @@ export class Http1WebSocket {
 
     const fullPayload = this.#fragChunks.length === 1
       ? this.#fragChunks[0]
-      : Buffer.concat(this.#fragChunks);
+      : Buffer.concat(this.#fragChunks, this.#fragBytes);
     const msgOp = this.#fragOpcode;
     this.#fragChunks = [];
+    this.#fragBytes = 0;
     this.#fragOpcode = 0;
 
     if (msgOp === 0x1) {
@@ -530,6 +566,7 @@ export class Http1WebSocket {
     this.#safeFire('onerror', { error: err, message: msg });
     const req = this.#req;
     this.#req = null;
+    req?.on?.('error', () => {});
     try { req?.destroy(); } catch { /* ignore */ }
     const sock = this.#socket;
     this.#socket = null;
@@ -541,8 +578,10 @@ export class Http1WebSocket {
     if (this.readyState === Http1WebSocket.CLOSED) return;
     this.#clearHandshakeTimer();
     this.readyState = Http1WebSocket.CLOSED;
-    this.#rxBuf = Buffer.alloc(0);
+    this.#rxChunks = [];
+    this.#rxBytes = 0;
     this.#fragChunks = [];
+    this.#fragBytes = 0;
     this.#fragOpcode = 0;
     this.#safeFire('onclose', { code, reason, wasClean: code === 1000 });
   }
@@ -579,6 +618,16 @@ async function decodeWsData(raw) {
   return await raw.text();
 }
 
+const PERMANENT_AUTH_ERRCODES = new Set([
+  40001, 40003, 40013, 40014, 40056, 40093, 40094,
+  41001, 41002, 41004, 42001, 48002, 48009, 60020,
+  84019, 93000, 93004, 93008, 301002,
+]);
+
+export function isPermanentSubscribeAuthError(errcode) {
+  return PERMANENT_AUTH_ERRCODES.has(Number(errcode));
+}
+
 export class WeComGatewayClient {
   #secret = '';
   #ws = null;
@@ -601,6 +650,7 @@ export class WeComGatewayClient {
     logger = null,
     pingIntervalMs = 25_000,
     ackTimeoutMs = 12_000,
+    uploadRetryBaseMs = 60,
   } = {}) {
     this.channelId = channelId;
     this.label = label || channelId;
@@ -613,6 +663,7 @@ export class WeComGatewayClient {
     this.logger = logger;
     this.pingIntervalMs = pingIntervalMs;
     this.ackTimeoutMs = ackTimeoutMs;
+    this.uploadRetryBaseMs = Math.max(0, Number(uploadRetryBaseMs ?? 60));
 
     this.state = GATEWAY_STATE.OFFLINE;
     this.detail = '';
@@ -788,6 +839,7 @@ export class WeComGatewayClient {
     md5 = '',
     chunkSize = 512 * 1024,
     maxRetries = 2,
+    retryBaseDelayMs = this.uploadRetryBaseMs,
   } = {}) {
     const buf = Buffer.isBuffer(fileBuffer) ? fileBuffer : Buffer.from(fileBuffer ?? '');
     if (buf.length < 5) {
@@ -832,6 +884,15 @@ export class WeComGatewayClient {
       let lastRes = null;
       for (let attempt = 0; attempt <= maxRetries; attempt++) {
         if (chunkError) return;
+        if (attempt > 0 && retryBaseDelayMs > 0) {
+          const expMs = Math.min(2500, retryBaseDelayMs * (2 ** (attempt - 1)));
+          const jitterMs = Math.max(1, Math.round(expMs * (0.8 + Math.random() * 0.4)));
+          await new Promise((r) => {
+            const t = setTimeout(r, jitterMs);
+            t?.unref?.();
+          });
+          if (chunkError || !this.#active) return;
+        }
         lastRes = await this.#requestFrame({
           cmd: 'aibot_upload_media_chunk',
           headers: { req_id: newFrameReqId(`up_c${idx}`) },
@@ -1095,7 +1156,7 @@ export class WeComGatewayClient {
           ok: false,
           errcode,
           error: errmsg,
-          authRejected: pending.isSubscribe,
+          authRejected: Boolean(pending.isSubscribe && isPermanentSubscribeAuthError(errcode)),
         });
       }
     }
