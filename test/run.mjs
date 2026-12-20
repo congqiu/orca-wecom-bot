@@ -1937,6 +1937,187 @@ await test('端到端：长任务工具进度流式刷新 → /stop 中断执行
   }
 });
 
+await test('桌面主聊天同步开关（syncDesktopChat）：默认关闭时彻底消除 60 分钟窗口桌面串流，开启后常驻同步桌面提问与回复且不补发旧历史', async () => {
+  FakeWebSocket.instances = [];
+  FakeWebSocket.autoAuthReject = false;
+
+  let clock = 1_710_000_000_000;
+  const host = createFakeOrcaHost({
+    initialWorkspace: { displayName: 'coordinator-hub', branch: '' },
+  });
+
+  const sessionsDb = new Map([
+    ['sess_home', {
+      state: 'done',
+      messages: [
+        { id: 'm_init', role: 'assistant', content: '历史遗留问候（不应被补发）' },
+      ],
+    }],
+  ]);
+  let reqSeq = 0;
+
+  const fakeRunCli = async (args) => {
+    if (args[0] === 'bot' && args[1] === 'list') {
+      return { ok: true, code: 0, stdout: JSON.stringify({ bots: [{ id: 'b1', name: 'Coordinator', path: '/Users/demo/orca/coordinator-hub' }] }), stderr: '' };
+    }
+    if (args[0] === 'bot' && args[1] === 'chats') {
+      return {
+        ok: true,
+        code: 0,
+        stdout: JSON.stringify({
+          homeChatId: 'sess_home',
+          workspaceSelector: 'path:/Users/demo/orca/coordinator-hub',
+          chats: [{ id: 'sess_home', title: 'Home Chat', isHome: true }],
+        }),
+        stderr: '',
+      };
+    }
+    if (args[0] === 'agent' && args[1] === 'read') {
+      const bare = args[2].replace(/^orca_session_id:/, '');
+      const sess = sessionsDb.get(bare);
+      return { ok: true, code: 0, stdout: JSON.stringify({ state: sess.state, messages: sess.messages }), stderr: '' };
+    }
+    if (args[0] === 'agent' && args[1] === 'send') {
+      const bare = args[2].replace(/^orca_session_id:/, '');
+      const text = args[3];
+      const sess = sessionsDb.get(bare);
+      const rid = `rq_sync_${++reqSeq}`;
+      sess.messages.push({ id: `u_${reqSeq}`, role: 'user', content: text });
+      sess.messages.push({ id: `a_${reqSeq}`, role: 'assistant', content: `企微回复：${text}` });
+      return { ok: true, code: 0, stdout: JSON.stringify({ requestId: rid }), stderr: '' };
+    }
+    if (args[0] === 'agent' && args[1] === 'wait') {
+      return { ok: true, code: 0, stdout: JSON.stringify({ status: 'done' }), stderr: '' };
+    }
+    return { ok: true, code: 0, stdout: '{}', stderr: '' };
+  };
+
+  const svc = new WeComBotService({
+    orca: host,
+    WebSocketImpl: FakeWebSocket,
+    now: () => clock,
+    runCli: fakeRunCli,
+    followUpIntervalMs: 0,
+    streamPollMs: 0,
+  });
+  await svc.start();
+
+  try {
+    const created = await svc.dispatchPanelRpc('wecom-bot.channel.create', {
+      botName: 'Coordinator',
+      botId: 'aib_sync_1',
+      secret: 'sec_sync_1',
+      sessionMode: 'personal',
+      allowedUsers: 'alex',
+    });
+    assert.equal(created.ok, true);
+    await flushAsync();
+
+    let snap = await svc.dispatchPanelRpc('wecom-bot.snapshot', {});
+    assert.equal(snap.channels[0].syncDesktopChat, false, '新建通道默认关闭桌面对话同步');
+    const sock = FakeWebSocket.instances[0];
+    const homeSess = sessionsDb.get('sess_home');
+
+    // 1) 默认关闭（syncDesktopChat: false）：刚在企微聊完 10 秒内（旧 60 分钟窗口内），用户在桌面端直接提问 -> 严禁串流到企微
+    sock.emitServerFrame({
+      cmd: 'aibot_msg_callback',
+      headers: { req_id: 'cb_wecom_1' },
+      body: { msgid: 'msync_1', chattype: 'single', from: { userid: 'alex' }, msgtype: 'text', text: { content: '手机发的第一问' } },
+    });
+    await flushAsync(50);
+
+    clock += 10_000;
+    homeSess.state = 'done';
+    homeSess.messages.push(
+      { id: 'u_desk_off', role: 'user', content: '电脑上直接问的私人草稿' },
+      { id: 'a_desk_off', role: 'assistant', content: '电脑草稿的回复（开关关闭时绝不应推到企微）' },
+    );
+    const pushCountBeforeOff = sock.sentFrames.filter((f) => f.cmd === 'aibot_send_msg').length;
+    await svc.pollAsyncFollowUps();
+    assert.equal(
+      sock.sentFrames.filter((f) => f.cmd === 'aibot_send_msg').length,
+      pushCountBeforeOff,
+      '开关关闭时，即使在企微刚聊完 10 秒内，桌面端直接发起的对话也绝不误推到企微',
+    );
+
+    // 2) 开启开关（syncDesktopChat: true）：立即以当前最新历史打基线，绝不把开启前的旧桌面聊天补发刷屏
+    const turnOn = await svc.dispatchPanelRpc('wecom-bot.channel.update', {
+      id: created.id,
+      syncDesktopChat: true,
+    });
+    assert.equal(turnOn.ok, true);
+    snap = await svc.dispatchPanelRpc('wecom-bot.snapshot', {});
+    assert.equal(snap.channels[0].syncDesktopChat, true);
+    await svc.pollAsyncFollowUps();
+    assert.equal(
+      sock.sentFrames.filter((f) => f.cmd === 'aibot_send_msg').length,
+      pushCountBeforeOff,
+      '开启同步开关瞬间自动锚定现有历史，不补发开启前的旧桌面对话',
+    );
+
+    // 3) 跨越 5 小时后（不受 60 分钟超时限制），用户在桌面端 Home Chat 提问 -> 生成中不抢跑，完成后带引用头同步至本人企微私聊
+    clock += 5 * 60 * 60 * 1000;
+    homeSess.state = 'working';
+    homeSess.messages.push(
+      { id: 'u_desk_on_1', role: 'user', content: '帮我查一下网关连接池水位' },
+      { id: 'a_desk_on_1', role: 'assistant', content: '正在检查半截…' },
+    );
+    await svc.pollAsyncFollowUps();
+    assert.equal(
+      sock.sentFrames.filter((f) => f.cmd === 'aibot_send_msg').length,
+      pushCountBeforeOff,
+      '桌面端本轮尚在 working 生成中时不推送半截草稿',
+    );
+
+    homeSess.state = 'done';
+    homeSess.messages[homeSess.messages.length - 1].content = '连接池当前活跃 12 / 100，一切正常。';
+    await svc.pollAsyncFollowUps();
+
+    const pushedDesktop1 = sock.sentFrames.filter((f) => f.cmd === 'aibot_send_msg');
+    assert.equal(pushedDesktop1.length, pushCountBeforeOff + 1, '超过 5 小时后桌面新对话仍常驻自动同步到本人企微');
+    const syncedBody1 = pushedDesktop1[pushedDesktop1.length - 1].body?.markdown?.content || '';
+    check(
+      syncedBody1.includes('> 💻 **桌面端提问**：帮我查一下网关连接池水位')
+      && syncedBody1.includes('连接池当前活跃 12 / 100，一切正常。'),
+      '同步到企微的消息附带桌面提问引用头与完整 Bot 回复',
+    );
+
+    // 重复轮询零重发
+    await svc.pollAsyncFollowUps();
+    assert.equal(sock.sentFrames.filter((f) => f.cmd === 'aibot_send_msg').length, pushedDesktop1.length, '桌面对话同步后水位推进，零重复发送');
+
+    // 4) 用户在桌面端执行 /clear 清空 Home Chat 后再发起新对话，仍可无缝重置水位并继续同步
+    homeSess.messages = [];
+    await svc.pollAsyncFollowUps();
+    homeSess.messages.push(
+      { id: 'u_after_clear', role: 'user', content: '清空后的桌面第一问' },
+      { id: 'a_after_clear', role: 'assistant', content: '清空后的桌面第一答' },
+    );
+    await svc.pollAsyncFollowUps();
+    const afterClearFrames = sock.sentFrames.filter((f) => f.cmd === 'aibot_send_msg');
+    assert.equal(afterClearFrames.length, pushedDesktop1.length + 1, '桌面端 /clear 清空历史后的新对话依然自动同步');
+    check(
+      afterClearFrames[afterClearFrames.length - 1].body?.markdown?.content?.includes('清空后的桌面第一答'),
+      '清空后首条桌面对话完整送达企微',
+    );
+
+    // 5) 再次关闭开关 -> 桌面新对话立即停止向企微同步
+    await svc.dispatchPanelRpc('wecom-bot.channel.update', { id: created.id, syncDesktopChat: false });
+    homeSess.messages.push(
+      { id: 'u_desk_off_2', role: 'user', content: '关闭开关后的桌面提问' },
+      { id: 'a_desk_off_2', role: 'assistant', content: '关闭开关后的桌面回复' },
+    );
+    await svc.pollAsyncFollowUps();
+    assert.equal(
+      sock.sentFrames.filter((f) => f.cmd === 'aibot_send_msg').length,
+      afterClearFrames.length,
+      '关闭同步开关后桌面新对话立即停止推送到企微',
+    );
+  } finally {
+    await svc.stop();
+  }
+});
+
 try { fs.rmSync(TMP_HOME, { recursive: true, force: true }); } catch { /* ignore */ }
 
 console.log('\n========================================');

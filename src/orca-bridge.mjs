@@ -687,6 +687,17 @@ const CALLER_ENVELOPE_LINE_RE = /^\[消息来源:\s*.+\|\s*发言人:\s*.+\|\s*�
 const SPOOFED_ENVELOPE_HINT_RE = /\[\s*消息来源\s*[:：]/;
 const INTERNAL_WAKEUP_LINE_RE = /^\[\s*(?:subagent|system|internal)\b/i;
 
+export const EMPTY_BASELINE_WATERMARK = '__seeded_empty__';
+
+export function isInternalWakeupText(text) {
+  const t = String(text ?? '').trim();
+  if (!t) return true;
+  if (INTERNAL_WAKEUP_LINE_RE.test(t)) return true;
+  if (/^<(?:SYSTEM_MESSAGE|EPHEMERAL_MESSAGE)\b/i.test(t)) return true;
+  if (t.startsWith('[系统指令] 用户已在企业微信发送 /stop')) return true;
+  return false;
+}
+
 export function extractLeadingCallerEnvelope(entryText) {
   const firstLine = String(entryText ?? '').split('\n', 1)[0].trim();
   return CALLER_ENVELOPE_LINE_RE.test(firstLine) ? firstLine : '';
@@ -722,8 +733,7 @@ function hasUnwatermarkedHumanTurn(beforeEntries = [], knownWatermarks = null) {
   for (let i = anchorIdx + 1; i < beforeEntries.length; i++) {
     const m = beforeEntries[i];
     if (!m || m.role !== 'user') continue;
-    const txt = String(m.text ?? '').trim();
-    if (txt && !INTERNAL_WAKEUP_LINE_RE.test(txt)) return true;
+    if (!isInternalWakeupText(m.text)) return true;
   }
   return false;
 }
@@ -762,6 +772,34 @@ export function shouldInjectCallerEnvelope(
   const lastEnvelope = findLastDeclaredCallerEnvelope(beforeEntries);
   if (!lastEnvelope) return true;
   return lastEnvelope !== envelope;
+}
+
+/**
+ * 只读定位目标 Bot 的主聊天（Home Chat）会话 ID，不新建任何标签页（供「同步桌面主聊天到企微」初始化基线使用）。
+ */
+export async function resolveBotHomeSession({
+  botName,
+  occupiedIds = [],
+  runCli = createOrcaCliExecutor(),
+} = {}) {
+  const bot = String(botName ?? '').trim();
+  if (!bot) return { ok: false, error: '未指定目标 Orca Bot 名称' };
+
+  const occupied = new Set((Array.isArray(occupiedIds) ? occupiedIds : []).map(bareSessionId).filter(Boolean));
+  const chatsRes = await runCli(['bot', 'chats', '--bot', bot, '--json']);
+  if (!chatsRes.ok) {
+    return { ok: false, error: summarizeCliFailure(chatsRes) };
+  }
+  const info = parseBotChats(parseLooseJson(chatsRes.stdout));
+  if (info.homeChatId && !occupied.has(bareSessionId(info.homeChatId))) {
+    return { ok: true, sessionId: formatSessionSelector(info.homeChatId) };
+  }
+  const homeRow = info.chats.find((r) => isPrimaryHomeChat(r, info.homeChatId));
+  const homeRowId = sessionIdFromChatRow(homeRow);
+  if (homeRowId && !occupied.has(bareSessionId(homeRowId))) {
+    return { ok: true, sessionId: formatSessionSelector(homeRowId) };
+  }
+  return { ok: false, error: '尚未找到主聊天（Home Chat）会话' };
 }
 
 export async function allocateBotSession({
@@ -1474,17 +1512,31 @@ export async function runBotTurn({
   };
 }
 
+export function formatDesktopPromptQuote(rawPrompt, maxLen = 220) {
+  const compact = String(rawPrompt ?? '')
+    .replace(/\r\n/g, '\n')
+    .replace(/`{2,}/g, "'")
+    .split('\n')
+    .map((l) => l.trim())
+    .filter(Boolean)
+    .join(' ');
+  if (!compact) return '';
+  const clipped = compact.length > maxLen ? `${compact.slice(0, maxLen)}…` : compact;
+  return `> 💻 **桌面端提问**：${clipped}`;
+}
+
 /**
- * 检测已绑定会话中由异步子 Worker 完成后唤醒产生的后续回复（Turn 2 / Turn 3…）：
- *   - 锚定 `watermarkSigs` 中最右侧已投递的 assistant 消息（自动跨过子 Worker 回报注入的 user/event 唤醒消息）；
- *   - 若本轮仍在生成（`state === 'working'`，或 `state` 未知时 `agent show` 显示仍在运行 / 文本未满稳定期），暂不截断发送；
- *   - 确认整轮完成后一次性返回完整文本与新水位。
+ * 检测已绑定会话中的后续异步回复或桌面端新对话：
+ *   - `includeDesktopTurns === false`（默认）：仅续推由企业微信提问触发的异步子任务（Subagent）后台回报；
+ *     一旦检测到桌面端有真人手动输入新提问，立即跳过桌面轮次并通知上层解除本轮监听（`desktop_skipped`），彻底消除 60 分钟窗口内的意外串流。
+ *   - `includeDesktopTurns === true`（开启「同步桌面主聊天到本人企微」）：常驻同步桌面端新对话（附 `> 💻 **桌面端提问**` 引用头）与异步子任务结论。
  */
 export async function detectAsyncFollowUp({
   sessionId,
   watermarkSigs = [],
   pendingDraft = null,
   minStableMs = 3500,
+  includeDesktopTurns = false,
   now = Date.now(),
   runCli = createOrcaCliExecutor(),
 } = {}) {
@@ -1502,13 +1554,26 @@ export async function detectAsyncFollowUp({
 
   const parsed = parseLooseJson(readRes.stdout);
   const entries = parseTranscriptEntries(parsed, readRes.stdout);
-  if (entries.length === 0) return { status: 'idle' };
+  if (entries.length === 0) {
+    const hadNonEmptyBaseline = Array.isArray(watermarkSigs)
+      && watermarkSigs.length > 0
+      && !(watermarkSigs.length === 1 && watermarkSigs[0] === EMPTY_BASELINE_WATERMARK);
+    if (includeDesktopTurns && hadNonEmptyBaseline) {
+      return { status: 'baseline', watermarkSigs: [EMPTY_BASELINE_WATERMARK] };
+    }
+    return { status: 'idle' };
+  }
 
   if (!Array.isArray(watermarkSigs) || watermarkSigs.length === 0) {
-    return { status: 'baseline', watermarkSigs: computeAssistantWatermarks(entries) };
+    const seeded = computeAssistantWatermarks(entries);
+    return {
+      status: 'baseline',
+      watermarkSigs: seeded.length > 0 ? seeded : [EMPTY_BASELINE_WATERMARK],
+    };
   }
 
   const known = new Set(watermarkSigs);
+  const isEmptyBaseline = known.size === 1 && known.has(EMPTY_BASELINE_WATERMARK);
   let anchorIdx = -1;
   for (let i = entries.length - 1; i >= 0; i--) {
     if (entries[i].role !== 'assistant') continue;
@@ -1518,52 +1583,113 @@ export async function detectAsyncFollowUp({
     }
   }
 
-  let tail = [];
+  let tailStartIdx = 0;
   if (anchorIdx >= 0) {
-    tail = entries.slice(anchorIdx + 1);
+    tailStartIdx = anchorIdx + 1;
+  } else if (isEmptyBaseline) {
+    tailStartIdx = 0;
   } else {
     let lastUser = -1;
     for (let i = entries.length - 1; i >= 0; i--) {
       if (entries[i].role === 'user') { lastUser = i; break; }
     }
     if (lastUser < 0) {
-      return { status: 'baseline', watermarkSigs: computeAssistantWatermarks(entries) };
+      const seeded = computeAssistantWatermarks(entries);
+      return {
+        status: 'baseline',
+        watermarkSigs: seeded.length > 0 ? seeded : [EMPTY_BASELINE_WATERMARK],
+      };
     }
-    tail = entries.slice(lastUser + 1);
+    tailStartIdx = lastUser;
   }
 
-  const freshAssistants = tail.filter(
-    (m) => m.role === 'assistant'
-      && m.text.trim()
-      && !known.has(hashEntryWithId(m))
-      && !known.has(hashEntryBody(m.text)),
+  const tail = entries.slice(tailStartIdx);
+  if (tail.length === 0) return { status: 'idle' };
+
+  const isFreshAssistant = (m) => (
+    m.role === 'assistant'
+    && Boolean(m.text.trim())
+    && !known.has(hashEntryWithId(m))
+    && !known.has(hashEntryBody(m.text))
   );
+
+  const firstHumanInTail = tail.findIndex(
+    (m) => m.role === 'user' && !isInternalWakeupText(m.text),
+  );
+
+  let effectiveTail = tail;
+  let watermarkCutoff = entries.length;
+  let disarmWatch = false;
+
+  if (!includeDesktopTurns && firstHumanInTail >= 0) {
+    effectiveTail = tail.slice(0, firstHumanInTail);
+    const preHumanAssistants = effectiveTail.filter(isFreshAssistant);
+    if (preHumanAssistants.length === 0) {
+      return { status: 'desktop_skipped' };
+    }
+    watermarkCutoff = tailStartIdx + firstHumanInTail;
+    disarmWatch = true;
+  }
+
+  const freshAssistants = effectiveTail.filter(isFreshAssistant);
   if (freshAssistants.length === 0) return { status: 'idle' };
 
-  const draftText = freshAssistants.map((m) => m.text.trim()).join('\n\n');
+  let draftText = '';
+  if (includeDesktopTurns) {
+    const renderedBlocks = [];
+    let currentPromptQuote = '';
+    let currentReplies = [];
+    const flushSegment = () => {
+      if (currentReplies.length === 0) return;
+      const body = currentReplies.join('\n\n');
+      renderedBlocks.push(currentPromptQuote ? `${currentPromptQuote}\n\n${body}` : body);
+      currentReplies = [];
+    };
+    for (const m of effectiveTail) {
+      if (m.role === 'user') {
+        if (!isInternalWakeupText(m.text)) {
+          flushSegment();
+          currentPromptQuote = formatDesktopPromptQuote(m.text);
+        }
+        continue;
+      }
+      if (isFreshAssistant(m)) {
+        currentReplies.push(m.text.trim());
+      }
+    }
+    flushSegment();
+    draftText = renderedBlocks.join('\n\n');
+  } else {
+    draftText = freshAssistants.map((m) => m.text.trim()).join('\n\n');
+  }
+
   const since = (pendingDraft && pendingDraft.text === draftText && Number.isFinite(pendingDraft.since))
     ? pendingDraft.since
     : now;
 
-  const readState = parseTurnRunState(parsed);
-  if (readState === 'working') {
-    return { status: 'working', draftText, since };
-  }
-
-  if (readState === 'unknown') {
-    const showRes = await runCli(['agent', 'show', selector, '--json'], { timeoutMs: 5000 });
-    const showState = showRes.ok ? parseTurnRunState(parseLooseJson(showRes.stdout)) : 'unknown';
-    if (showState === 'working') {
+  if (!disarmWatch) {
+    const readState = parseTurnRunState(parsed);
+    if (readState === 'working') {
       return { status: 'working', draftText, since };
     }
-    if (showState !== 'done' && minStableMs > 0 && (now - since) < minStableMs) {
-      return { status: 'stabilizing', draftText, since };
+
+    if (readState === 'unknown') {
+      const showRes = await runCli(['agent', 'show', selector, '--json'], { timeoutMs: 5000 });
+      const showState = showRes.ok ? parseTurnRunState(parseLooseJson(showRes.stdout)) : 'unknown';
+      if (showState === 'working') {
+        return { status: 'working', draftText, since };
+      }
+      if (showState !== 'done' && minStableMs > 0 && (now - since) < minStableMs) {
+        return { status: 'stabilizing', draftText, since };
+      }
     }
   }
 
+  const nextWatermarks = computeAssistantWatermarks(entries.slice(0, watermarkCutoff));
   return {
     status: 'ready',
     text: draftText,
-    watermarkSigs: computeAssistantWatermarks(entries),
+    watermarkSigs: nextWatermarks.length > 0 ? nextWatermarks : [EMPTY_BASELINE_WATERMARK],
+    ...(disarmWatch ? { disarmWatch: true } : {}),
   };
 }

@@ -31,9 +31,9 @@ import {
   startLoopbackNotifyServer, syncNotifyMcpScript,
 } from './notify-server.mjs';
 import {
-  allocateBotSession, checkOrcaBotHealth, detectAsyncFollowUp,
+  EMPTY_BASELINE_WATERMARK, allocateBotSession, checkOrcaBotHealth, detectAsyncFollowUp,
   inspectWorktreesMarkdown, listOrcaBots, mountNotifyMcp, openPluginPanel,
-  resolveFocusedTarget, runBotTurn,
+  resolveBotHomeSession, resolveFocusedTarget, runBotTurn,
 } from './orca-bridge.mjs';
 
 export const PLUGIN_VERSION = '0.1.0';
@@ -365,6 +365,10 @@ export function normalizeChannelConfig(input, { isNew = false, existing = null }
     ? normalizeChatTarget(src.defaultChatTarget)
     : normalizeChatTarget(existing?.defaultChatTarget ?? '');
 
+  const syncDesktopChat = typeof src.syncDesktopChat === 'boolean'
+    ? src.syncDesktopChat
+    : Boolean(existing?.syncDesktopChat);
+
   const secret = typeof src.secret === 'string' ? src.secret.trim() : '';
 
   if (!botName) errors.push('未识别到要绑定的 Orca Bot，请先在 Orca 左侧打开目标 Bot 页面。');
@@ -383,6 +387,7 @@ export function normalizeChannelConfig(input, { isNew = false, existing = null }
     allowedUsers,
     ownerUserId,
     defaultChatTarget,
+    syncDesktopChat,
     hasSecret: Boolean(secret || existing?.hasSecret),
     createdAt: existing?.createdAt || nowIso,
     updatedAt: nowIso,
@@ -592,6 +597,7 @@ export class WeComBotService {
       rebootInterruptedChats: [],
       sentCards: new Map(),
       sessions: new Map(),
+      nextHomeProbeAt: 0,
       allocLock: Promise.resolve(),
       inboundLocks: new Map(),
       slotLocks: new Map(),
@@ -660,6 +666,7 @@ export class WeComBotService {
               watermarkSigs: Array.isArray(val.watermarkSigs)
                 ? val.watermarkSigs.filter((x) => typeof x === 'string' && x.length <= 64).slice(-32)
                 : [],
+              desktopSyncSeeded: Boolean(val.desktopSyncSeeded),
               pendingDraft: null,
               updatedAt: String(val.updatedAt || ''),
             });
@@ -693,6 +700,7 @@ export class WeComBotService {
         watermarkSigs: Array.isArray(sess.watermarkSigs)
           ? sess.watermarkSigs.filter((x) => typeof x === 'string' && x.length <= 64).slice(-32)
           : [],
+        desktopSyncSeeded: Boolean(sess.desktopSyncSeeded),
         updatedAt: String(sess.updatedAt || new Date(this.now()).toISOString()),
       };
     }
@@ -740,6 +748,9 @@ export class WeComBotService {
           } else if (state === GATEWAY_STATE.ONLINE) {
             this.#flushRebootNotices(ch).catch(() => {});
             this.pumpQueue(ch).catch(() => {});
+            if (ch.config.sessionMode === SESSION_MODES.PERSONAL && ch.config.syncDesktopChat) {
+              this.#pollChannelFollowUps(ch).catch(() => {});
+            }
           }
         },
       });
@@ -1461,12 +1472,17 @@ export class WeComBotService {
 
       const effectiveSession = turn.sessionId || boundSessionId;
       if (turn.ok) {
+        const isOwnerDesktopSync = Boolean(canBindHomeChat && ch.config.syncDesktopChat);
+        const nextSigs = Array.isArray(turn.watermarkSigs) && turn.watermarkSigs.length > 0
+          ? turn.watermarkSigs
+          : (isOwnerDesktopSync ? [EMPTY_BASELINE_WATERMARK] : []);
         ch.sessions.set(slotKey, {
           sessionId: effectiveSession,
           resetNext: false,
           watchUntil: this.now() + this.followUpWatchWindowMs,
           replyTarget: task.chatTarget,
-          watermarkSigs: Array.isArray(turn.watermarkSigs) ? turn.watermarkSigs : [],
+          watermarkSigs: nextSigs,
+          desktopSyncSeeded: isOwnerDesktopSync || Boolean(ch.sessions.get(slotKey)?.desktopSyncSeeded),
           pendingDraft: null,
           updatedAt: new Date(this.now()).toISOString(),
         });
@@ -1545,7 +1561,7 @@ export class WeComBotService {
     }
   }
 
-  // ------------------------------------------------------------------ 异步子 Worker 后续回复接力推送
+  // ------------------------------------------------------------------ 异步子 Worker 后续回复接力推送 & 桌面主聊天常驻同步
 
   async pollAsyncFollowUps() {
     if (this.stopped || this.followUpBusy) return;
@@ -1560,11 +1576,62 @@ export class WeComBotService {
     }
   }
 
+  #resolveOwnerDesktopSyncSlotKey(ch) {
+    if (ch?.config?.sessionMode !== SESSION_MODES.PERSONAL || ch?.config?.syncDesktopChat !== true) {
+      return '';
+    }
+    const ownerId = resolveEffectiveOwnerId(ch.config);
+    return ownerId ? `single:${ownerId}` : '';
+  }
+
+  async #ensureOwnerDesktopSyncSlot(ch, ownerSlotKey) {
+    if (!ownerSlotKey || ch.slotLocks.has(ownerSlotKey)) return;
+    const existing = ch.sessions.get(ownerSlotKey);
+    if (existing?.sessionId && !existing.resetNext) return;
+    const nowTs = this.now();
+    if (ch.nextHomeProbeAt > 0 && nowTs < ch.nextHomeProbeAt) return;
+    ch.nextHomeProbeAt = nowTs + 10_000;
+
+    await this.#withSlotLock(ch, ownerSlotKey, async () => {
+      const cur = ch.sessions.get(ownerSlotKey);
+      if (cur?.sessionId && !cur.resetNext) return;
+      const occupiedIds = [];
+      for (const [k, v] of ch.sessions.entries()) {
+        if (k !== ownerSlotKey && v?.sessionId) occupiedIds.push(v.sessionId);
+      }
+      const resolved = await resolveBotHomeSession({
+        botName: ch.config.botName,
+        occupiedIds,
+        ...(this.runCli ? { runCli: this.runCli } : {}),
+      });
+      if (!resolved.ok || !resolved.sessionId) return;
+      ch.nextHomeProbeAt = 0;
+      ch.sessions.set(ownerSlotKey, {
+        sessionId: resolved.sessionId,
+        resetNext: false,
+        watchUntil: 0,
+        replyTarget: ownerSlotKey,
+        watermarkSigs: [],
+        desktopSyncSeeded: false,
+        pendingDraft: null,
+        updatedAt: new Date(this.now()).toISOString(),
+      });
+      await this.#saveChannelSessions(ch);
+      this.#emitStatusChange();
+    });
+  }
+
   async #pollChannelFollowUps(ch) {
+    const ownerSyncSlot = this.#resolveOwnerDesktopSyncSlotKey(ch);
+    if (ownerSyncSlot) {
+      await this.#ensureOwnerDesktopSyncSlot(ch, ownerSyncSlot);
+    }
+
     for (const [slotKey, sess] of [...ch.sessions.entries()]) {
       if (this.stopped || !ch.gateway?.isOnline) break;
       if (!sess?.sessionId || sess.resetNext) continue;
-      if (Number(sess.watchUntil || 0) <= this.now()) continue;
+      const isOwnerSyncSlot = Boolean(ownerSyncSlot && slotKey === ownerSyncSlot);
+      if (!isOwnerSyncSlot && Number(sess.watchUntil || 0) <= this.now()) continue;
       const dest = sess.replyTarget || (slotKey !== STATELESS_SLOT ? slotKey : '');
       if (!dest) continue;
       if (ch.slotLocks.has(slotKey)) continue;
@@ -1572,27 +1639,44 @@ export class WeComBotService {
       await this.#withSlotLock(ch, slotKey, async () => {
         const cur = ch.sessions.get(slotKey);
         if (!cur?.sessionId || cur.resetNext || !ch.gateway?.isOnline) return;
-        if (Number(cur.watchUntil || 0) <= this.now()) return;
+        const liveOwnerSync = Boolean(this.#resolveOwnerDesktopSyncSlotKey(ch) === slotKey);
+        if (!liveOwnerSync && Number(cur.watchUntil || 0) <= this.now()) return;
+
+        const effectiveWatermarks = (liveOwnerSync && !cur.desktopSyncSeeded)
+          ? []
+          : (cur.watermarkSigs || []);
 
         const res = await detectAsyncFollowUp({
           sessionId: cur.sessionId,
-          watermarkSigs: cur.watermarkSigs || [],
+          watermarkSigs: effectiveWatermarks,
           pendingDraft: cur.pendingDraft || null,
           minStableMs: this.followUpStableMs,
+          includeDesktopTurns: liveOwnerSync,
           now: this.now(),
           ...(this.runCli ? { runCli: this.runCli } : {}),
         });
 
         if (res.status === 'error') {
           if (res.closed) {
+            if (liveOwnerSync) {
+              cur.sessionId = '';
+              cur.desktopSyncSeeded = false;
+            }
             cur.watchUntil = 0;
             cur.pendingDraft = null;
             await this.#saveChannelSessions(ch);
           }
           return;
         }
+        if (res.status === 'desktop_skipped') {
+          cur.watchUntil = 0;
+          cur.pendingDraft = null;
+          await this.#saveChannelSessions(ch);
+          return;
+        }
         if (res.status === 'baseline') {
           cur.watermarkSigs = res.watermarkSigs || [];
+          if (liveOwnerSync) cur.desktopSyncSeeded = true;
           cur.pendingDraft = null;
           await this.#saveChannelSessions(ch);
           return;
@@ -1619,11 +1703,17 @@ export class WeComBotService {
           }
           if (deliveredOk) {
             cur.watermarkSigs = res.watermarkSigs || [];
+            if (liveOwnerSync) cur.desktopSyncSeeded = true;
             cur.pendingDraft = null;
-            cur.watchUntil = this.now() + this.followUpWatchWindowMs;
+            cur.watchUntil = res.disarmWatch
+              ? 0
+              : (liveOwnerSync ? cur.watchUntil : (this.now() + this.followUpWatchWindowMs));
             cur.updatedAt = new Date(this.now()).toISOString();
             await this.#saveChannelSessions(ch);
-            this.logger.info(`[${ch.config.name}] 已自动续推异步后续结论 → ${target}（文本 ${cleanedText.length} 字 · 附件 ${files.length} 个）`);
+            const tag = liveOwnerSync && cleanedText.includes('💻 **桌面端提问**')
+              ? '已同步桌面主聊天对话'
+              : '已自动续推异步后续结论';
+            this.logger.info(`[${ch.config.name}] ${tag} → ${target}（文本 ${cleanedText.length} 字 · 附件 ${files.length} 个）`);
           }
         }
       });
@@ -1971,6 +2061,7 @@ export class WeComBotService {
     const prevBotId = ch.config.botId;
     const prevMode = ch.config.sessionMode;
     const prevEffectiveOwner = resolveEffectiveOwnerId(ch.config);
+    const prevSyncDesktop = Boolean(ch.config.syncDesktopChat);
 
     const { ok, errors, config, secret } = normalizeChannelConfig(input, {
       isNew: false,
@@ -1989,12 +2080,19 @@ export class WeComBotService {
     }
 
     ch.config = config;
+    ch.nextHomeProbeAt = 0;
     const nextEffectiveOwner = resolveEffectiveOwnerId(config);
 
     // 切换通道角色定位（如 对外/群助手 <-> 个人分身）或变更创建者本人标识时，解绑旧持久会话槽位，使新路由（保护/共用 Home Chat）立即生效
     if (prevMode !== config.sessionMode || prevEffectiveOwner !== nextEffectiveOwner) {
       for (const slotKey of [...ch.sessions.keys()]) {
         if (slotKey !== STATELESS_SLOT) ch.sessions.delete(slotKey);
+      }
+      await this.#saveChannelSessions(ch);
+    } else if (!prevSyncDesktop && config.syncDesktopChat) {
+      // 新开启「同步桌面对话」时，强制以当前最新历史重新打基线，避免把开关开启前的旧桌面聊天记录批量补发到企微
+      for (const sess of ch.sessions.values()) {
+        if (sess) sess.desktopSyncSeeded = false;
       }
       await this.#saveChannelSessions(ch);
     }
@@ -2016,6 +2114,9 @@ export class WeComBotService {
     const credRotated = Boolean(secret) || prevBotId !== config.botId;
     if (credRotated || !ch.gateway) {
       await this.connectChannel(config.id);
+    }
+    if (config.sessionMode === SESSION_MODES.PERSONAL && config.syncDesktopChat && ch.gateway?.isOnline) {
+      await this.#pollChannelFollowUps(ch).catch(() => {});
     }
     this.#emitStatusChange();
     return { ok: true, id: config.id };
@@ -2149,6 +2250,7 @@ export class WeComBotService {
         allowedUsers: [...ch.config.allowedUsers],
         ownerUserId: ch.config.ownerUserId || '',
         effectiveOwnerId: resolveEffectiveOwnerId(ch.config),
+        syncDesktopChat: Boolean(ch.config.syncDesktopChat),
         defaultChatTarget: ch.config.defaultChatTarget || '',
         lastChatTarget: ch.lastChatTarget || '',
         blockedSenders: pendingBlocked,
