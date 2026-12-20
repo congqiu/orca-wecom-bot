@@ -150,6 +150,8 @@ export function parseInboundSlash(rawText) {
   const stripped = String(rawText ?? '').trim().replace(/^(?:@[^\s]+\s+)+/, '').trim();
   if (!stripped.startsWith('/')) return null;
   if (/^\/(?:new|clear|reset)(?:\s+.*)?$/i.test(stripped)) return { kind: 'reset' };
+  if (/^\/(?:stop|abort|cancel)(?:\s+.*)?$/i.test(stripped)) return { kind: 'stop' };
+  if (/^\/help(?:\s+.*)?$/i.test(stripped)) return { kind: 'help' };
   const ps = /^\/ps(?:\s+(.*))?$/i.exec(stripped);
   if (ps) return { kind: 'ps', arg: String(ps[1] ?? '').trim() };
   const send = /^\/send(?:\s+([\s\S]*))?$/i.exec(stripped);
@@ -157,6 +159,171 @@ export function parseInboundSlash(rawText) {
   const once = /^\/once(?:\s+([\s\S]*))?$/i.exec(stripped);
   if (once) return { kind: 'once', prompt: String(once[1] ?? '').trim() };
   return null;
+}
+
+export function buildHelpMarkdown({ sessionMode = SESSION_MODES.SHARED, canUseOwnerTools = false } = {}) {
+  const modeLabel = sessionMode === SESSION_MODES.PERSONAL
+    ? '个人分身'
+    : (sessionMode === SESSION_MODES.STATELESS ? '单次问答' : '对外 / 群助手');
+  const lines = [
+    `### 💡 企业微信对话指令速查（当前模式：${modeLabel}）`,
+    '- **多轮对话 & 多模态**：直接发送文字、图片、文件、图文混排或语音即可；长按历史消息点「引用」可带上下文追问。',
+    '- `/stop`（或 `/abort`）：立即中止当前会话正在执行或排队中的任务。',
+    '- `/new`（或 `/clear`）：重置当前会话上下文，下一条消息开启全新对话。',
+    '- `/once <问题>`：在独立无状态槽位单次执行，不污染当前持久会话。',
+  ];
+  if (canUseOwnerTools) {
+    lines.push(
+      '- `/ps`：查看本机 Orca 活跃 Worktree、终端与排队进度（仅本人单聊）。',
+      '- `/send <本机文件绝对路径>`：将本机图片或文件分片上传并发送到当前私聊（仅本人单聊）。',
+    );
+  }
+  lines.push('- `/help`：显示本帮助说明。');
+  return lines.join('\n');
+}
+
+export function parseTemplateCardEvent(body) {
+  const evRoot = (body?.event && typeof body.event === 'object') ? body.event : {};
+  const eventType = String(evRoot.eventtype ?? body?.eventtype ?? '').trim().toLowerCase();
+  const detail = (evRoot.template_card_event && typeof evRoot.template_card_event === 'object')
+    ? evRoot.template_card_event
+    : evRoot;
+
+  const cardType = String(detail.card_type ?? detail.cardtype ?? evRoot.card_type ?? '').trim();
+  const eventKey = String(detail.event_key ?? detail.eventkey ?? evRoot.event_key ?? '').trim();
+  const taskId = String(detail.task_id ?? detail.taskid ?? evRoot.task_id ?? '').trim();
+
+  const rawSelected = Array.isArray(detail.selected_items?.selected_item)
+    ? detail.selected_items.selected_item
+    : (Array.isArray(detail.selected_items) ? detail.selected_items : []);
+
+  const selectedItems = [];
+  for (const item of rawSelected) {
+    if (!item || typeof item !== 'object') continue;
+    const questionKey = String(item.question_key ?? item.questionkey ?? '').trim();
+    const rawIds = Array.isArray(item.option_ids?.option_id)
+      ? item.option_ids.option_id
+      : (Array.isArray(item.option_ids)
+        ? item.option_ids
+        : (Array.isArray(item.optionids?.optionid) ? item.optionids.optionid : []));
+    const optionIds = rawIds.map((x) => String(x ?? '').trim()).filter(Boolean);
+    if (questionKey || optionIds.length > 0) {
+      selectedItems.push({ questionKey, optionIds });
+    }
+  }
+
+  return { eventType, cardType, eventKey, taskId, selectedItems };
+}
+
+export function buildClickedTemplateCardUpdate(originalCard, {
+  cardType = '',
+  taskId = '',
+  eventKey = '',
+  selectedItems = [],
+} = {}) {
+  const selectedMap = new Map();
+  for (const item of selectedItems) {
+    if (item.questionKey) selectedMap.set(item.questionKey, item.optionIds);
+  }
+
+  if (originalCard && typeof originalCard === 'object') {
+    const updated = clonePlain(originalCard);
+    if (taskId && !updated.task_id) updated.task_id = taskId;
+    const cardTitle = String(
+      updated.main_title?.title ?? updated.sub_title_text ?? updated.emphasis_content?.title ?? '',
+    ).trim();
+
+    let clickedLabel = '';
+    if (Array.isArray(updated.button_list)) {
+      for (const btn of updated.button_list) {
+        if (!btn || typeof btn !== 'object') continue;
+        if (eventKey && String(btn.key ?? '') === eventKey) {
+          clickedLabel = String(btn.text ?? '').trim();
+          const base = clickedLabel.replace(/^✓\s*/, '');
+          btn.text = `✓ ${base}`.slice(0, 24);
+        }
+      }
+    }
+    if (updated.submit_button && typeof updated.submit_button === 'object') {
+      if (!eventKey || String(updated.submit_button.key ?? '') === eventKey) {
+        if (!clickedLabel) clickedLabel = String(updated.submit_button.text ?? '').trim();
+        const base = (clickedLabel || '已提交').replace(/^✓\s*/, '');
+        updated.submit_button.text = `✓ ${base}`.slice(0, 24);
+      }
+    }
+    if (!clickedLabel && Array.isArray(updated.action_menu?.action_list)) {
+      const hit = updated.action_menu.action_list.find((a) => String(a?.key ?? '') === eventKey);
+      if (hit?.text) clickedLabel = String(hit.text).trim();
+    }
+
+    const optionLabels = [];
+    const applySelectLock = (sel) => {
+      if (!sel || typeof sel !== 'object') return;
+      sel.disable = true;
+      const chosen = selectedMap.get(String(sel.question_key ?? ''));
+      if (chosen && chosen.length > 0) {
+        sel.selected_id = chosen[0];
+        const opt = Array.isArray(sel.option_list)
+          ? sel.option_list.find((o) => String(o?.id ?? '') === chosen[0])
+          : null;
+        optionLabels.push(`${sel.title || sel.question_key}: ${opt?.text || chosen[0]}`);
+      }
+    };
+
+    if (updated.button_selection) applySelectLock(updated.button_selection);
+    if (Array.isArray(updated.select_list)) {
+      for (const sel of updated.select_list) applySelectLock(sel);
+    }
+    if (updated.checkbox && typeof updated.checkbox === 'object') {
+      updated.checkbox.disable = true;
+      const chosen = selectedMap.get(String(updated.checkbox.question_key ?? ''))
+        || (selectedItems[0]?.optionIds ?? []);
+      if (Array.isArray(updated.checkbox.option_list) && chosen.length > 0) {
+        const chosenSet = new Set(chosen);
+        const pickedTexts = [];
+        for (const opt of updated.checkbox.option_list) {
+          if (!opt || typeof opt !== 'object') continue;
+          opt.is_checked = chosenSet.has(String(opt.id ?? ''));
+          if (opt.is_checked) pickedTexts.push(opt.text || opt.id);
+        }
+        if (pickedTexts.length > 0) {
+          optionLabels.push(`已选: ${pickedTexts.join('、')}`);
+        }
+      }
+    }
+
+    return {
+      card: updated,
+      cardTitle,
+      clickedLabel: clickedLabel || eventKey,
+      optionLabels,
+    };
+  }
+
+  const fallbackOptionLabels = selectedItems.map(
+    (s) => `${s.questionKey || '选项'}: ${s.optionIds.join(', ')}`,
+  );
+  const fallbackCard = {
+    card_type: 'button_interaction',
+    main_title: {
+      title: '已收到卡片交互指令',
+      desc: eventKey ? `触发动作：${eventKey}` : '正在交由 Orca Bot 处理…',
+    },
+    ...(taskId ? { task_id: taskId } : {}),
+    button_list: [
+      {
+        text: '✓ 已受理，处理中',
+        style: 1,
+        key: eventKey || 'ack',
+      },
+    ],
+  };
+  return {
+    card: fallbackCard,
+    cardTitle: '',
+    clickedLabel: eventKey || cardType || '卡片提交',
+    optionLabels: fallbackOptionLabels,
+  };
 }
 
 export function formatQueueReceipt(aheadCount) {
@@ -423,8 +590,10 @@ export class WeComBotService {
       lastChatTarget: '',
       blockedSenders: [],
       rebootInterruptedChats: [],
+      sentCards: new Map(),
       sessions: new Map(),
       allocLock: Promise.resolve(),
+      inboundLocks: new Map(),
       slotLocks: new Map(),
       dedupe: new MessageDeduplicator({ now: this.now }),
       queue: new TaskQueue({
@@ -566,6 +735,8 @@ export class WeComBotService {
           this.#emitStatusChange();
           if (state === GATEWAY_STATE.AUTH_FAILED) {
             this.notifyHost(`[${ch.config.name}] 企业微信认证失败`, detail || '请检查 BotID 与 Secret');
+          } else if (state === GATEWAY_STATE.CONFLICT) {
+            this.notifyHost(`[${ch.config.name}] 连接被其他设备接管`, detail || '检测到同一 BotID 在另一处登录，已暂停自动重连');
           } else if (state === GATEWAY_STATE.ONLINE) {
             this.#flushRebootNotices(ch).catch(() => {});
             this.pumpQueue(ch).catch(() => {});
@@ -620,12 +791,39 @@ export class WeComBotService {
     if (!ch?.gateway?.isOnline) return { ok: false, error: '企业微信通道未连接' };
     const chatId = bareChatId(chatTarget);
     if (!chatId) return { ok: false, error: '目标会话无效' };
+    const cardPayload = clonePlain(card);
+    const cTypeName = String(cardPayload?.card_type ?? '').trim().toLowerCase();
+    const isInteractiveCard = (
+      cTypeName === 'button_interaction'
+      || cTypeName === 'vote_interaction'
+      || cTypeName === 'multiple_interaction'
+      || Array.isArray(cardPayload?.button_list)
+      || Boolean(cardPayload?.submit_button)
+      || Boolean(cardPayload?.action_menu)
+    );
+    if (isInteractiveCard && !String(cardPayload.task_id ?? '').trim()) {
+      cardPayload.task_id = newFrameReqId('ctask');
+    }
     const chatType = chatKindOf(chatTarget) === 'group' ? 2 : 1;
-    const res = await ch.gateway.pushCard(chatId, card, { chatType });
+    const res = await ch.gateway.pushCard(chatId, cardPayload, { chatType });
     if (res.ok) {
-      const refText = summaryText || card?.sub_title_text || card?.main_title?.title || '';
+      const refText = summaryText || cardPayload?.sub_title_text || cardPayload?.main_title?.title || '';
       if (refText) ch.quotes.recordOutbound({ text: refText, chatTarget, taskTag });
-      return { ok: true };
+      const tid = String(cardPayload?.task_id ?? '').trim();
+      if (tid) {
+        ch.sentCards.set(tid, {
+          card: cardPayload,
+          chatTarget,
+          taskTag: String(taskTag ?? '').trim(),
+          summaryText: refText,
+          sentAt: this.now(),
+        });
+        if (ch.sentCards.size > 120) {
+          const oldestKey = ch.sentCards.keys().next().value;
+          if (oldestKey) ch.sentCards.delete(oldestKey);
+        }
+      }
+      return { ok: true, taskId: tid };
     }
     return { ok: false, error: res.error || '发送卡片失败' };
   }
@@ -704,10 +902,94 @@ export class WeComBotService {
     };
   }
 
+  async #handleGatewayEvent(ch, body, headers) {
+    const callbackReqId = String(headers?.req_id ?? headers?.reqId ?? '').trim();
+    const parsed = parseTemplateCardEvent(body);
+    if (parsed.eventType === 'disconnected_event') {
+      return;
+    }
+    if (parsed.eventType !== 'template_card_event') {
+      return;
+    }
+
+    const cached = parsed.taskId ? ch.sentCards.get(parsed.taskId) : null;
+    const chatTarget = extractChatTarget(body) || cached?.chatTarget || '';
+    if (!chatTarget) return;
+
+    const ownership = verifyGroupTargetBot({ chatTarget, body, expectedBotId: ch.config.botId });
+    if (ownership === 'mismatch') return;
+
+    const msgId = String(body?.msgid ?? body?.msg_id ?? '').trim();
+    if (!ch.dedupe.acceptOnce(msgId)) return;
+    this.orca.storage.set(STORE_KEYS.DEDUPE_PREFIX + ch.config.id, ch.dedupe.exportRows()).catch(() => {});
+
+    const senderId = String(body?.from?.userid ?? body?.userid ?? '').trim();
+    const perm = this.#evaluateSenderPermission(ch, senderId);
+    if (!perm.allowed) {
+      if (senderId) {
+        ch.blockedSenders = [senderId, ...ch.blockedSenders.filter((u) => u !== senderId)].slice(0, 6);
+        this.#emitStatusChange();
+      }
+      this.logger.info(`[${ch.config.name}] 已拦截未授权成员的卡片按钮点击 ${maskToken(senderId)}`);
+      return;
+    }
+
+    this.#recordLastTarget(ch, chatTarget).catch(() => {});
+
+    const { card: updatedCard, cardTitle, clickedLabel, optionLabels } = buildClickedTemplateCardUpdate(
+      cached?.card,
+      parsed,
+    );
+    if (callbackReqId) {
+      const upRes = await ch.gateway?.updateTemplateCard(callbackReqId, updatedCard);
+      if (!upRes?.ok) {
+        this.logger.warn(`[${ch.config.name}] 原位更新模板卡片状态未成功：${scrubSecrets(upRes?.error || '')}`);
+      } else if (parsed.taskId && cached) {
+        cached.card = updatedCard;
+      }
+    }
+
+    const promptLines = ['[企业微信模板卡片交互回调]'];
+    if (cardTitle || cached?.taskTag) {
+      promptLines.push(`- 关联卡片: ${cardTitle || '交互卡片'}${cached?.taskTag ? `（标签: ${cached.taskTag}）` : ''}`);
+    }
+    promptLines.push(
+      `- 点击动作: ${clickedLabel || '提交'}${parsed.eventKey ? ` (` + '`' + `event_key: ${parsed.eventKey}` + '`' + `)` : ''}${parsed.taskId ? ` · ` + '`' + `task_id: ${parsed.taskId}` + '`' : ''}`,
+    );
+    if (optionLabels.length > 0) {
+      promptLines.push(`- 提交选项: ${optionLabels.join('；')}`);
+    } else if (parsed.selectedItems.length > 0) {
+      const rawSummary = parsed.selectedItems.map((s) => `${s.questionKey}=${s.optionIds.join(',')}`).join('；');
+      promptLines.push(`- 提交选项: ${rawSummary}`);
+    }
+    promptLines.push('请根据用户在企业微信卡片上触发的上述动作继续执行相应处理，并直接回复执行结果。');
+
+    const senderName = String(body?.from?.name ?? body?.from?.alias ?? senderId ?? '').trim();
+    ch.queue.enqueue({
+      text: promptLines.join('\n'),
+      chatTarget,
+      chatKind: chatKindOf(chatTarget),
+      senderId,
+      senderName,
+      msgId,
+      callbackReqId: '',
+      quoted: cached?.summaryText
+        ? { text: cached.summaryText, taskTag: cached.taskTag || '' }
+        : null,
+      stateless: false,
+    });
+    this.logger.info(`[${ch.config.name}] 收到卡片按钮回调「${clickedLabel || parsed.eventKey}」（${chatTarget}）→ 已更新卡片并排入会话队列`);
+    this.#emitStatusChange();
+    this.pumpQueue(ch).catch((err) => this.logger.error(`[${ch.config.name}] 卡片回调调度失败：${describeError(err)}`));
+  }
+
   async onGatewayInbound(ch, kind, body, headers) {
     const callbackReqId = String(headers?.req_id ?? headers?.reqId ?? '').trim();
 
-    if (kind === 'event') return;
+    if (kind === 'event') {
+      await this.#handleGatewayEvent(ch, body, headers);
+      return;
+    }
 
     const chatTarget = extractChatTarget(body);
     if (!chatTarget) return;
@@ -717,7 +999,7 @@ export class WeComBotService {
 
     const msgId = String(body?.msgid ?? body?.msg_id ?? '').trim();
     if (!ch.dedupe.acceptOnce(msgId)) return;
-    await this.orca.storage.set(STORE_KEYS.DEDUPE_PREFIX + ch.config.id, ch.dedupe.exportRows()).catch(() => {});
+    this.orca.storage.set(STORE_KEYS.DEDUPE_PREFIX + ch.config.id, ch.dedupe.exportRows()).catch(() => {});
 
     const senderId = String(body?.from?.userid ?? body?.userid ?? '').trim();
     const perm = this.#evaluateSenderPermission(ch, senderId);
@@ -731,182 +1013,270 @@ export class WeComBotService {
       return;
     }
 
-    await this.#recordLastTarget(ch, chatTarget);
+    this.#recordLastTarget(ch, chatTarget).catch(() => {});
 
     const msgType = String(body?.msgtype ?? body?.msg_type ?? 'unknown').trim().toLowerCase();
-    const quoteType = String((body?.quote || body?.quoted_msg || body?.msg_quote)?.msgtype ?? '').trim().toLowerCase();
-    const needsMediaDownload = msgType === 'image' || msgType === 'file' || msgType === 'mixed'
-      || quoteType === 'image' || quoteType === 'file' || quoteType === 'mixed';
+    const instantText = msgType === 'text'
+      ? (typeof body?.text?.content === 'string' ? body.text.content : (typeof body?.content === 'string' ? body.content : ''))
+      : '';
+    const instantSlash = msgType === 'text' ? parseInboundSlash(instantText) : null;
 
-    let preStreamId = '';
-    if (needsMediaDownload && callbackReqId) {
-      preStreamId = newFrameReqId('st_in');
-      await ch.gateway?.replyStream(callbackReqId, '📥 已收到附件，正在下载解密…', {
-        streamId: preStreamId,
-        finish: false,
-      });
-    }
-
-    const stageOpts = {
-      channelId: ch.config.id,
-      inboxRoot: this.mediaInboxRoot,
-      fetchImpl: this.mediaFetch,
-      allowHttp: /^ws:\/\//i.test(this.settings.gatewayUrl || ''),
-      now: this.now,
-    };
-    const inbound = await resolveInboundMessageContent(body, stageOpts);
-    if (!inbound.supported) {
-      await ch.gateway?.replyOnce(callbackReqId, UNSUPPORTED_MSG_HINT);
-      return;
-    }
-    if (!inbound.ok) {
-      const errText = `⚠️ ${scrubSecrets(inbound.userError || '解析消息失败')}`;
-      if (preStreamId && callbackReqId) {
-        await ch.gateway?.replyStream(callbackReqId, errText, { streamId: preStreamId, finish: true });
-      } else {
-        await ch.gateway?.replyOnce(callbackReqId, errText);
-      }
-      return;
-    }
-
-    const rawText = String(inbound.promptText ?? '');
-    if (!rawText.trim()) {
-      await ch.gateway?.replyOnce(callbackReqId, '消息内容为空，请直接输入你的问题。');
-      return;
-    }
-    if (inbound.attachments?.length > 0) {
-      this.logger.info(`[${ch.config.name}] 已解密落盘 ${inbound.attachments.length} 个企微附件（${inbound.attachments.map((a) => a.filename).join('、')}）`);
-    }
-
-    const slash = msgType === 'text' ? parseInboundSlash(rawText) : null;
-    if (slash?.kind === 'reset') {
-      if (ch.config.sessionMode === SESSION_MODES.STATELESS) {
-        await ch.gateway?.replyOnce(callbackReqId, '🧹 当前机器人已设为「单次问答」模式，每条消息都会自动清空上下文独立执行。');
-        return;
-      }
-      ch.sessions.set(chatTarget, {
-        sessionId: '',
-        resetNext: true,
-        watchUntil: 0,
-        replyTarget: chatTarget,
-        watermarkSigs: [],
-        pendingDraft: null,
-        updatedAt: new Date(this.now()).toISOString(),
-      });
-      await this.#saveChannelSessions(ch);
-      this.#emitStatusChange();
-      await ch.gateway?.replyOnce(callbackReqId, '🧹 已为你重置会话，下一条消息将在 Orca Bot 中开启全新的独立对话。');
-      return;
-    }
-
-    if (slash?.kind === 'ps') {
+    if (instantSlash?.kind === 'help') {
       const effectiveOwnerId = resolveEffectiveOwnerId(ch.config);
-      const canRunPs = Boolean(
+      const canUseOwnerTools = Boolean(
         ch.config.sessionMode === SESSION_MODES.PERSONAL
         && chatKindOf(chatTarget) === 'single'
         && effectiveOwnerId
         && senderId
         && senderId === effectiveOwnerId,
       );
-      if (!canRunPs) {
-        await ch.gateway?.replyOnce(callbackReqId, '🔒 `/ps` 仅在「个人分身」模式下对创建者本人私聊开放。');
+      await ch.gateway?.replyOnce(callbackReqId, buildHelpMarkdown({
+        sessionMode: ch.config.sessionMode,
+        canUseOwnerTools,
+      }));
+      return;
+    }
+
+    if (instantSlash?.kind === 'stop') {
+      const effectiveOwnerId = resolveEffectiveOwnerId(ch.config);
+      const isOwner = Boolean(effectiveOwnerId && senderId && senderId === effectiveOwnerId);
+      const cancelled = ch.queue.cancelChatTasks(chatTarget, { senderId, isOwner });
+      if (cancelled.running.length === 0 && cancelled.pending.length === 0) {
+        const msg = cancelled.deniedOtherSender
+          ? '🔒 当前群聊正在执行其他成员发起的任务，仅任务发起人或创建者本人可发送 `/stop` 中止。'
+          : 'ℹ️ 当前会话没有正在执行或排队的任务。';
+        await ch.gateway?.replyOnce(callbackReqId, msg);
         return;
       }
-      const streamId = `ps_${callbackReqId}`;
-      if (callbackReqId) {
-        await ch.gateway?.replyStream(callbackReqId, '⏳ 正在读取本机 Orca Worktree 状态…', { streamId, finish: false });
-      }
-      const queueOverview = {
-        running: [...this.channels.values()].reduce((n, c) => n + c.queue.activeCount, 0),
-        pending: [...this.channels.values()].reduce((n, c) => n + c.queue.pendingCount, 0),
+
+      let touchedSessions = false;
+      const disarmSlotWatch = (slotKey) => {
+        const s = ch.sessions.get(slotKey);
+        if (s) {
+          s.watchUntil = 0;
+          s.pendingDraft = null;
+          touchedSessions = true;
+        }
       };
-      const ps = await inspectWorktreesMarkdown({
-        queueOverview,
-        knownSecrets: [...this.#secrets.values()],
-        ...(this.runCli ? { runCli: this.runCli } : {}),
+
+      for (const rt of cancelled.running) {
+        disarmSlotWatch(rt.stateless ? STATELESS_SLOT : rt.chatTarget);
+        if (rt.streamOpen && rt.callbackReqId) {
+          rt.streamOpen = false;
+          await ch.gateway?.replyStream(rt.callbackReqId, '⏹️ 已按指令中止本次生成。', {
+            streamId: rt.streamId,
+            finish: true,
+          }).catch(() => {});
+        }
+      }
+      for (const pt of cancelled.pending) {
+        if (pt.streamOpen && pt.callbackReqId) {
+          pt.streamOpen = false;
+          await ch.gateway?.replyStream(pt.callbackReqId, '⏹️ 已取消排队任务。', {
+            streamId: pt.streamId,
+            finish: true,
+          }).catch(() => {});
+        }
+      }
+      if (touchedSessions) {
+        await this.#saveChannelSessions(ch);
+      }
+      const parts = [];
+      if (cancelled.running.length > 0) parts.push(`${cancelled.running.length} 个执行中任务`);
+      if (cancelled.pending.length > 0) parts.push(`${cancelled.pending.length} 条排队消息`);
+      const summary = `⏹️ 已中止当前会话的 ${parts.join('，')}。`;
+      this.logger.info(`[${ch.config.name}] 用户触发 /stop（${chatTarget}）：${parts.join('，')}`);
+      this.#emitStatusChange();
+      this.pumpQueue(ch).catch(() => {});
+      await ch.gateway?.replyOnce(callbackReqId, summary);
+      return;
+    }
+
+    return this.#withInboundLock(ch, chatTarget, async () => {
+      const quoteType = String((body?.quote || body?.quoted_msg || body?.msg_quote)?.msgtype ?? '').trim().toLowerCase();
+      const needsMediaDownload = msgType === 'image' || msgType === 'file' || msgType === 'mixed'
+        || quoteType === 'image' || quoteType === 'file' || quoteType === 'mixed';
+
+      let preStreamId = '';
+      if (needsMediaDownload && callbackReqId) {
+        preStreamId = newFrameReqId('st_in');
+        await ch.gateway?.replyStream(callbackReqId, '📥 已收到附件，正在下载解密…', {
+          streamId: preStreamId,
+          finish: false,
+        });
+      }
+
+      const stageOpts = {
+        channelId: ch.config.id,
+        inboxRoot: this.mediaInboxRoot,
+        fetchImpl: this.mediaFetch,
+        allowHttp: /^ws:\/\//i.test(this.settings.gatewayUrl || ''),
+        now: this.now,
+      };
+      const inbound = await resolveInboundMessageContent(body, stageOpts);
+      if (!inbound.supported) {
+        await ch.gateway?.replyOnce(callbackReqId, UNSUPPORTED_MSG_HINT);
+        return;
+      }
+      if (!inbound.ok) {
+        const errText = `⚠️ ${scrubSecrets(inbound.userError || '解析消息失败')}`;
+        if (preStreamId && callbackReqId) {
+          await ch.gateway?.replyStream(callbackReqId, errText, { streamId: preStreamId, finish: true });
+        } else {
+          await ch.gateway?.replyOnce(callbackReqId, errText);
+        }
+        return;
+      }
+
+      const rawText = String(inbound.promptText ?? '');
+      if (!rawText.trim()) {
+        await ch.gateway?.replyOnce(callbackReqId, '消息内容为空，请直接输入你的问题。');
+        return;
+      }
+      if (inbound.attachments?.length > 0) {
+        this.logger.info(`[${ch.config.name}] 已解密落盘 ${inbound.attachments.length} 个企微附件（${inbound.attachments.map((a) => a.filename).join('、')}）`);
+      }
+
+      const slash = instantSlash;
+      if (slash?.kind === 'reset') {
+        if (ch.config.sessionMode === SESSION_MODES.STATELESS) {
+          await ch.gateway?.replyOnce(callbackReqId, '🧹 当前机器人已设为「单次问答」模式，每条消息都会自动清空上下文独立执行。');
+          return;
+        }
+        ch.sessions.set(chatTarget, {
+          sessionId: '',
+          resetNext: true,
+          watchUntil: 0,
+          replyTarget: chatTarget,
+          watermarkSigs: [],
+          pendingDraft: null,
+          updatedAt: new Date(this.now()).toISOString(),
+        });
+        await this.#saveChannelSessions(ch);
+        this.#emitStatusChange();
+        await ch.gateway?.replyOnce(callbackReqId, '🧹 已为你重置会话，下一条消息将在 Orca Bot 中开启全新的独立对话。');
+        return;
+      }
+
+      if (slash?.kind === 'ps') {
+        const effectiveOwnerId = resolveEffectiveOwnerId(ch.config);
+        const canRunPs = Boolean(
+          ch.config.sessionMode === SESSION_MODES.PERSONAL
+          && chatKindOf(chatTarget) === 'single'
+          && effectiveOwnerId
+          && senderId
+          && senderId === effectiveOwnerId,
+        );
+        if (!canRunPs) {
+          await ch.gateway?.replyOnce(callbackReqId, '🔒 `/ps` 仅在「个人分身」模式下对创建者本人私聊开放。');
+          return;
+        }
+        const streamId = `ps_${callbackReqId}`;
+        if (callbackReqId) {
+          await ch.gateway?.replyStream(callbackReqId, '⏳ 正在读取本机 Orca Worktree 状态…', { streamId, finish: false });
+        }
+        const queueOverview = {
+          running: [...this.channels.values()].reduce((n, c) => n + c.queue.activeCount, 0),
+          pending: [...this.channels.values()].reduce((n, c) => n + c.queue.pendingCount, 0),
+        };
+        const ps = await inspectWorktreesMarkdown({
+          queueOverview,
+          knownSecrets: [...this.#secrets.values()],
+          ...(this.runCli ? { runCli: this.runCli } : {}),
+        });
+        const done = callbackReqId
+          ? await ch.gateway?.replyStream(callbackReqId, ps.markdown, { streamId, finish: true })
+          : null;
+        if (!done?.ok) {
+          await this.#pushMarkdownToTarget(ch, chatTarget, ps.markdown);
+        }
+        return;
+      }
+
+      if (slash?.kind === 'send') {
+        const effectiveOwnerId = resolveEffectiveOwnerId(ch.config);
+        const canRunSend = Boolean(
+          ch.config.sessionMode === SESSION_MODES.PERSONAL
+          && chatKindOf(chatTarget) === 'single'
+          && effectiveOwnerId
+          && senderId
+          && senderId === effectiveOwnerId,
+        );
+        if (!canRunSend) {
+          await ch.gateway?.replyOnce(callbackReqId, '🔒 `/send` 仅在「个人分身」模式下对创建者本人私聊开放。');
+          return;
+        }
+        if (!slash.filePath) {
+          await ch.gateway?.replyOnce(callbackReqId, '用法：`/send <本机文件绝对路径>`（将本机图片或文件分片上传并发送到当前企微私聊）');
+          return;
+        }
+        const sId = preStreamId || `send_${callbackReqId}`;
+        if (callbackReqId) {
+          await ch.gateway?.replyStream(callbackReqId, '📤 正在读取并分片上传本机文件…', { streamId: sId, finish: false });
+        }
+        const sent = await this.#pushLocalFileToTarget(ch, chatTarget, slash.filePath);
+        const summary = sent.ok
+          ? `✅ 已回传${sent.mediaType === 'image' ? '图片' : '文件'}：\`${sent.filename}\`（共 ${sent.chunks} 片）`
+          : `❌ 上传失败：${scrubSecrets(sent.error || '未知错误')}`;
+        if (callbackReqId) {
+          const done = await ch.gateway?.replyStream(callbackReqId, summary, { streamId: sId, finish: true });
+          if (!done?.ok) await this.#pushMarkdownToTarget(ch, chatTarget, summary);
+        } else {
+          await this.#pushMarkdownToTarget(ch, chatTarget, summary);
+        }
+        return;
+      }
+
+      let promptText = rawText;
+      let forceStateless = false;
+      if (slash?.kind === 'once') {
+        if (!slash.prompt) {
+          await ch.gateway?.replyOnce(callbackReqId, '用法：`/once <问题或指令>`（在独立单次槽位无状态执行，不影响当前持久对话上下文）');
+          return;
+        }
+        promptText = slash.prompt;
+        forceStateless = true;
+      }
+
+      const baseQuoted = ch.quotes.matchInboundQuote(body, chatTarget);
+      const quoted = await enrichInboundMediaQuote(body, baseQuoted, stageOpts);
+      const senderName = String(body?.from?.name ?? body?.from?.alias ?? senderId ?? '').trim();
+      const { task, ahead } = ch.queue.enqueue({
+        text: promptText,
+        chatTarget,
+        chatKind: chatKindOf(chatTarget),
+        senderId,
+        senderName,
+        msgId,
+        callbackReqId,
+        streamId: preStreamId,
+        quoted,
+        stateless: forceStateless,
       });
-      const done = callbackReqId
-        ? await ch.gateway?.replyStream(callbackReqId, ps.markdown, { streamId, finish: true })
-        : null;
-      if (!done?.ok) {
-        await this.#pushMarkdownToTarget(ch, chatTarget, ps.markdown);
-      }
-      return;
-    }
 
-    if (slash?.kind === 'send') {
-      const effectiveOwnerId = resolveEffectiveOwnerId(ch.config);
-      const canRunSend = Boolean(
-        ch.config.sessionMode === SESSION_MODES.PERSONAL
-        && chatKindOf(chatTarget) === 'single'
-        && effectiveOwnerId
-        && senderId
-        && senderId === effectiveOwnerId,
-      );
-      if (!canRunSend) {
-        await ch.gateway?.replyOnce(callbackReqId, '🔒 `/send` 仅在「个人分身」模式下对创建者本人私聊开放。');
-        return;
-      }
-      if (!slash.filePath) {
-        await ch.gateway?.replyOnce(callbackReqId, '用法：`/send <本机文件绝对路径>`（将本机图片或文件分片上传并发送到当前企微私聊）');
-        return;
-      }
-      const sId = preStreamId || `send_${callbackReqId}`;
       if (callbackReqId) {
-        await ch.gateway?.replyStream(callbackReqId, '📤 正在读取并分片上传本机文件…', { streamId: sId, finish: false });
+        await ch.gateway?.replyStream(callbackReqId, formatQueueReceipt(ahead), {
+          streamId: task.streamId,
+          finish: false,
+        });
       }
-      const sent = await this.#pushLocalFileToTarget(ch, chatTarget, slash.filePath);
-      const summary = sent.ok
-        ? `✅ 已回传${sent.mediaType === 'image' ? '图片' : '文件'}：\`${sent.filename}\`（共 ${sent.chunks} 片）`
-        : `❌ 上传失败：${scrubSecrets(sent.error || '未知错误')}`;
-      if (callbackReqId) {
-        const done = await ch.gateway?.replyStream(callbackReqId, summary, { streamId: sId, finish: true });
-        if (!done?.ok) await this.#pushMarkdownToTarget(ch, chatTarget, summary);
-      } else {
-        await this.#pushMarkdownToTarget(ch, chatTarget, summary);
-      }
-      return;
-    }
 
-    let promptText = rawText;
-    let forceStateless = false;
-    if (slash?.kind === 'once') {
-      if (!slash.prompt) {
-        await ch.gateway?.replyOnce(callbackReqId, '用法：`/once <问题或指令>`（在独立单次槽位无状态执行，不影响当前持久对话上下文）');
-        return;
-      }
-      promptText = slash.prompt;
-      forceStateless = true;
-    }
-
-    const baseQuoted = ch.quotes.matchInboundQuote(body, chatTarget);
-    const quoted = await enrichInboundMediaQuote(body, baseQuoted, stageOpts);
-    const senderName = String(body?.from?.name ?? body?.from?.alias ?? senderId ?? '').trim();
-    const { task, ahead } = ch.queue.enqueue({
-      text: promptText,
-      chatTarget,
-      chatKind: chatKindOf(chatTarget),
-      senderId,
-      senderName,
-      msgId,
-      callbackReqId,
-      streamId: preStreamId,
-      quoted,
-      stateless: forceStateless,
+      this.#emitStatusChange();
+      this.pumpQueue(ch).catch((err) => this.logger.error(`[${ch.config.name}] 队列启动失败：${describeError(err)}`));
     });
-
-    if (callbackReqId) {
-      await ch.gateway?.replyStream(callbackReqId, formatQueueReceipt(ahead), {
-        streamId: task.streamId,
-        finish: false,
-      });
-    }
-
-    this.#emitStatusChange();
-    this.pumpQueue(ch).catch((err) => this.logger.error(`[${ch.config.name}] 队列启动失败：${describeError(err)}`));
   }
 
   // ------------------------------------------------------------------ 本机 CLI 派发与流式回传
+
+  #withInboundLock(ch, chatTarget, fn) {
+    const prev = ch.inboundLocks.get(chatTarget) || Promise.resolve();
+    const next = prev.then(fn, fn);
+    const wrapped = next.catch(() => {}).finally(() => {
+      if (ch.inboundLocks.get(chatTarget) === wrapped) ch.inboundLocks.delete(chatTarget);
+    });
+    ch.inboundLocks.set(chatTarget, wrapped);
+    return next;
+  }
 
   #withAllocLock(ch, fn) {
     const p = (ch.allocLock || Promise.resolve()).then(fn, fn);
@@ -1033,6 +1403,9 @@ export class WeComBotService {
         ? activeSlot.watermarkSigs
         : null;
 
+      const abortCtrl = new AbortController();
+      ch.queue.registerController(taskId, abortCtrl);
+
       const turn = await runBotTurn({
         botName: ch.config.botName,
         slotLabel,
@@ -1048,6 +1421,9 @@ export class WeComBotService {
         timeoutSec: this.settings.requestTimeoutSec,
         waitSliceSec: this.waitSliceSec,
         streamPollMs: this.streamPollMs,
+        signal: abortCtrl.signal,
+        knownSecrets: [...this.#secrets.values()],
+        now: this.now,
         onHeartbeat: () => ch.queue.touch(taskId),
         onStreamDelta: async (deltaText) => {
           const liveTask = ch.queue.find(taskId);
@@ -1073,7 +1449,15 @@ export class WeComBotService {
         ...(this.runCli ? { runCli: this.runCli } : {}),
       });
 
-      if (!ch.queue.find(taskId)) return;
+      if (turn.aborted || !ch.queue.find(taskId)) {
+        const curSlot = ch.sessions.get(slotKey);
+        if (curSlot) {
+          curSlot.watchUntil = 0;
+          curSlot.pendingDraft = null;
+          await this.#saveChannelSessions(ch);
+        }
+        return;
+      }
 
       const effectiveSession = turn.sessionId || boundSessionId;
       if (turn.ok) {
@@ -1700,6 +2084,12 @@ export class WeComBotService {
     const ch = this.channels.get(channelId);
     if (!ch) return { ok: false, error: '通道不存在' };
     const dropped = ch.queue.clearAll();
+    for (const t of dropped) {
+      if (t.status === 'running') {
+        const slot = ch.sessions.get(t.stateless ? STATELESS_SLOT : t.chatTarget);
+        if (slot) { slot.watchUntil = 0; slot.pendingDraft = null; }
+      }
+    }
     this.#emitStatusChange();
     return {
       ok: true,
@@ -1843,6 +2233,7 @@ export class WeComBotService {
     const total = this.channels.size;
     let online = 0;
     let hasAuthFailed = false;
+    let hasConflict = false;
     let hasConnecting = false;
     const details = [];
     for (const ch of this.channels.values()) {
@@ -1851,6 +2242,7 @@ export class WeComBotService {
       const label = snap?.stateLabel || gatewayStateLabel(st);
       if (st === GATEWAY_STATE.ONLINE) online += 1;
       else if (st === GATEWAY_STATE.AUTH_FAILED) hasAuthFailed = true;
+      else if (st === GATEWAY_STATE.CONFLICT) hasConflict = true;
       else if (st === GATEWAY_STATE.CONNECTING || st === GATEWAY_STATE.RECONNECTING) hasConnecting = true;
       details.push(`${ch.config.name}（${label}）`);
     }
@@ -1878,6 +2270,9 @@ export class WeComBotService {
       } else if (hasAuthFailed) {
         text = 'WeCom 认证异常';
         tone = 'danger';
+      } else if (hasConflict) {
+        text = 'WeCom 连接冲突';
+        tone = 'warning';
       } else if (online > 0 || hasConnecting) {
         text = online > 0 ? `WeCom ${online}/${total}` : 'WeCom 连接中';
         tone = 'warning';

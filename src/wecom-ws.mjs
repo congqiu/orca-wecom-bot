@@ -28,6 +28,7 @@ export const GATEWAY_STATE = Object.freeze({
   ONLINE: 'online',
   RECONNECTING: 'reconnecting',
   AUTH_FAILED: 'auth_failed',
+  CONFLICT: 'conflict',
 });
 
 export function gatewayStateLabel(state) {
@@ -36,6 +37,7 @@ export function gatewayStateLabel(state) {
     case GATEWAY_STATE.CONNECTING: return '连接中';
     case GATEWAY_STATE.RECONNECTING: return '重连中';
     case GATEWAY_STATE.AUTH_FAILED: return '凭证无效';
+    case GATEWAY_STATE.CONFLICT: return '异地抢占已暂停';
     default: return '未连接';
   }
 }
@@ -560,17 +562,21 @@ export class Http1WebSocket {
   }
 }
 
-async function decodeWsData(raw) {
+function decodeWsDataSync(raw) {
   if (typeof raw === 'string') return raw;
   if (Buffer.isBuffer(raw)) return raw.toString('utf8');
   if (raw instanceof ArrayBuffer) return Buffer.from(raw).toString('utf8');
   if (ArrayBuffer.isView(raw)) {
     return Buffer.from(raw.buffer, raw.byteOffset, raw.byteLength).toString('utf8');
   }
-  if (raw && typeof raw.text === 'function') {
-    return await raw.text();
-  }
+  if (raw && typeof raw.text === 'function') return null;
   return String(raw ?? '');
+}
+
+async function decodeWsData(raw) {
+  const sync = decodeWsDataSync(raw);
+  if (sync !== null) return sync;
+  return await raw.text();
 }
 
 export class WeComGatewayClient {
@@ -751,6 +757,28 @@ export class WeComGatewayClient {
   }
 
   /**
+   * 响应 template_card_event 事件原位更新模板卡片（官方限制须在收到事件后 5 秒内调用）。
+   */
+  async updateTemplateCard(callbackReqId, templateCard, { userIds = [] } = {}) {
+    const reqId = String(callbackReqId ?? '').trim();
+    if (!reqId || !templateCard || typeof templateCard !== 'object') {
+      return { ok: false, error: '缺少卡片更新回调 req_id 或 template_card' };
+    }
+    const scopedUsers = Array.isArray(userIds)
+      ? userIds.map((u) => String(u ?? '').trim()).filter(Boolean)
+      : [];
+    return this.#requestFrame({
+      cmd: 'aibot_respond_update_msg',
+      headers: { req_id: reqId },
+      body: {
+        response_type: 'update_template_card',
+        ...(scopedUsers.length > 0 ? { userids: scopedUsers } : {}),
+        template_card: templateCard,
+      },
+    }, { timeoutMs: Math.min(this.ackTimeoutMs, 5000) });
+  }
+
+  /**
    * 通过企业微信长连接执行三步分片上传临时素材（init → chunk × N → finish），返回 media_id。
    * 单个分片原始字节 <= 512 KiB，最多 100 片；按片数自适应并发并带单分片最多 2 次幂等重试。
    */
@@ -919,8 +947,14 @@ export class WeComGatewayClient {
 
     sock.onmessage = (ev) => {
       if (this.#ws !== sock || !this.#active) return;
-      decodeWsData(ev?.data ?? ev).then((raw) => {
-        if (this.#ws === sock && this.#active) this.#handleFrameText(sock, raw);
+      const payload = ev?.data ?? ev;
+      const syncText = decodeWsDataSync(payload);
+      if (syncText !== null) {
+        this.#handleFrameText(sock, syncText);
+        return;
+      }
+      decodeWsData(payload).then((raw) => {
+        if (this.#active) this.#handleFrameText(sock, raw);
       }).catch(() => {});
     };
 
@@ -1027,6 +1061,22 @@ export class WeComGatewayClient {
     }
 
     if (cmd === 'aibot_event_callback') {
+      const evType = String(frame.body?.event?.eventtype ?? frame.body?.eventtype ?? '').trim().toLowerCase();
+      if (evType === 'disconnected_event') {
+        const conflictMsg = '检测到另一台设备或进程使用相同 BotID 建立了新长连接，已自动熔断暂停重连以避免双端互踢风暴（点击「重新接管连接」可恢复本机接管）';
+        this.#active = false;
+        this.#clearTimers();
+        this.#rejectAllPending('连接被新实例抢占');
+        if (this.#ws === sock) this.#ws = null;
+        sock.onopen = null;
+        sock.onmessage = null;
+        sock.onerror = null;
+        sock.onclose = null;
+        try { sock.close(1000, 'preempted_by_another_connection'); } catch { /* ignore */ }
+        this.onlineAt = 0;
+        this.logger?.warn(`[${this.label}] ${conflictMsg}`);
+        this.#transition(GATEWAY_STATE.CONFLICT, conflictMsg);
+      }
       Promise.resolve(this.onInbound?.('event', frame.body || {}, frame.headers || {}))
         .catch((err) => this.logger?.error(`[${this.label}] 处理入站事件异常：${describeError(err, [this.#secret])}`));
       return;

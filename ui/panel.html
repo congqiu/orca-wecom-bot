@@ -872,7 +872,7 @@
   }
 
   function stateBadgeHtml(c) {
-    var cls = c.state === 'online' ? ' ok' : (c.state === 'auth_failed' ? ' err' : (c.state === 'offline' ? '' : ' warn'));
+    var cls = c.state === 'online' ? ' ok' : ((c.state === 'auth_failed' || c.state === 'conflict') ? ' err' : (c.state === 'offline' ? '' : ' warn'));
     return '<span class="badge' + cls + '" title="' + esc(c.detail || '') + '">' + esc(c.stateLabel || c.state) + '</span>';
   }
 
@@ -1109,7 +1109,7 @@
     if (c.state === 'online' || c.state === 'connecting' || c.state === 'reconnecting') {
       html += '<button type="button" data-ch-act="disconnect" data-id="' + esc(c.id) + '">断开</button>';
     } else {
-      html += '<button type="button" data-ch-act="connect" data-id="' + esc(c.id) + '">连接</button>';
+      html += '<button type="button" data-ch-act="connect" data-id="' + esc(c.id) + '">' + (c.state === 'conflict' ? '重新接管连接' : '连接') + '</button>';
     }
     html += '<button type="button" data-ch-act="toggle-settings" data-id="' + esc(c.id) + '">' + (isSettingsOpen ? '收起设置' : '机器人设置') + '</button>';
     html += '<button type="button" data-ch-act="verify" data-id="' + esc(c.id) + '">检测 CLI</button>';
@@ -1153,9 +1153,10 @@
     html += '<details class="fold"><summary>企业微信端对话技巧与来信身份说明</summary>';
     html += '<table class="cmd-table">';
     html += '<tr><td>来信身份按需识别</td><td class="muted">「个人分身」本人单聊免注入前缀；对外单聊仅在首轮注入，群聊仅在首轮或切换发言人时注入 <code>[消息来源 | 发言人 | 身份]</code>，连续追问不重复刷屏。<div style="margin-top:4px"><button type="button" class="sm" data-copy-soul="1">复制 SOUL.md 身份规则参考模板</button></div></td></tr>';
-    html += '<tr><td>连续多轮 &amp; 子 Worker</td><td class="muted">直接发消息即带上下文；Bot 拉起子 Worker 调查代码时，后台跑完唤醒的第二段结论会自动续推回企微。</td></tr>';
+    html += '<tr><td>工具进度 &amp; 子 Worker</td><td class="muted">长任务检索期间实时刷新工具调用步数与耗时；子 Worker 后台跑完唤醒的第二段结论自动续推；交互卡片点按钮原位更新状态并自动回传执行。</td></tr>';
     html += '<tr><td>图片 / 文件 / 图文 / 语音</td><td class="muted">直接发送截图、文档、图文混排或语音，自动本地 AES-256-CBC 解密落盘后交给 Bot；Agent 回复中附上 <code>[[wecom:file:/绝对路径]]</code> 或本地图片 <code>![说明](/绝对路径.png)</code> 即可自动分片上传回企微。</td></tr>';
     html += '<tr><td>长按引用追问</td><td class="muted">在企微长按任意文字、图片或文件点「引用」回复，会自动携带原消息或解密后的附件上下文。</td></tr>';
+    html += '<tr><td><code>/stop</code> 或 <code>/abort</code></td><td class="muted">立即中止当前会话正在执行或排队中的任务并收口流式气泡（发 <code>/help</code> 可查可用指令）。</td></tr>';
     html += '<tr><td><code>/new</code> 或 <code>/clear</code></td><td class="muted">重置当前对话并在 Orca Bot 下开启全新的独立会话标签页。</td></tr>';
     html += '<tr><td><code>/once &lt;问题&gt;</code></td><td class="muted">在独立单次槽位无状态运行一次指令，不读取也不污染当前持久会话。</td></tr>';
     if (mode === 'personal') {

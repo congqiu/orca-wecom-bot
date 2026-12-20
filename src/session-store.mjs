@@ -7,6 +7,8 @@ export const QUOTE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 export const QUOTE_MAX_ENTRIES = 160;
 
 export class TaskQueue {
+  #controllers = new Map();
+
   constructor({
     channelId,
     concurrency = 1,
@@ -108,7 +110,13 @@ export class TaskQueue {
     return this.tasks.find((t) => t.id === taskId) || null;
   }
 
+  registerController(taskId, controller) {
+    if (!taskId || !controller) return;
+    this.#controllers.set(taskId, controller);
+  }
+
   complete(taskId) {
+    this.#controllers.delete(taskId);
     const idx = this.tasks.findIndex((t) => t.id === taskId);
     if (idx < 0) return null;
     const [removed] = this.tasks.splice(idx, 1);
@@ -116,8 +124,49 @@ export class TaskQueue {
     return removed;
   }
 
+  cancelChatTasks(chatTarget, { senderId = '', isOwner = false } = {}) {
+    const target = String(chatTarget ?? '').trim();
+    const uid = String(senderId ?? '').trim();
+    if (!target) return { running: [], pending: [], deniedOtherSender: false };
+
+    const running = [];
+    const pending = [];
+    const kept = [];
+    let deniedOtherSender = false;
+
+    for (const t of this.tasks) {
+      if (t.chatTarget !== target) {
+        kept.push(t);
+        continue;
+      }
+      const canCancel = t.chatKind !== 'group' || isOwner || !uid || !t.senderId || t.senderId === uid;
+      if (!canCancel) {
+        deniedOtherSender = true;
+        kept.push(t);
+        continue;
+      }
+      const ctrl = this.#controllers.get(t.id);
+      this.#controllers.delete(t.id);
+      if (ctrl) {
+        try { ctrl.abort(); } catch { /* ignore */ }
+      }
+      if (t.status === 'running') running.push(t);
+      else pending.push(t);
+    }
+
+    if (running.length > 0 || pending.length > 0) {
+      this.tasks = kept;
+      this.#save();
+    }
+    return { running, pending, deniedOtherSender };
+  }
+
   clearAll() {
     const dropped = [...this.tasks];
+    for (const ctrl of this.#controllers.values()) {
+      try { ctrl.abort(); } catch { /* ignore */ }
+    }
+    this.#controllers.clear();
     this.tasks = [];
     this.#save();
     return dropped;

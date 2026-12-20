@@ -936,6 +936,131 @@ export function parseTranscriptEntries(parsed, fallbackText = '') {
   return entries;
 }
 
+function cleanToolDisplayName(rawName, knownSecrets = []) {
+  const s = scrubSecrets(String(rawName ?? '').trim(), knownSecrets)
+    .replace(/[\r\n`]/g, ' ')
+    .trim();
+  if (!s) return '';
+  const firstToken = s.split(/\s+/)[0];
+  return firstToken.slice(0, 28);
+}
+
+/**
+ * 在大模型尚未产出最终回复正文前，从会话最新轮次的原始消息块中提取工具调用步数与思考状态，
+ * 用于在长耗时编码/检索任务中实时刷新企业微信流式气泡，避免界面长时间静止。
+ */
+export function inspectLiveTurnProgress(
+  parsed,
+  { beforeCount = 0, userPrompt = '', elapsedSec = 0, knownSecrets = [] } = {},
+) {
+  const root = unwrapPayload(parsed);
+  let rows = [];
+  if (Array.isArray(root)) {
+    rows = root;
+  } else if (root && typeof root === 'object') {
+    for (const k of ['messages', 'turns', 'transcript', 'items', 'entries', 'history']) {
+      if (Array.isArray(root[k])) { rows = root[k]; break; }
+    }
+  }
+
+  const snippet = String(userPrompt ?? '').trim().slice(0, 48);
+  const floor = Math.max(0, Number(beforeCount || 0) - 2);
+  let userIdx = -1;
+  for (let i = rows.length - 1; i >= floor; i--) {
+    const m = rows[i];
+    if (!m || typeof m !== 'object') continue;
+    const rawRole = String(m.role ?? m.author ?? m.sender ?? m.type ?? '').toLowerCase();
+    const isUser = rawRole === 'user' || rawRole === 'human' || rawRole === 'owner' || typeof m.user === 'string';
+    if (!isUser) continue;
+    const txt = typeof m.user === 'string'
+      ? m.user
+      : flattenContentBlocks(m.content ?? m.text ?? m.body ?? m.message);
+    if (!snippet || txt.includes(snippet)) {
+      userIdx = i;
+      break;
+    }
+  }
+
+  const tailRows = userIdx >= 0 ? rows.slice(userIdx + 1) : rows.slice(Math.max(0, Number(beforeCount || 0)));
+  let toolCount = 0;
+  let toolResultOnlyCount = 0;
+  let latestTool = '';
+  let hasThinking = false;
+
+  const recordTool = (nameCandidate) => {
+    toolCount += 1;
+    const cleaned = cleanToolDisplayName(nameCandidate, knownSecrets);
+    if (cleaned) latestTool = cleaned;
+  };
+
+  for (const row of tailRows) {
+    if (!row || typeof row !== 'object') continue;
+    const roleOrType = String(row.role ?? row.type ?? row.kind ?? '').toLowerCase();
+    if (roleOrType === 'thinking' || roleOrType === 'reasoning' || row.thinking || row.reasoning) {
+      hasThinking = true;
+    }
+    if (
+      roleOrType === 'tool_use'
+      || roleOrType === 'tool_call'
+      || roleOrType === 'mcp_tool_call'
+      || roleOrType === 'function_call'
+      || roleOrType === 'command_execution'
+    ) {
+      recordTool(row.name ?? row.toolName ?? row.tool ?? row.function?.name ?? (roleOrType === 'command_execution' ? 'Bash' : ''));
+    } else if (roleOrType === 'tool' || roleOrType === 'tool_result') {
+      toolResultOnlyCount += 1;
+      const cleaned = cleanToolDisplayName(row.name ?? row.toolName ?? row.tool ?? '', knownSecrets);
+      if (cleaned) latestTool = cleaned;
+    }
+
+    if (Array.isArray(row.tool_calls)) {
+      for (const tc of row.tool_calls) {
+        recordTool(tc?.function?.name ?? tc?.name ?? tc?.type ?? '');
+      }
+    }
+    if (Array.isArray(row.toolCalls)) {
+      for (const tc of row.toolCalls) {
+        recordTool(tc?.function?.name ?? tc?.name ?? tc?.type ?? '');
+      }
+    }
+    if (Array.isArray(row.content)) {
+      for (const blk of row.content) {
+        if (!blk || typeof blk !== 'object') continue;
+        const kind = String(blk.type ?? blk.kind ?? '').toLowerCase();
+        if (kind === 'thinking' || kind === 'reasoning') {
+          hasThinking = true;
+        } else if (
+          kind === 'tool_use'
+          || kind === 'tool_call'
+          || kind === 'mcp_tool_call'
+          || kind === 'function_call'
+          || kind === 'command_execution'
+        ) {
+          recordTool(blk.name ?? blk.toolName ?? blk.tool ?? blk.function?.name ?? (kind === 'command_execution' ? 'Bash' : ''));
+        }
+      }
+    }
+  }
+
+  const effectiveTools = toolCount > 0 ? toolCount : toolResultOnlyCount;
+  const sec = Math.max(0, Math.round(Number(elapsedSec) || 0));
+  let statusText = '';
+  if (effectiveTools > 0) {
+    statusText = `⏳ 正在处理中…（已执行 ${effectiveTools} 步工具调用${latestTool ? ` · 当前 \`${latestTool}\`` : ''}${sec >= 4 ? ` · ${sec}s` : ''}）`;
+  } else if (hasThinking) {
+    statusText = `⏳ 正在思考分析中…${sec >= 4 ? `（${sec}s）` : ''}`;
+  } else if (sec >= 10) {
+    statusText = `⏳ 正在处理中…（已耗时 ${sec}s，发送 \`/stop\` 可随时中止）`;
+  }
+
+  return {
+    toolCount: effectiveTools,
+    latestTool,
+    hasThinking,
+    statusText,
+  };
+}
+
 export function parseTurnRunState(parsed) {
   const root = unwrapPayload(parsed);
   if (!root || typeof root !== 'object') return 'unknown';
@@ -1072,6 +1197,9 @@ export async function runBotTurn({
   timeoutSec = 900,
   waitSliceSec = 60,
   streamPollMs = 2200,
+  signal = null,
+  knownSecrets = [],
+  now = () => Date.now(),
   onStreamDelta = null,
   onHeartbeat = null,
   runCli = createOrcaCliExecutor(),
@@ -1178,22 +1306,68 @@ export async function runBotTurn({
 
   const maxSec = Math.max(10, Math.min(14_400, Number(timeoutSec) || 900));
   const sliceMax = Math.max(1, Math.min(600, Number(waitSliceSec) || 60));
+  const turnStartedAt = now();
   let spentSec = 0;
   let lastSnapshot = '';
+  let lastStatusSig = '';
+  let lastStatusPushAt = 0;
   let reading = false;
   let settled = false;
 
+  const steerAbortSession = async () => {
+    await runCli(
+      [
+        'agent', 'send', selector,
+        '[系统指令] 用户已在企业微信发送 /stop 中止当前任务，请立即停止后续工具调用并简短结束本轮。',
+        '--now', '--json',
+      ],
+      { timeoutMs: 4000 },
+    ).catch(() => {});
+  };
+
+  if (signal?.aborted) {
+    await steerAbortSession();
+    return {
+      ok: false,
+      aborted: true,
+      sessionId: selector,
+      requestId,
+      error: '已按指令中止任务',
+    };
+  }
+
   const pollProgress = async () => {
-    if (reading || settled || typeof onStreamDelta !== 'function') return;
+    if (reading || settled || signal?.aborted || typeof onStreamDelta !== 'function') return;
     reading = true;
     try {
       const r = await runCli(['agent', 'read', selector, '--limit', '25', '--json'], { timeoutMs: 8000 });
-      if (!r.ok || settled) return;
-      const entries = parseTranscriptEntries(parseLooseJson(r.stdout));
+      if (!r.ok || settled || signal?.aborted) return;
+      const parsedJson = parseLooseJson(r.stdout);
+      const entries = parseTranscriptEntries(parsedJson);
       const draft = pickTurnAssistantText(entries, { beforeEntries, userPrompt: rawQuestion });
-      if (draft && draft !== lastSnapshot && Math.abs(draft.length - lastSnapshot.length) >= 8) {
-        lastSnapshot = draft;
-        await Promise.resolve(onStreamDelta(draft)).catch(() => {});
+      if (draft) {
+        if (lastSnapshot === '' || (draft !== lastSnapshot && Math.abs(draft.length - lastSnapshot.length) >= 8)) {
+          lastSnapshot = draft;
+          await Promise.resolve(onStreamDelta(draft)).catch(() => {});
+        }
+        return;
+      }
+
+      const nowMs = now();
+      const elapsedSec = Math.max(0, Math.round((nowMs - turnStartedAt) / 1000));
+      const prog = inspectLiveTurnProgress(parsedJson, {
+        beforeCount: beforeEntries.length,
+        userPrompt: rawQuestion,
+        elapsedSec,
+        knownSecrets,
+      });
+      if (!prog.statusText) return;
+      const sig = `${prog.toolCount}|${prog.latestTool}|${prog.hasThinking ? 1 : 0}`;
+      const stepChanged = sig !== '0||0' && sig !== lastStatusSig;
+      if (stepChanged || (nowMs - lastStatusPushAt) >= 6000) {
+        lastStatusSig = sig;
+        lastStatusPushAt = nowMs;
+        await Promise.resolve(onStreamDelta(prog.statusText)).catch(() => {});
       }
     } finally {
       reading = false;
@@ -1205,15 +1379,35 @@ export async function runBotTurn({
     : null;
   progressTimer?.unref?.();
 
+  const waitForAbortSignal = () => new Promise((resolve) => {
+    if (!signal) return;
+    if (signal.aborted) { resolve({ aborted: true }); return; }
+    const onAbort = () => resolve({ aborted: true });
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+
   let finished = false;
+  let aborted = false;
   let failReason = '';
   try {
     while (spentSec < maxSec) {
+      if (signal?.aborted) {
+        aborted = true;
+        break;
+      }
       const slice = Math.min(sliceMax, maxSec - spentSec);
-      const waitRes = await runCli(
+      const waitPromise = runCli(
         ['agent', 'wait', requestId, '--timeout', String(slice), '--json'],
         { timeoutMs: (slice + 15) * 1000 },
       );
+      const waitRes = signal
+        ? await Promise.race([waitPromise, waitForAbortSignal()])
+        : await waitPromise;
+      if (waitRes?.aborted || signal?.aborted) {
+        aborted = true;
+        break;
+      }
+
       spentSec += slice;
       try { onHeartbeat?.(); } catch { /* ignore */ }
 
@@ -1224,6 +1418,7 @@ export async function runBotTurn({
         break;
       }
       if (waitRes.code === 2 || state === 'timed_out' || /timed?_?out/i.test(`${waitRes.stdout}\n${waitRes.stderr}`)) {
+        if (!progressTimer) await pollProgress().catch(() => {});
         continue;
       }
       failReason = summarizeCliFailure(waitRes);
@@ -1232,6 +1427,17 @@ export async function runBotTurn({
   } finally {
     settled = true;
     if (progressTimer) clearInterval(progressTimer);
+  }
+
+  if (aborted) {
+    await steerAbortSession();
+    return {
+      ok: false,
+      aborted: true,
+      sessionId: selector,
+      requestId,
+      error: '已按指令中止任务',
+    };
   }
 
   if (!finished) {

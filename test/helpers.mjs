@@ -412,6 +412,7 @@ export class FakeWebSocket {
       frame.cmd === 'aibot_respond_msg'
       || frame.cmd === 'aibot_send_msg'
       || frame.cmd === 'aibot_respond_welcome_msg'
+      || frame.cmd === 'aibot_respond_update_msg'
       || frame.cmd === 'ping'
     ) {
       queueMicrotask(() => {

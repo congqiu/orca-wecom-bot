@@ -34,8 +34,9 @@ import {
 } from '../src/notify-server.mjs';
 import {
   NOTIFY_MCP_NAME, buildCleanChildEnv, computeAssistantWatermarks,
-  formatCallerEnvelope, isAppImageMainBinary, isAppImageRootPath,
-  locateOrcaCli, mountNotifyMcp, resolveFocusedTarget, shouldInjectCallerEnvelope,
+  formatCallerEnvelope, inspectLiveTurnProgress, isAppImageMainBinary,
+  isAppImageRootPath, locateOrcaCli, mountNotifyMcp, resolveFocusedTarget,
+  shouldInjectCallerEnvelope,
 } from '../src/orca-bridge.mjs';
 import crypto from 'node:crypto';
 import {
@@ -79,7 +80,7 @@ function check(cond, msg) {
 // 1. 基础脱敏、分片与日志环形缓冲
 // ===========================================================================
 
-console.log('\n[1/8] sanitize.mjs 脱敏与 Markdown 分片');
+console.log('\n[1/9] sanitize.mjs 脱敏与 Markdown 分片');
 
 await test('maskToken / scrubSecrets / parseUserList / chunkMarkdown 准确安全', () => {
   check(maskToken('bot_1234567890') === 'bot_…890', '长 token 掩码');
@@ -123,7 +124,7 @@ await test('maskToken / scrubSecrets / parseUserList / chunkMarkdown 准确安�
 // 2. 纯算法 ISO/IEC 18004 二维码编码器 & 扫码协议解析
 // ===========================================================================
 
-console.log('\n[2/8] qr-svg.mjs 纯算法二维码编码与扫码状态机');
+console.log('\n[2/9] qr-svg.mjs 纯算法二维码编码与扫码状态机');
 
 await test('Version 1 / 4 / 7 / 11 (EC-L & EC-M) 矩阵均通过 RS 零伴随式校验并无损还原字节流', () => {
   const samples = [
@@ -195,7 +196,7 @@ await test('扫码创建与轮询协议状态映射准确', async () => {
 // 3. 原生 WHATWG WebSocket 长连接客户端（wecom-ws.mjs）
 // ===========================================================================
 
-console.log('\n[3/8] wecom-ws.mjs 锁定 ALPN http/1.1 的 RFC 6455 长连接客户端');
+console.log('\n[3/9] wecom-ws.mjs 锁定 ALPN http/1.1 的 RFC 6455 长连接客户端');
 
 await test('RFC 6455 握手签名、7/16 位掩码帧编解码、半包拼接与默认 Http1WebSocket 绑定（防止 Undici h2 导致 1006）', () => {
   // RFC 6455 §4.2.2 官方标准测试向量
@@ -295,7 +296,7 @@ await test('aibot_subscribe 握手、二进制帧解码、ping/pong、20KB 流�
 // 4. 跨平台 Orca CLI 寻址与聚焦工作区识别（orca-bridge.mjs）
 // ===========================================================================
 
-console.log('\n[4/8] orca-bridge.mjs 跨平台寻址与聚焦 Bot 识别');
+console.log('\n[4/9] orca-bridge.mjs 跨平台寻址与聚焦 Bot 识别');
 
 await test('Linux AppImage 挂载路径识别、ELECTRON_RUN_AS_NODE 剥离与聚焦目标解析', async () => {
   check(isAppImageRootPath('/tmp/.mount_Orca12345'), '识别 AppImage 挂载根');
@@ -399,7 +400,7 @@ await test('Linux AppImage 挂载路径识别、ELECTRON_RUN_AS_NODE 剥离与�
 // 5. 全链路 Worker：扫码即连、通道级胶囊白名单、多轮会话、/once、/ps、异步子 Worker 自动续推
 // ===========================================================================
 
-console.log('\n[5/8] worker.mjs 全链路端到端流程与异步子 Worker 自动续推');
+console.log('\n[5/9] worker.mjs 全链路端到端流程与异步子 Worker 自动续推');
 
 await test('零表单扫码即连 + 通道级胶囊白名单隔离 + 持久多轮/流式气泡/多人隔离 + /once + /ps + 子 Worker 第二轮自动续推', async () => {
   FakeWebSocket.instances = [];
@@ -858,7 +859,7 @@ await test('零表单扫码即连 + 通道级胶囊白名单隔离 + 持久多�
 // 6. 本地主动通知回环服务、0600 权限与 stdio MCP SSRF 防护
 // ===========================================================================
 
-console.log('\n[6/8] notify-server.mjs & mcp/notify-mcp.mjs 主动推送与安全防护');
+console.log('\n[6/9] notify-server.mjs & mcp/notify-mcp.mjs 主动推送与安全防护');
 
 await test('127.0.0.1 回环鉴权、0600 runtime.json、stdio JSON-RPC 协议闭环与非回环 SSRF 拦截', async () => {
   const validLocal = makeEndpoint('http', '127.0.0.1:51234');
@@ -980,7 +981,7 @@ await test('127.0.0.1 回环鉴权、0600 runtime.json、stdio JSON-RPC 协议�
 // 7. Orca 社区收录规范、Manifest v2 与 ui/panel.html 编码及 RPC 一致性审计
 // ===========================================================================
 
-console.log('\n[7/8] orca-plugin.json 社区发布规范与 ui/panel.html 安全审计');
+console.log('\n[7/9] orca-plugin.json 社区发布规范与 ui/panel.html 安全审计');
 
 await test('清单符合 Orca Manifest v2 规范、无保留 orca- ID 前缀、icon 属于官方内置枚举、面板带 UTF-8 BOM 且 RPC 100% 闭环', () => {
   const ALLOWED_ORCA_PANEL_ICONS = new Set([
@@ -1057,7 +1058,7 @@ await test('清单符合 Orca Manifest v2 规范、无保留 orca- ID 前缀、i
 // 8. 多模态图片/文件/图文混排 AES-256-CBC 本地解密落盘与三步分片上传回传
 // ===========================================================================
 
-console.log('\n[8/8] wecom-media.mjs 多模态 AES-256-CBC 解密落盘与三步分片上传回传');
+console.log('\n[8/9] wecom-media.mjs 多模态 AES-256-CBC 解密落盘与三步分片上传回传');
 
 await test('AES-256-CBC + 32 字节 PKCS#7 全填充长度 (1..32)、43 位无补位 aeskey、RFC 5987 中文文件名、魔数嗅探与敏感路径拦截', async () => {
   const rawKey = crypto.randomBytes(32);
@@ -1515,6 +1516,422 @@ await test('端到端：入站加密 image / file / mixed / 语音 / 引用附�
     clock += 8 * 24 * 60 * 60 * 1000;
     const pruned = await pruneStaleInboxFiles({ inboxRoot, now: () => clock });
     check(pruned.removed >= 4, '超过 7 天的本地解密附件缓存自动清理完毕');
+  } finally {
+    await svc.stop();
+  }
+});
+
+
+// ===========================================================================
+// 9. 长任务工具进度反馈、/stop 实时中止、异地抢占熔断与模板卡片按钮交互回调
+// ===========================================================================
+
+console.log('\n[9/9] 工具进度心跳、/stop 中断控制、disconnected_event 熔断与 template_card_event 卡片交互');
+
+await test('inspectLiveTurnProgress 准确提取工具调用步数/思考态/耗时并严格擦除密钥', () => {
+  const secKey = 'sec_prog_9988';
+  const rawTranscript = {
+    state: 'working',
+    messages: [
+      { id: 'u1', role: 'user', content: '排查构建报错' },
+      {
+        id: 'a1',
+        role: 'assistant',
+        content: [
+          { type: 'thinking', thinking: '先读取编译配置' },
+          { type: 'tool_use', name: 'Read' },
+          { type: 'command_execution', name: `Bash ${secKey}` },
+        ],
+      },
+    ],
+  };
+
+  const prog = inspectLiveTurnProgress(rawTranscript, {
+    beforeCount: 0,
+    userPrompt: '排查构建报错',
+    elapsedSec: 16,
+    knownSecrets: [secKey],
+  });
+  assert.equal(prog.toolCount, 2);
+  assert.equal(prog.latestTool, 'Bash');
+  assert.equal(prog.hasThinking, true);
+  check(
+    prog.statusText.includes('已执行 2 步工具调用') && prog.statusText.includes('Bash') && prog.statusText.includes('16s') && !prog.statusText.includes(secKey),
+    '未出正文前生成脱敏的工具步数与耗时状态提示',
+  );
+
+  const thinkOnly = inspectLiveTurnProgress({
+    messages: [
+      { role: 'user', content: '分析架构' },
+      { role: 'assistant', content: [{ type: 'reasoning', text: 'deep thought' }] },
+    ],
+  }, { userPrompt: '分析架构', elapsedSec: 8 });
+  check(thinkOnly.statusText.includes('正在思考分析中') && thinkOnly.statusText.includes('8s'), '纯思考阶段展示思考耗时');
+
+  const elapsedOnly = inspectLiveTurnProgress({
+    messages: [{ role: 'user', content: '长耗时等待' }],
+  }, { userPrompt: '长耗时等待', elapsedSec: 14 });
+  check(elapsedOnly.statusText.includes('/stop'), '超 10 秒无工具块时提示已耗时秒数与 /stop 中止方式');
+});
+
+await test('端到端：长任务工具进度流式刷新 → /stop 中断执行中与排队任务（含群聊防他人误停）+ /help + 异地抢占熔断接管 + 卡片按钮回调闭环', async () => {
+  FakeWebSocket.instances = [];
+  FakeWebSocket.autoAuthReject = false;
+
+  let clock = Date.now();
+  const host = createFakeOrcaHost({
+    initialWorkspace: { displayName: 'coordinator-hub', branch: '' },
+  });
+
+  const sessionsDb = new Map([
+    ['sess_home', { state: 'done', messages: [{ id: 'm0', role: 'assistant', content: 'Ready' }] }],
+  ]);
+  const steerCalls = [];
+  let tabSeq = 0;
+  let reqSeq = 0;
+  let pendingWaitResolver = null;
+  let slowMode = false;
+
+  const fakeRunCli = async (args) => {
+    if (args[0] === 'bot' && args[1] === 'list') {
+      return { ok: true, code: 0, stdout: JSON.stringify({ bots: [{ id: 'b1', name: 'Coordinator', path: '/Users/demo/orca/coordinator-hub' }] }), stderr: '' };
+    }
+    if (args[0] === 'bot' && args[1] === 'chats') {
+      return {
+        ok: true,
+        code: 0,
+        stdout: JSON.stringify({
+          homeChatId: 'sess_home',
+          workspaceSelector: 'path:/Users/demo/orca/coordinator-hub',
+          chats: [{ id: 'sess_home', title: 'Home Chat', isHome: true }],
+        }),
+        stderr: '',
+      };
+    }
+    if (args[0] === 'agent' && args[1] === 'launch') {
+      const id = `sess_ev_${++tabSeq}`;
+      sessionsDb.set(id, { state: 'done', messages: [] });
+      return { ok: true, code: 0, stdout: JSON.stringify({ sessionId: id }), stderr: '' };
+    }
+    if (args[0] === 'agent' && args[1] === 'read') {
+      const bare = args[2].replace(/^orca_session_id:/, '');
+      const sess = sessionsDb.get(bare);
+      return { ok: true, code: 0, stdout: JSON.stringify({ state: sess.state, messages: sess.messages }), stderr: '' };
+    }
+    if (args[0] === 'agent' && args[1] === 'send') {
+      const bare = args[2].replace(/^orca_session_id:/, '');
+      const text = args[3];
+      if (args.includes('--now')) {
+        steerCalls.push({ session: bare, text });
+        return { ok: true, code: 0, stdout: JSON.stringify({ requestId: 'req_steer' }), stderr: '' };
+      }
+      const sess = sessionsDb.get(bare);
+      const rid = `rq_${++reqSeq}`;
+      sess.messages.push({ id: `u_${reqSeq}`, role: 'user', content: text });
+      if (slowMode) {
+        sess.state = 'working';
+        sess.messages.push({
+          id: `a_prog_${reqSeq}`,
+          role: 'assistant',
+          content: [
+            { type: 'thinking', thinking: 'reading repo' },
+            { type: 'tool_use', name: 'Grep' },
+          ],
+        });
+      } else {
+        sess.state = 'done';
+        sess.messages.push({ id: `a_${reqSeq}`, role: 'assistant', content: `完成处理：${text.split('\n')[0]}` });
+      }
+      return { ok: true, code: 0, stdout: JSON.stringify({ requestId: rid }), stderr: '' };
+    }
+    if (args[0] === 'agent' && args[1] === 'wait') {
+      if (slowMode) {
+        return new Promise((resolve) => { pendingWaitResolver = resolve; });
+      }
+      return { ok: true, code: 0, stdout: JSON.stringify({ status: 'done' }), stderr: '' };
+    }
+    return { ok: true, code: 0, stdout: '{}', stderr: '' };
+  };
+
+  const svc = new WeComBotService({
+    orca: host,
+    WebSocketImpl: FakeWebSocket,
+    now: () => clock,
+    runCli: fakeRunCli,
+    followUpIntervalMs: 0,
+    streamPollMs: 25,
+    streamPushGapMs: 0,
+  });
+  await svc.start();
+
+  try {
+    const created = await svc.dispatchPanelRpc('wecom-bot.channel.create', {
+      botName: 'Coordinator',
+      botId: 'aib_ev_1',
+      secret: 'sec_ev_1',
+      sessionMode: 'personal',
+      allowedUsers: 'alex, alice',
+    });
+    assert.equal(created.ok, true);
+    await svc.dispatchPanelRpc('wecom-bot.channel.setOwner', { id: created.id, userId: 'alex' });
+    await flushAsync();
+
+    let sock = FakeWebSocket.instances[0];
+
+    // 1) /help 按权限展示（本人私聊含 /ps 与 /send；普通成员不含 /ps 与 /send）
+    sock.emitServerFrame({
+      cmd: 'aibot_msg_callback',
+      headers: { req_id: 'cb_help_owner' },
+      body: { msgid: 'mh_1', chattype: 'single', from: { userid: 'alex' }, msgtype: 'text', text: { content: '/help' } },
+    });
+    sock.emitServerFrame({
+      cmd: 'aibot_msg_callback',
+      headers: { req_id: 'cb_help_alice' },
+      body: { msgid: 'mh_2', chattype: 'single', from: { userid: 'alice' }, msgtype: 'text', text: { content: '/help' } },
+    });
+    await flushAsync(40);
+    const ownerHelp = sock.sentFrames.find((f) => f.headers?.req_id === 'cb_help_owner')?.body?.stream?.content || '';
+    const aliceHelp = sock.sentFrames.find((f) => f.headers?.req_id === 'cb_help_alice')?.body?.stream?.content || '';
+    check(ownerHelp.includes('/stop') && ownerHelp.includes('/ps') && ownerHelp.includes('/send'), '本人私聊 /help 包含 /stop、/ps 与 /send');
+    check(aliceHelp.includes('/stop') && !aliceHelp.includes('/ps') && !aliceHelp.includes('/send'), '外部成员 /help 自动隐藏无权限的 /ps 与 /send');
+
+    // 2) 长任务工具进度实时刷新 + /stop 同时中止 running 任务与 pending 排队消息（含群聊防非发起人误停）
+    slowMode = true;
+    clock += 6000;
+    sock.emitServerFrame({
+      cmd: 'aibot_msg_callback',
+      headers: { req_id: 'cb_slow_grp_1' },
+      body: {
+        aibotid: 'aib_ev_1',
+        msgid: 'ms_1',
+        chattype: 'group',
+        chatid: 'wr_ops',
+        from: { userid: 'alex', name: 'Alex' },
+        msgtype: 'text',
+        text: { content: '全仓搜索死锁原因' },
+      },
+    });
+    sock.emitServerFrame({
+      cmd: 'aibot_msg_callback',
+      headers: { req_id: 'cb_slow_grp_queued' },
+      body: {
+        aibotid: 'aib_ev_1',
+        msgid: 'ms_2',
+        chattype: 'group',
+        chatid: 'wr_ops',
+        from: { userid: 'alex', name: 'Alex' },
+        msgtype: 'text',
+        text: { content: '排队中的第二条补充' },
+      },
+    });
+    clock += 8000;
+    await flushAsync(90);
+
+    check(
+      sock.sentFrames.some((f) => f.headers?.req_id === 'cb_slow_grp_1' && f.body?.stream?.finish === false && f.body?.stream?.content?.includes('已执行 1 步工具调用') && f.body?.stream?.content?.includes('Grep')),
+      '长任务无正文输出期间自动向企微流式刷新工具调用步数与当前工具名 Grep',
+    );
+
+    // 群里普通同事 alice 试图 /stop 创建者 alex 发起的任务 -> 拒绝误停
+    sock.emitServerFrame({
+      cmd: 'aibot_msg_callback',
+      headers: { req_id: 'cb_stop_alice_deny' },
+      body: {
+        aibotid: 'aib_ev_1',
+        msgid: 'ms_stop_deny',
+        chattype: 'group',
+        chatid: 'wr_ops',
+        from: { userid: 'alice', name: 'Alice' },
+        msgtype: 'text',
+        text: { content: '/stop' },
+      },
+    });
+    await flushAsync(40);
+    check(
+      sock.sentFrames.some((f) => f.headers?.req_id === 'cb_stop_alice_deny' && f.body?.stream?.content?.includes('仅任务发起人或创建者本人')),
+      '群聊中阻止其他普通成员误停创建者正在执行的任务',
+    );
+
+    // 发起人/创建者 alex 发送 /stop -> 立即中止 running 任务与排队消息、触发 --now 转向、收口两条流式气泡并静默后续续推
+    sock.emitServerFrame({
+      cmd: 'aibot_msg_callback',
+      headers: { req_id: 'cb_stop_alex_ok' },
+      body: {
+        aibotid: 'aib_ev_1',
+        msgid: 'ms_stop_ok',
+        chattype: 'group',
+        chatid: 'wr_ops',
+        from: { userid: 'alex', name: 'Alex' },
+        msgtype: 'text',
+        text: { content: '/stop' },
+      },
+    });
+    await flushAsync(70);
+    slowMode = false;
+    if (pendingWaitResolver) {
+      pendingWaitResolver({ ok: true, code: 0, stdout: JSON.stringify({ status: 'done' }), stderr: '' });
+      pendingWaitResolver = null;
+    }
+    await flushAsync(40);
+
+    check(steerCalls.length === 1 && steerCalls[0].text.includes('/stop'), '/stop 自动向活跃 Orca 会话发送 --now 中止指令');
+    check(
+      sock.sentFrames.some((f) => f.headers?.req_id === 'cb_slow_grp_1' && f.body?.stream?.finish === true && f.body?.stream?.content?.includes('已按指令中止')),
+      '正在执行的任务流式气泡立即以 finish:true 收口',
+    );
+    check(
+      sock.sentFrames.some((f) => f.headers?.req_id === 'cb_slow_grp_queued' && f.body?.stream?.finish === true && f.body?.stream?.content?.includes('已取消排队任务')),
+      '同会话排队中的消息流式气泡一并取消收口',
+    );
+    check(
+      sock.sentFrames.some((f) => f.headers?.req_id === 'cb_stop_alex_ok' && f.body?.stream?.content?.includes('1 个执行中任务') && f.body?.stream?.content?.includes('1 条排队消息')),
+      '/stop 准确汇总已中止的执行任务数与排队消息数',
+    );
+
+    // 验证被 /stop 中止的会话不会在后台残留产出后被 pollAsyncFollowUps 幽灵重推
+    const grpSess = sessionsDb.get('sess_ev_1');
+    grpSess.state = 'done';
+    grpSess.messages.push({ id: 'a_ghost', role: 'assistant', content: '不应被推送的残余输出' });
+    const pushBeforePoll = sock.sentFrames.filter((f) => f.cmd === 'aibot_send_msg').length;
+    await svc.pollAsyncFollowUps();
+    assert.equal(sock.sentFrames.filter((f) => f.cmd === 'aibot_send_msg').length, pushBeforePoll, '/stop 后解除本轮续推监听，杜绝残余回复幽灵推送');
+
+    // 3) template_card_event 交互卡片按钮点击 + 下拉选择提交 + aibot_respond_update_msg 原位更新 + Orca 会话闭环执行
+    const cardNotify = await svc.handleProactiveNotify({
+      bot_name: 'Coordinator',
+      chat_target: 'single:alex',
+      task_tag: 'PR-402',
+      card: {
+        card_type: 'button_interaction',
+        main_title: { title: 'PR #402 发现潜在空指针', desc: 'src/auth.ts:88' },
+        button_selection: {
+          question_key: 'fix_strategy',
+          title: '修复策略',
+          option_list: [
+            { id: 'guard_null', text: '补充空值守卫' },
+            { id: 'throw_err', text: '显式抛出异常' },
+          ],
+        },
+        button_list: [
+          { text: '立即修复', style: 1, key: 'apply_fix' },
+          { text: '暂不处理', style: 2, key: 'ignore' },
+        ],
+      },
+    });
+    assert.equal(cardNotify.ok, true);
+
+    const sentCardFrame = sock.sentFrames.find((f) => f.cmd === 'aibot_send_msg' && f.body?.msgtype === 'template_card');
+    const assignedTaskId = sentCardFrame?.body?.template_card?.task_id;
+    check(Boolean(assignedTaskId), '主动推送交互卡片缺省 task_id 时自动生成合法 task_id 并缓存卡片快照');
+
+    // 未授权成员点击卡片按钮 -> 严格拦截并记入待放行列表，不触发 Agent
+    sock.emitServerFrame({
+      cmd: 'aibot_event_callback',
+      headers: { req_id: 'ev_card_stranger' },
+      body: {
+        msgid: 'mev_stranger_1',
+        aibotid: 'aib_ev_1',
+        chattype: 'single',
+        from: { userid: 'stranger_user' },
+        msgtype: 'event',
+        event: {
+          eventtype: 'template_card_event',
+          template_card_event: {
+            card_type: 'button_interaction',
+            event_key: 'apply_fix',
+            task_id: assignedTaskId,
+          },
+        },
+      },
+    });
+    await flushAsync(40);
+    check(!sock.sentFrames.some((f) => f.headers?.req_id === 'ev_card_stranger'), '未放行成员点击卡片按钮被严格拦截');
+
+    // 创建者本人选择「补充空值守卫」并点击「立即修复」
+    sock.emitServerFrame({
+      cmd: 'aibot_event_callback',
+      headers: { req_id: 'ev_card_alex_1' },
+      body: {
+        msgid: 'mev_alex_1',
+        aibotid: 'aib_ev_1',
+        chattype: 'single',
+        from: { userid: 'alex' },
+        msgtype: 'event',
+        event: {
+          eventtype: 'template_card_event',
+          template_card_event: {
+            card_type: 'button_interaction',
+            event_key: 'apply_fix',
+            task_id: assignedTaskId,
+            selected_items: {
+              selected_item: [
+                { question_key: 'fix_strategy', option_ids: { option_id: ['guard_null'] } },
+              ],
+            },
+          },
+        },
+      },
+    });
+    await flushAsync(90);
+
+    const updateCardFrame = sock.sentFrames.find(
+      (f) => f.cmd === 'aibot_respond_update_msg' && f.headers?.req_id === 'ev_card_alex_1',
+    );
+    check(Boolean(updateCardFrame), '收到 template_card_event 后立即回发 aibot_respond_update_msg 原位更新卡片');
+    assert.equal(updateCardFrame.body.response_type, 'update_template_card');
+    assert.equal(updateCardFrame.body.template_card.button_list[0].text, '✓ 立即修复', '被点击按钮原位更新为已确认状态');
+    assert.equal(updateCardFrame.body.template_card.button_selection.disable, true, '卡片下拉框原位锁定防重复提交');
+    assert.equal(updateCardFrame.body.template_card.button_selection.selected_id, 'guard_null');
+
+    const homeUserMsgs = sessionsDb.get('sess_home').messages.filter((m) => m.role === 'user').map((m) => m.content);
+    const cardDispatchedPrompt = homeUserMsgs[homeUserMsgs.length - 1];
+    check(
+      cardDispatchedPrompt.includes('[企业微信模板卡片交互回调]')
+      && cardDispatchedPrompt.includes('PR #402 发现潜在空指针（标签: PR-402）')
+      && cardDispatchedPrompt.includes('立即修复')
+      && cardDispatchedPrompt.includes('修复策略: 补充空值守卫'),
+      '卡片标题、任务标签、按钮文案与下拉选项一并结构化送入 Orca Bot 会话执行',
+    );
+    check(
+      sock.sentFrames.some((f) => f.cmd === 'aibot_send_msg' && f.body?.chatid === 'alex' && f.body?.markdown?.content?.includes('完成处理：')),
+      'Orca Bot 执行完卡片按钮动作后主动将结果推回企微会话',
+    );
+
+    // 4) disconnected_event 异地重复连接熔断（零重连风暴）+ 一键「重新接管连接」恢复
+    const wsCountBeforeConflict = FakeWebSocket.instances.length;
+    sock.emitServerFrame({
+      cmd: 'aibot_event_callback',
+      headers: { req_id: 'ev_disc_1' },
+      body: {
+        msgid: 'mev_disc_1',
+        aibotid: 'aib_ev_1',
+        msgtype: 'event',
+        event: { eventtype: 'disconnected_event' },
+      },
+    });
+    sock.close(1000, 'kicked_by_new_connection');
+    await flushAsync(80);
+
+    assert.equal(FakeWebSocket.instances.length, wsCountBeforeConflict, '收到 disconnected_event 后严禁自动重连互踢');
+    const conflictSnap = await svc.dispatchPanelRpc('wecom-bot.snapshot', {});
+    assert.equal(conflictSnap.channels[0].state, GATEWAY_STATE.CONFLICT);
+    assert.equal(conflictSnap.channels[0].stateLabel, '异地抢占已暂停');
+    check(
+      host._state.hostCalls.some((c) => c.method === 'statusBar.update' && c.payload?.text === 'WeCom 连接冲突' && c.payload?.tone === 'warning'),
+      '底部状态栏同步告警“WeCom 连接冲突”',
+    );
+    check(
+      host._state.hostCalls.some((c) => c.method === 'notifications.show' && c.payload?.title?.includes('连接被其他设备接管')),
+      '触发桌面系统通知提示连接被其他设备接管',
+    );
+
+    // 用户在面板点击「重新接管连接」-> 正常重连恢复 ONLINE
+    const retake = await svc.dispatchPanelRpc('wecom-bot.channel.connect', { id: created.id });
+    assert.equal(retake.ok, true);
+    await flushAsync(40);
+    assert.equal(FakeWebSocket.instances.length, wsCountBeforeConflict + 1, '手动点击重新接管连接后正常发起新连接');
+    const recoveredSnap = await svc.dispatchPanelRpc('wecom-bot.snapshot', {});
+    assert.equal(recoveredSnap.channels[0].state, GATEWAY_STATE.ONLINE, '重新接管后恢复在线状态');
   } finally {
     await svc.stop();
   }
