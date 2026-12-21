@@ -26,6 +26,10 @@
         "title": "WeCom Bot: 打开配置面板"
       },
       {
+        "id": "wecom-bot.verifyCli",
+        "title": "WeCom Bot: 检测本机 CLI"
+      },
+      {
         "id": "wecom-bot.reconnect",
         "title": "WeCom Bot: 重连所有机器人"
       },

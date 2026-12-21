@@ -507,8 +507,6 @@
 <div class="topbar">
   <span class="brand">WeCom Bot</span>
   <span id="globalPill" class="badge">加载中…</span>
-  <span class="spacer"></span>
-  <button type="button" id="btnReload" class="sm">刷新</button>
 </div>
 
 <!-- 聚焦 Bot 状态条 -->
@@ -1443,18 +1441,17 @@
     // 操作栏
     var testBusy = ui.testBusyId === c.id;
     html += '<div class="toolbar">';
-    if (c.state === 'online' || c.state === 'connecting' || c.state === 'reconnecting') {
-      html += '<button type="button" data-ch-act="disconnect" data-id="' + esc(c.id) + '">断开</button>';
-    } else {
-      html += '<button type="button" data-ch-act="connect" data-id="' + esc(c.id) + '">' + (c.state === 'conflict' ? '重新接管连接' : '连接') + '</button>';
-    }
     html += '<button type="button" data-ch-act="toggle-settings" data-id="' + esc(c.id) + '">' + (isSettingsOpen ? '收起设置' : '机器人设置') + '</button>';
     if (c.state === 'online') {
       html += '<button type="button" data-ch-act="send-test" data-id="' + esc(c.id) + '"' + (testBusy ? ' disabled' : '') + ' title="向默认推送目标或最近活跃会话发送一条测试消息">' + (testBusy ? '发送中…' : '发测试') + '</button>';
     }
-    html += '<button type="button" data-ch-act="verify" data-id="' + esc(c.id) + '">检测 CLI</button>';
     if (taskTotal > 0) {
       html += '<button type="button" data-ch-act="clear-queue" data-id="' + esc(c.id) + '">清空队列 (' + esc(taskTotal) + ')</button>';
+    }
+    if (c.state === 'online' || c.state === 'connecting' || c.state === 'reconnecting') {
+      html += '<button type="button" data-ch-act="disconnect" data-id="' + esc(c.id) + '">断开</button>';
+    } else {
+      html += '<button type="button" class="primary" data-ch-act="connect" data-id="' + esc(c.id) + '">' + (c.state === 'conflict' ? '重新接管连接' : '连接') + '</button>';
     }
     html += '<button type="button" class="danger" data-ch-act="remove" data-id="' + esc(c.id) + '">删除</button>';
     html += '</div>';
@@ -1597,14 +1594,6 @@
     }
     if (action === 'send-test') {
       sendTestToChannel(id, '');
-      return;
-    }
-    if (action === 'verify') {
-      notifyToast('正在检测本机 Orca Bot 直连…');
-      callRpc('wecom-bot.channel.verify', { id: id }).then(function (r) {
-        notifyToast((r && r.message) || '检测完成');
-        refreshAll();
-      });
       return;
     }
     if (action === 'clear-queue') {
@@ -1788,16 +1777,6 @@
   });
   $('btnManualCreate').addEventListener('click', createManualChannel);
 
-  $('btnReload').addEventListener('click', function () {
-    $('btnReload').disabled = true;
-    callRpc('wecom-bot.runtime.reloadGateway').then(function (r) {
-      if (r && r.reconnected) notifyToast('已重连 ' + r.reconnected + ' 个企微机器人');
-    }).catch(function () {}).then(function () {
-      $('btnReload').disabled = false;
-      refreshAll();
-    });
-  });
-
   function fetchAndRenderLogs() {
     return callRpc('wecom-bot.logs').then(function (r) {
       renderLogs((r && r.logs) || []);
@@ -1834,7 +1813,10 @@
   if (!isPreview) {
     setInterval(checkSidebarFocus, 2000);
     document.addEventListener('visibilitychange', function () {
-      if (!document.hidden) checkSidebarFocus();
+      if (!document.hidden && !isUserEditingControl()) {
+        ui.lastWsHintSig = null;
+        refreshAll();
+      }
     });
   }
 

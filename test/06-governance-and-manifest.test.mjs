@@ -78,6 +78,17 @@ describe('Manifest v2 规范、工程化配置、并发竞态与资源治理回�
     assert.ok(!panelText.includes('ORCA_WEBHOOK_URL'));
     assert.ok(panelText.includes('makeWsHintSig'), '[P2-1.1] 面板侧边栏聚焦指纹对比缓存已启用');
     assert.ok(panelText.includes('data-fold-key'), '[P2-2.3] 卡片 <details> 展开态与滚动条保留已启用');
+    assert.ok(!panelText.includes('id="btnReload"'), '顶栏不再保留与全局重连命令重复的刷新按钮');
+    assert.ok(!panelText.includes('data-ch-act="verify"'), '检测 CLI 已收归全局插件命令，不再常驻每张卡片');
+
+    const idxSettingsBtn = panelText.indexOf('data-ch-act="toggle-settings"');
+    const idxDisconnectBtn = panelText.indexOf('data-ch-act="disconnect"');
+    const idxRemoveBtn = panelText.indexOf('data-ch-act="remove"');
+    assert.ok(
+      idxSettingsBtn > 0 && idxDisconnectBtn > idxSettingsBtn && idxRemoveBtn > idxDisconnectBtn,
+      '卡片操作栏顺序应为「机器人设置 / 发测试」在前、「断开」紧邻「删除」之前',
+    );
+    assert.ok(manifestCmdIds.includes('wecom-bot.verifyCli'), '全局插件命令清单包含 wecom-bot.verifyCli');
 
     const rpcCallsInHtml = [...panelText.matchAll(/callRpc\(\s*['"]([^'"]+)['"]/g)].map((m) => m[1]);
     assert.ok(rpcCallsInHtml.length >= 12);
@@ -102,6 +113,7 @@ describe('Manifest v2 规范、工程化配置、并发竞态与资源治理回�
       'wecom-bot.channel.verify',
       'wecom-bot.channel.clearQueue',
       'wecom-bot.channel.mountMcp',
+      'wecom-bot.runtime.verifyCli',
       'wecom-bot.runtime.reloadGateway',
     ]);
     for (const rpcName of rpcCallsInHtml) {
@@ -1194,6 +1206,9 @@ describe('Manifest v2 规范、工程化配置、并发竞态与资源治理回�
       });
       assert.equal(created.ok, true);
       await flushAsync(40);
+      const cliCheckRes = await svc.verifyGlobalCli();
+      assert.equal(cliCheckRes.ok, true, 'verifyGlobalCli 全局校验本机 CLI 与已绑定 Bot');
+      assert.equal(cliCheckRes.checkedChannels, 1);
       let sock = FakeWebSocket.instances[FakeWebSocket.instances.length - 1];
 
       // [#3] 单张图片在 ahead === 0 时，合并窗口结束后必须从「正在下载解密…」推进到「已收到，正在处理…」再返回最终答复

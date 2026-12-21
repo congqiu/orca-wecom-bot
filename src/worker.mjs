@@ -2725,6 +2725,51 @@ export class WeComBotService {
     return { ok: res.ok, message: text, chatCount: res.chatCount ?? 0 };
   }
 
+  async verifyGlobalCli() {
+    const cliOpt = this.runCli ? { runCli: this.runCli } : {};
+    const list = await listOrcaBots(cliOpt);
+    if (!list.ok) {
+      const msg = list.error || '未找到本机 orca / orca-ide CLI，请确认 Orca 正在运行';
+      this.logger.warn(`[CLI 检测] ${msg}`);
+      return { ok: false, botCount: 0, checkedChannels: 0, missingBots: [], message: msg };
+    }
+
+    const knownLower = new Set(list.bots.map((b) => String(b?.name || '').toLowerCase()).filter(Boolean));
+    const boundBots = [...new Set(
+      [...this.channels.values()].map((c) => String(c?.config?.botName || '').trim()).filter(Boolean),
+    )];
+    const missingBots = [];
+    for (const botName of boundBots) {
+      if (knownLower.has(botName.toLowerCase())) continue;
+      const probe = await checkOrcaBotHealth({ botName, ...cliOpt });
+      if (!probe.ok) missingBots.push(botName);
+    }
+
+    if (missingBots.length > 0) {
+      const msg = `本机 CLI 可用（识别到 ${list.bots.length} 个 Bot），但未找到已绑定的 Bot：${missingBots.join('、')}`;
+      this.logger.warn(`[CLI 检测] ${msg}`);
+      return {
+        ok: false,
+        botCount: list.bots.length,
+        checkedChannels: this.channels.size,
+        missingBots,
+        message: msg,
+      };
+    }
+
+    const msg = this.channels.size > 0
+      ? `本机 Orca CLI 直连正常（已识别 ${list.bots.length} 个 Bot，已绑定的 ${this.channels.size} 个机器人全部就绪）`
+      : `本机 Orca CLI 直连正常（已识别 ${list.bots.length} 个 Bot）`;
+    this.logger.info(`[CLI 检测] ${msg}`);
+    return {
+      ok: true,
+      botCount: list.bots.length,
+      checkedChannels: this.channels.size,
+      missingBots: [],
+      message: msg,
+    };
+  }
+
   async clearChannelQueue(channelId) {
     const ch = this.channels.get(channelId);
     if (!ch) return { ok: false, error: '通道不存在' };
@@ -2844,6 +2889,8 @@ export class WeComBotService {
         return clonePlain(await this.clearChannelQueue(input?.id));
       case 'wecom-bot.channel.mountMcp':
         return clonePlain(await this.mountChannelNotifyMcp(input?.id));
+      case 'wecom-bot.runtime.verifyCli':
+        return clonePlain(await this.verifyGlobalCli());
       case 'wecom-bot.runtime.reloadGateway': {
         const settings = await this.reloadRuntimeSettings('重连企业微信网关', { skipGatewayRebind: true });
         let count = 0;
@@ -2931,6 +2978,7 @@ export default async function activate(orca) {
     'wecom-bot.channel.verify',
     'wecom-bot.channel.clearQueue',
     'wecom-bot.channel.mountMcp',
+    'wecom-bot.runtime.verifyCli',
     'wecom-bot.runtime.reloadGateway',
   ];
 
@@ -2940,13 +2988,15 @@ export default async function activate(orca) {
 
   try {
     orca.commands.register('wecom-bot.openPanel', async () => service.openSidebarPanel());
+    orca.commands.register('wecom-bot.verifyCli', async () => {
+      const res = await service.verifyGlobalCli();
+      service.notifyHost(res.ok ? 'CLI 检测通过' : 'CLI 检测未通过', res.message);
+      return res.message;
+    });
     orca.commands.register('wecom-bot.reconnect', async () => {
-      const ids = [...service.channels.keys()];
-      for (const id of ids) {
-        service.disconnectChannel(id);
-        await service.connectChannel(id).catch(() => {});
-      }
-      const msg = ids.length > 0 ? `已触发重连 ${ids.length} 个企业微信机器人` : '当前尚未绑定任何企业微信机器人';
+      const res = await service.dispatchPanelRpc('wecom-bot.runtime.reloadGateway');
+      const count = Number(res?.reconnected || 0);
+      const msg = count > 0 ? `已触发重连 ${count} 个企业微信机器人` : '当前尚未绑定任何企业微信机器人';
       service.notifyHost('重连企业微信', msg);
       return msg;
     });
