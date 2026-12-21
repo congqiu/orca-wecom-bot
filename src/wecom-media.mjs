@@ -373,7 +373,7 @@ async function assertSafeDownloadDestination(urlStr, {
   }
 }
 
-async function readResponseWithCap(res, maxBytes) {
+async function readResponseWithCap(res, maxBytes, signal = null) {
   const lenHeader = Number(res?.headers?.get?.('content-length') ?? 0);
   if (Number.isFinite(lenHeader) && lenHeader > maxBytes) {
     throw new Error(`媒体文件超过大小上限（${formatByteSize(lenHeader)} > ${formatByteSize(maxBytes)}）`);
@@ -381,18 +381,37 @@ async function readResponseWithCap(res, maxBytes) {
 
   if (res?.body && typeof res.body.getReader === 'function') {
     const reader = res.body.getReader();
+    const onAbort = () => {
+      try { reader.cancel(); } catch { /* ignore */ }
+    };
+    if (signal?.aborted) onAbort();
+    else if (signal && typeof signal.addEventListener === 'function') {
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
     const chunks = [];
     let total = 0;
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      const buf = Buffer.from(value);
-      total += buf.length;
-      if (total > maxBytes) {
-        try { await reader.cancel(); } catch { /* ignore */ }
-        throw new Error(`媒体文件超过大小上限（>${formatByteSize(maxBytes)}）`);
+    try {
+      while (true) {
+        if (signal?.aborted) {
+          const e = new Error('入站附件下载已取消');
+          e.code = 'ABORT_ERR';
+          e.aborted = true;
+          throw e;
+        }
+        const { done, value } = await reader.read();
+        if (done) break;
+        const buf = Buffer.from(value);
+        total += buf.length;
+        if (total > maxBytes) {
+          try { await reader.cancel(); } catch { /* ignore */ }
+          throw new Error(`媒体文件超过大小上限（>${formatByteSize(maxBytes)}）`);
+        }
+        chunks.push(buf);
       }
-      chunks.push(buf);
+    } finally {
+      if (signal && typeof signal.removeEventListener === 'function') {
+        signal.removeEventListener('abort', onAbort);
+      }
     }
     return Buffer.concat(chunks, total);
   }
@@ -434,10 +453,28 @@ export async function downloadAndStageWeComMedia({
   allowPrivateNetwork = false,
   maxBytes = WECOM_INBOUND_MAX_BYTES,
   timeoutMs = 30_000,
+  signal = null,
   now = () => Date.now(),
 } = {}) {
+  const makeCancelledError = () => {
+    const e = new Error('入站附件下载已取消');
+    e.code = 'ABORT_ERR';
+    e.aborted = true;
+    return e;
+  };
+  if (signal?.aborted) {
+    throw makeCancelledError();
+  }
   const hasCustomFetch = typeof fetchImpl === 'function';
   const ctrl = new AbortController();
+  let externalAborted = false;
+  const onExternalAbort = () => {
+    externalAborted = true;
+    try { ctrl.abort(); } catch { /* ignore */ }
+  };
+  if (signal && typeof signal.addEventListener === 'function') {
+    signal.addEventListener('abort', onExternalAbort, { once: true });
+  }
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
   timer?.unref?.();
 
@@ -476,7 +513,7 @@ export async function downloadAndStageWeComMedia({
           throw new Error(`下载企业微信媒体失败 (HTTP ${res?.status ?? 'unknown'})`);
         }
         disposition = String(res.headers?.get?.('content-disposition') ?? '');
-        rawBuffer = await readResponseWithCap(res, maxBytes);
+        rawBuffer = await readResponseWithCap(res, maxBytes, ctrl.signal);
         break;
       }
     } else {
@@ -500,6 +537,9 @@ export async function downloadAndStageWeComMedia({
       rawBuffer = res.buffer;
     }
   } catch (err) {
+    if (externalAborted || signal?.aborted || err?.aborted) {
+      throw makeCancelledError();
+    }
     const msg = err instanceof Error ? err.message : String(err);
     if (/重定向次数超过上限/.test(msg)) {
       throw new Error(`媒体下载重定向次数超过上限 (${MAX_MEDIA_REDIRECTS})`);
@@ -510,6 +550,13 @@ export async function downloadAndStageWeComMedia({
     throw err;
   } finally {
     clearTimeout(timer);
+    if (signal && typeof signal.removeEventListener === 'function') {
+      signal.removeEventListener('abort', onExternalAbort);
+    }
+  }
+
+  if (externalAborted || signal?.aborted) {
+    throw makeCancelledError();
   }
 
   const plainBuffer = String(aesKey ?? '').trim()
@@ -649,6 +696,9 @@ export async function resolveInboundMessageContent(body, stageOpts = {}) {
       ];
       return { ok: true, supported: true, msgType, promptText: lines.join('\n'), attachments: [staged] };
     } catch (err) {
+      if (err?.aborted || stageOpts?.signal?.aborted) {
+        return { ok: false, aborted: true, supported: true, msgType };
+      }
       return { ok: false, supported: true, msgType, userError: `图片下载或解密失败：${describeError(err)}` };
     }
   }
@@ -675,6 +725,9 @@ export async function resolveInboundMessageContent(body, stageOpts = {}) {
       ];
       return { ok: true, supported: true, msgType, promptText: lines.join('\n'), attachments: [staged] };
     } catch (err) {
+      if (err?.aborted || stageOpts?.signal?.aborted) {
+        return { ok: false, aborted: true, supported: true, msgType };
+      }
       return { ok: false, supported: true, msgType, userError: `文件下载或解密失败：${describeError(err)}` };
     }
   }
@@ -711,6 +764,9 @@ export async function resolveInboundMessageContent(body, stageOpts = {}) {
           const tag = subType === 'image' ? `附图 #${mediaIdx}` : `附文件 #${mediaIdx}`;
           segments.push(`[${tag}: \`${staged.savedPath}\` (${staged.filename} · ${staged.sizeText})]`);
         } catch (err) {
+          if (err?.aborted || stageOpts?.signal?.aborted) {
+            return { ok: false, aborted: true, supported: true, msgType };
+          }
           return {
             ok: false,
             supported: true,

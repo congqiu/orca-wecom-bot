@@ -41,6 +41,9 @@ export const PERSIST_DEBOUNCE_MS = 500;
 export const PERSIST_WARN_COOLDOWN_MS = 60 * 1000;
 export const SESSION_IDLE_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 export const MAX_SESSION_SLOTS = 200;
+export const INBOUND_TEXT_COALESCE_MS = 650;
+export const INBOUND_MEDIA_COALESCE_MS = 1200;
+export const INBOUND_PAIR_SETTLE_MS = 160;
 
 export const RUNTIME_DEFAULTS = Object.freeze({
   gatewayUrl: '',
@@ -647,8 +650,139 @@ export function buildChannelSnapshotView(ch) {
     state: gw.state,
     stateLabel: gw.stateLabel,
     detail: gw.detail,
-    pendingTasks: ch.queue.pendingCount,
+    pendingTasks: ch.queue.pendingCount + (
+      typeof ch.coalescer?.pendingCount === 'number'
+        ? ch.coalescer.pendingCount
+        : (ch.coalesceBuffers instanceof Map ? ch.coalesceBuffers.size : 0)
+    ),
     runningTasks: ch.queue.activeCount,
     lastActiveText: gw.lastActiveAt ? formatTimeHMS(gw.lastActiveAt) : '—',
+  };
+}
+
+const STANDALONE_MEDIA_PROMPT_TAIL_RE = /\n请直接读取并(?:查看该本地图片|分析该本地)文件后回应用户[^\n]*$/;
+
+/**
+ * 将同一发送者在突发窗口内连续到达的多条企微消息（例如「转发图片/文件 + 附带给朋友留言」被企微拆成两条独立回调）
+ * 合并为单轮连贯提示词：
+ *   - 无论网关先推图片还是先推留言文字，始终将本地附件路径块置顶、用户提问紧随其后，消除先答空问题再单独读图的割裂轮次；
+ *   - 自动选定最末尾回调作为主回复流式气泡，并返回需原位收口的早期已开启流式气泡列表（`supersededStreams`）。
+ */
+export function mergeCoalescedInboundItems(items = []) {
+  const valid = Array.isArray(items) ? items.filter(Boolean) : [];
+  if (valid.length === 0) {
+    return {
+      text: '',
+      msgId: '',
+      callbackReqId: '',
+      streamId: '',
+      primaryReceiptSent: false,
+      quoted: null,
+      senderId: '',
+      senderName: '',
+      supersededStreams: [],
+      coalescedCount: 0,
+    };
+  }
+
+  if (valid.length === 1) {
+    const only = valid[0];
+    return {
+      text: String(only.rawText ?? '').trim(),
+      msgId: String(only.msgId ?? ''),
+      callbackReqId: String(only.callbackReqId ?? ''),
+      streamId: String(only.streamId ?? ''),
+      primaryReceiptSent: Boolean(only.receiptSent),
+      quoted: only.quoted || null,
+      senderId: String(only.senderId ?? ''),
+      senderName: String(only.senderName ?? ''),
+      supersededStreams: [],
+      coalescedCount: 1,
+    };
+  }
+
+  let primaryIdx = -1;
+  for (let i = valid.length - 1; i >= 0; i--) {
+    if (valid[i].callbackReqId && valid[i].streamId) {
+      primaryIdx = i;
+      break;
+    }
+  }
+  if (primaryIdx < 0) {
+    for (let i = valid.length - 1; i >= 0; i--) {
+      if (valid[i].callbackReqId) {
+        primaryIdx = i;
+        break;
+      }
+    }
+  }
+  if (primaryIdx < 0) primaryIdx = valid.length - 1;
+
+  const primary = valid[primaryIdx];
+  const supersededStreams = [];
+  for (let i = 0; i < valid.length; i++) {
+    if (i === primaryIdx) continue;
+    const it = valid[i];
+    if (it.callbackReqId && it.streamId) {
+      supersededStreams.push({
+        callbackReqId: String(it.callbackReqId),
+        streamId: String(it.streamId),
+      });
+    }
+  }
+
+  const pureMediaBlocks = [];
+  const textBlocks = [];
+  for (const it of valid) {
+    const raw = String(it.rawText ?? '').trim();
+    if (!raw) continue;
+    if (it.msgType === 'image' || it.msgType === 'file') {
+      pureMediaBlocks.push(raw.replace(STANDALONE_MEDIA_PROMPT_TAIL_RE, '').trim());
+    } else {
+      textBlocks.push(raw);
+    }
+  }
+
+  let combinedText = '';
+  if (pureMediaBlocks.length > 0 && textBlocks.length > 0) {
+    combinedText = [
+      pureMediaBlocks.join('\n\n'),
+      textBlocks.join('\n\n'),
+      '（请直接读取并结合上述本地附件回应用户；如需向企微回传生成的本地图片或文件，可在回复末尾附上 `[[wecom:file:/绝对路径]]`。）',
+    ].join('\n\n');
+  } else if (pureMediaBlocks.length > 0) {
+    combinedText = [
+      pureMediaBlocks.join('\n\n'),
+      '请直接读取并查看上述本地附件文件后回应用户；如需向企微回传生成的本地图片或文件，可在回复末尾附上 `[[wecom:file:/绝对路径]]`。',
+    ].join('\n\n');
+  } else {
+    combinedText = textBlocks.join('\n\n');
+  }
+
+  const quoteTexts = [];
+  let quoteTaskTag = '';
+  for (const it of valid) {
+    const qt = String(it.quoted?.text ?? '').trim();
+    if (qt && !quoteTexts.includes(qt)) quoteTexts.push(qt);
+    if (!quoteTaskTag && it.quoted?.taskTag) {
+      quoteTaskTag = String(it.quoted.taskTag).trim();
+    }
+  }
+  const mergedQuote = (quoteTexts.length > 0 || quoteTaskTag)
+    ? { text: quoteTexts.join('\n').slice(0, 1200), taskTag: quoteTaskTag }
+    : null;
+
+  const lastItem = valid[valid.length - 1];
+  return {
+    text: combinedText,
+    msgId: String(primary.msgId || lastItem.msgId || ''),
+    callbackReqId: String(primary.callbackReqId ?? ''),
+    streamId: String(primary.streamId ?? ''),
+    primaryReceiptSent: Boolean(primary.receiptSent),
+    quoted: mergedQuote,
+    senderId: String(lastItem.senderId ?? ''),
+    senderName: String(lastItem.senderName ?? ''),
+    supersededStreams,
+    coalescedCount: valid.length,
   };
 }

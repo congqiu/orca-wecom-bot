@@ -11,9 +11,10 @@ import {
 const sandbox = setupIsolatedTempHome('orca-wecom-bot-t06-');
 
 const { QuoteRegistry } = await import('../src/session-store.mjs');
+const { runtimeDescriptorPath } = await import('../src/notify-server.mjs');
 const { encryptWeComMedia } = await import('../src/wecom-media.mjs');
 const {
-  STATELESS_SLOT, STORE_KEYS, WeComBotService,
+  InboundCoalescer, STATELESS_SLOT, STORE_KEYS, WeComBotService,
   canUseOwnerPersonalTools, computeFollowUpPollDelayMs,
   deactivate, pruneSessionSlotsMap, resolveEffectiveOwnerId,
   default: activate,
@@ -991,6 +992,457 @@ describe('Manifest v2 规范、工程化配置、并发竞态与资源治理回�
         releaseWait = null;
       }
       await svc2.stop();
+    }
+  });
+
+  it('InboundCoalescer 并发状态机：重连/停机排空保底、在途下载 /stop 与移出白名单取消、回执演进、群聊异人防阻塞、卡片保序与配置热更新', async () => {
+    // 1) InboundCoalescer 纯单测：群聊成员 B 慢速在途下载绝不冻结成员 A 已缓冲的文本，且异人 /stop 不误撤他人下载
+    const flushedBatches = [];
+    const closedStreams = [];
+    const coalescer = new InboundCoalescer({
+      getDelays: () => ({ textMs: 400, mediaMs: 600, pairSettleMs: 80 }),
+      onFlush: async (target, merged) => { flushedBatches.push({ target, merged }); },
+      onCloseStream: async (reqId, content, sid) => { closedStreams.push({ reqId, content, sid }); },
+    });
+
+    await coalescer.push('group:dev_room', {
+      msgType: 'text',
+      rawText: '成员 A 的独立问题',
+      msgId: 'm_a1',
+      callbackReqId: 'cb_a1',
+      streamId: 'st_a1',
+      receiptSent: true,
+      senderId: 'alice',
+      senderName: 'Alice',
+    });
+    assert.equal(coalescer.pendingCount, 1);
+
+    // 成员 B 开始慢传大附件：成员 A 的批次应被立即异步冲刷，而不是被冻结等待成员 B
+    const bobTicket = coalescer.beginInFlight({
+      chatTarget: 'group:dev_room',
+      senderId: 'bob',
+      callbackReqId: 'cb_b_slow',
+      preStreamPromise: Promise.resolve('st_b_slow'),
+    });
+    await flushAsync(20);
+    assert.equal(flushedBatches.length, 1, '群聊成员 B 上传大附件时必须立即冲刷前序成员 A 的缓冲消息');
+    assert.equal(flushedBatches[0].merged.text, '成员 A 的独立问题');
+
+    // 成员 A 发送 /stop 不能中止成员 B 的在途下载
+    const deniedCancel = await coalescer.cancelByTarget('group:dev_room', {
+      senderId: 'alice',
+      isOwner: false,
+    });
+    assert.equal(deniedCancel.cancelledCount, 0);
+    assert.equal(deniedCancel.deniedOtherSender, true);
+    assert.equal(bobTicket.signal.aborted, false);
+
+    // 成员 B 自己取消（或创建者越权取消）立即触发 AbortSignal 并关闭预开流式气泡
+    const okCancel = await coalescer.cancelByTarget('group:dev_room', {
+      senderId: 'bob',
+      isOwner: false,
+      cancelHint: '⏹️ 已取消下载',
+    });
+    assert.equal(okCancel.cancelledInFlightCount, 1);
+    assert.equal(bobTicket.signal.aborted, true);
+    assert.ok(closedStreams.some((c) => c.reqId === 'cb_b_slow' && c.sid === 'st_b_slow' && c.content === '⏹️ 已取消下载'));
+    coalescer.endInFlight(bobTicket);
+
+    // 2) WeComBotService 端到端验证：#1 重连/停机排空、#2 在途下载取消 & 白名单移除、#3 ahead=0 回执演进、#5 卡片保序、#6 切模式覆盖、#8 热更新
+    const host = createFakeOrcaHost({
+      initialSettings: {
+        concurrency: 1,
+        requestTimeoutSec: 60,
+        notifyPort: 0,
+      },
+    });
+    const inboxDir = path.join(sandbox.tmpHome, 'coalescer-inbox');
+    const aesRaw = crypto.randomBytes(32);
+    const aeskey = aesRaw.toString('base64').replace(/=+$/, '');
+    const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4]);
+    const encPng = encryptWeComMedia(pngBytes, aeskey);
+    const cdnHost = ['wwcdn', 'weixin', 'qq', 'com'].join('.');
+    const mediaUrl = makeEndpoint('https', cdnHost, '/media/round5.png');
+
+    let holdDownload = false;
+    const observedFetchSignals = [];
+    const mediaFetch = async (_u, opts = {}) => {
+      observedFetchSignals.push(opts.signal);
+      if (holdDownload) {
+        await new Promise((_, reject) => {
+          const onAbort = () => {
+            const e = new Error('aborted by test');
+            e.name = 'AbortError';
+            reject(e);
+          };
+          if (opts.signal?.aborted) onAbort();
+          else opts.signal?.addEventListener('abort', onAbort, { once: true });
+        });
+      }
+      return {
+        ok: true,
+        status: 200,
+        headers: new Map([['content-type', 'application/octet-stream']]),
+        arrayBuffer: async () => encPng.buffer.slice(encPng.byteOffset, encPng.byteOffset + encPng.byteLength),
+      };
+    };
+
+    let holdAgentWait = false;
+    const waitResolvers = [];
+    const dispatchedPrompts = [];
+    const sessionsDb = new Map([['sess_home_r5', { messages: [] }]]);
+    let sessSeq = 0;
+
+    const makeCli = () => async (args, opts = {}) => {
+      if (args[0] === 'bot' && args[1] === 'list') {
+        return {
+          ok: true,
+          code: 0,
+          stdout: JSON.stringify({ bots: [{ id: 'b_r5', name: 'OpsGuard', path: sandbox.tmpHome }] }),
+          stderr: '',
+        };
+      }
+      if (args[0] === 'bot' && args[1] === 'chats') {
+        return {
+          ok: true,
+          code: 0,
+          stdout: JSON.stringify({
+            homeChatId: 'sess_home_r5',
+            chats: [{ id: 'sess_home_r5', title: 'Home Chat', isHome: true }],
+          }),
+          stderr: '',
+        };
+      }
+      if (args[0] === 'agent' && args[1] === 'launch') {
+        const sid = `sess_r5_${++sessSeq}`;
+        sessionsDb.set(sid, { messages: [] });
+        return { ok: true, code: 0, stdout: JSON.stringify({ sessionId: sid }), stderr: '' };
+      }
+      if (args[0] === 'chat' && args[1] === 'rename') {
+        return { ok: true, code: 0, stdout: '{}', stderr: '' };
+      }
+      if (args[0] === 'agent' && args[1] === 'read') {
+        const sid = String(args[2] || 'sess_home_r5').replace(/^orca_session_id:/, '');
+        const rec = sessionsDb.get(sid) || { messages: [] };
+        return { ok: true, code: 0, stdout: JSON.stringify({ state: 'done', messages: rec.messages }), stderr: '' };
+      }
+      if (args[0] === 'agent' && args[1] === 'send') {
+        const sid = String(args[2] || 'sess_home_r5').replace(/^orca_session_id:/, '');
+        const prompt = args[3] || '';
+        if (!args.includes('--now')) {
+          dispatchedPrompts.push({ sid, prompt });
+          const rec = sessionsDb.get(sid) || { messages: [] };
+          rec.messages.push({ id: `u_${dispatchedPrompts.length}`, role: 'user', content: prompt });
+          rec.messages.push({ id: `a_${dispatchedPrompts.length}`, role: 'assistant', content: `已处理#${dispatchedPrompts.length}` });
+          sessionsDb.set(sid, rec);
+        }
+        return { ok: true, code: 0, stdout: JSON.stringify({ requestId: `rq_${dispatchedPrompts.length}` }), stderr: '' };
+      }
+      if (args[0] === 'agent' && args[1] === 'wait') {
+        if (holdAgentWait) {
+          return new Promise((resolve) => {
+            const done = () => resolve({ ok: true, code: 0, stdout: JSON.stringify({ status: 'done' }), stderr: '' });
+            waitResolvers.push(done);
+            opts.signal?.addEventListener?.('abort', done, { once: true });
+          });
+        }
+        return { ok: true, code: 0, stdout: JSON.stringify({ status: 'done' }), stderr: '' };
+      }
+      return { ok: true, code: 0, stdout: '{}', stderr: '' };
+    };
+
+    let ephemPortSeq = 19400;
+    const createdNotifyServers = [];
+    const fakeStartNotifyServer = async ({ port = 0 } = {}) => {
+      const boundPort = Number(port) > 0 ? Number(port) : (++ephemPortSeq);
+      const srv = {
+        port: boundPort,
+        token: `tok_${boundPort}`,
+        endpoint: makeEndpoint('http', `127.0.0.1:${boundPort}`),
+        closed: false,
+        async close() { this.closed = true; },
+      };
+      createdNotifyServers.push(srv);
+      return srv;
+    };
+
+    const svc = new WeComBotService({
+      orca: host,
+      WebSocketImpl: FakeWebSocket,
+      runCli: makeCli(),
+      startNotifyServer: fakeStartNotifyServer,
+      mediaFetch,
+      mediaInboxRoot: inboxDir,
+      followUpIntervalMs: 0,
+      persistDebounceMs: 15,
+      inboundTextCoalesceMs: 450,
+      inboundMediaCoalesceMs: 450,
+      inboundPairSettleMs: 60,
+    });
+
+    let svcRestart = null;
+    try {
+      await svc.start();
+      const created = await svc.createChannel({
+        name: 'OpsGuard',
+        botName: 'OpsGuard',
+        botId: 'aib_round5',
+        secret: 'sec_round5',
+        sessionMode: 'personal',
+        ownerUserId: 'alex',
+        allowedUsers: ['alex', 'bob'],
+      });
+      assert.equal(created.ok, true);
+      await flushAsync(40);
+      let sock = FakeWebSocket.instances[FakeWebSocket.instances.length - 1];
+
+      // [#3] 单张图片在 ahead === 0 时，合并窗口结束后必须从「正在下载解密…」推进到「已收到，正在处理…」再返回最终答复
+      sock.emitServerFrame({
+        cmd: 'aibot_msg_callback',
+        headers: { req_id: 'cb_img_ahead0' },
+        body: {
+          msgid: 'm_img_ahead0',
+          chattype: 'single',
+          from: { userid: 'alex', name: 'Alex' },
+          msgtype: 'image',
+          image: { url: mediaUrl, aeskey },
+        },
+      });
+      await flushAsync(560);
+      const imgStreamFrames = sock.sentFrames
+        .filter((f) => f.cmd === 'aibot_respond_msg' && f.headers?.req_id === 'cb_img_ahead0')
+        .map((f) => ({ finish: f.body?.stream?.finish, content: String(f.body?.stream?.content || '') }));
+      assert.ok(imgStreamFrames.some((f) => !f.finish && f.content.includes('正在下载解密')), '首帧发出下载解密回执');
+      assert.ok(imgStreamFrames.some((f) => !f.finish && f.content.includes('已收到，正在处理')), 'ahead===0 入队时必须把气泡刷新为正式处理回执');
+      assert.ok(imgStreamFrames.some((f) => f.finish && f.content.includes('已处理#1')), '末帧正常完结答复');
+
+      // [#2a] 大文件下载期间（inboundInFlight > 0）发送 /stop：立即触发下载 AbortSignal，且不落盘残留文件
+      const filesBeforeAbort = fs.existsSync(inboxDir) ? fs.readdirSync(inboxDir, { recursive: true }).length : 0;
+      holdDownload = true;
+      sock.emitServerFrame({
+        cmd: 'aibot_msg_callback',
+        headers: { req_id: 'cb_big_dl' },
+        body: {
+          msgid: 'm_big_dl',
+          chattype: 'single',
+          from: { userid: 'alex', name: 'Alex' },
+          msgtype: 'file',
+          file: { url: mediaUrl, aeskey, filename: 'huge-20mb.bin' },
+        },
+      });
+      await flushAsync(30);
+      const dlSignal = observedFetchSignals[observedFetchSignals.length - 1];
+      assert.equal(dlSignal.aborted, false);
+
+      sock.emitServerFrame({
+        cmd: 'aibot_msg_callback',
+        headers: { req_id: 'cb_stop_dl' },
+        body: {
+          msgid: 'm_stop_dl',
+          chattype: 'single',
+          from: { userid: 'alex', name: 'Alex' },
+          msgtype: 'text',
+          text: { content: '/stop' },
+        },
+      });
+      await flushAsync(40);
+      holdDownload = false;
+      assert.equal(dlSignal.aborted, true, '/stop 必须立即中止在途大附件下载的 AbortSignal');
+      assert.ok(
+        sock.sentFrames.some((f) => f.headers?.req_id === 'cb_stop_dl' && String(f.body?.markdown?.content || f.body?.stream?.content || '').includes('已中止当前会话的 1 条排队消息')),
+        '/stop 必须识别并计入在途下载项而非误报无任务',
+      );
+      const filesAfterAbort = fs.existsSync(inboxDir) ? fs.readdirSync(inboxDir, { recursive: true }).length : 0;
+      assert.equal(filesAfterAbort, filesBeforeAbort, '被取消的下载绝不向收件箱写入孤儿文件');
+
+      // [#2b] 移出白名单（revokeChannelUser）：立即中止被移除成员的在途下载、排队任务与会话槽位
+      const chObj = svc.channels.get(created.id);
+      chObj.sessions.set('single:bob', {
+        sessionId: 'sess_bob_old',
+        resetNext: false,
+        watchUntil: Date.now() + 60_000,
+        replyTarget: 'single:bob',
+        watermarkSigs: [],
+        updatedAt: new Date().toISOString(),
+      });
+      holdDownload = true;
+      sock.emitServerFrame({
+        cmd: 'aibot_msg_callback',
+        headers: { req_id: 'cb_bob_dl' },
+        body: {
+          msgid: 'm_bob_dl',
+          chattype: 'single',
+          from: { userid: 'bob', name: 'Bob' },
+          msgtype: 'file',
+          file: { url: mediaUrl, aeskey, filename: 'bob-secret.zip' },
+        },
+      });
+      await flushAsync(30);
+      const bobDlSignal = observedFetchSignals[observedFetchSignals.length - 1];
+      await svc.revokeChannelUser(created.id, 'bob');
+      holdDownload = false;
+      await flushAsync(30);
+      assert.equal(bobDlSignal.aborted, true, 'revokeChannelUser 必须立即中止被移除用户的在途下载');
+      assert.equal(chObj.sessions.has('single:bob'), false, 'revokeChannelUser 必须同步清理被移除用户的会话槽位');
+      assert.ok(
+        sock.sentFrames.some((f) => f.headers?.req_id === 'cb_bob_dl' && String(f.body?.stream?.content || '').includes('访问授权已被移除')),
+        '被移除用户的预开流式气泡应收到授权移除收口提示',
+      );
+
+      // [#5] template_card_event 卡片点击到达时，必须先冲刷同会话 coalesce 缓冲以保证用户动作顺序
+      const countBeforeCard = dispatchedPrompts.length;
+      sock.emitServerFrame({
+        cmd: 'aibot_msg_callback',
+        headers: { req_id: 'cb_pre_card_txt' },
+        body: {
+          msgid: 'm_pre_card_txt',
+          chattype: 'single',
+          from: { userid: 'alex', name: 'Alex' },
+          msgtype: 'text',
+          text: { content: '补充筛选口径：仅看华东区' },
+        },
+      });
+      await flushAsync(25);
+      sock.emitServerFrame({
+        cmd: 'aibot_event_callback',
+        headers: { req_id: 'cb_card_evt_1' },
+        body: {
+          msgid: 'm_card_evt_1',
+          chattype: 'single',
+          from: { userid: 'alex', name: 'Alex' },
+          event: {
+            eventtype: 'template_card_event',
+            template_card_event: { event_key: 'approve_plan', task_id: 'tk_r5_card' },
+          },
+        },
+      });
+      await flushAsync(80);
+      assert.equal(dispatchedPrompts.length, countBeforeCard + 2);
+      assert.ok(dispatchedPrompts[countBeforeCard].prompt.includes('仅看华东区'), '先发的缓冲文本必须排在卡片点击前面执行');
+      assert.ok(dispatchedPrompts[countBeforeCard + 1].prompt.includes('approve_plan'), '卡片点击紧随缓冲文本之后执行');
+
+      // [#1a] 面板刷新 / reloadGateway 重连期间：缓冲窗口内已回执的消息必须排空进持久化队列并在重连后主动推送，绝不蒸发
+      sock.emitServerFrame({
+        cmd: 'aibot_msg_callback',
+        headers: { req_id: 'cb_reconnect_buf' },
+        body: {
+          msgid: 'm_reconnect_buf',
+          chattype: 'single',
+          from: { userid: 'alex', name: 'Alex' },
+          msgtype: 'text',
+          text: { content: '重连窗口内不能丢的指令' },
+        },
+      });
+      await flushAsync(25);
+      assert.equal(chObj.coalescer.pendingCount, 1);
+      await svc.dispatchPanelRpc('wecom-bot.runtime.reloadGateway');
+      await flushAsync(80);
+      sock = FakeWebSocket.instances[FakeWebSocket.instances.length - 1];
+      assert.ok(
+        dispatchedPrompts.some((d) => d.prompt.includes('重连窗口内不能丢的指令')),
+        'reloadGateway 重连期间缓冲消息必须保底入队并在重连上线后自动执行',
+      );
+      assert.ok(
+        sock.sentFrames.some((f) => f.cmd === 'aibot_send_msg' && String(f.body?.markdown?.content || '').includes('已处理#')),
+        '重连前降级入队的缓冲消息在新连接上通过主动推送完成送达',
+      );
+
+      // [#6] updateChannel 切换 sessionMode 时，处于合并缓冲窗口内的会话也必须纳入取消范围
+      sock.emitServerFrame({
+        cmd: 'aibot_msg_callback',
+        headers: { req_id: 'cb_mode_switch_buf' },
+        body: {
+          msgid: 'm_mode_switch_buf',
+          chattype: 'single',
+          from: { userid: 'alex', name: 'Alex' },
+          msgtype: 'text',
+          text: { content: '切模式前的缓冲消息' },
+        },
+      });
+      await flushAsync(25);
+      assert.equal(chObj.coalescer.pendingCount, 1);
+      await svc.updateChannel({ id: created.id, sessionMode: 'shared' });
+      assert.equal(chObj.coalescer.pendingCount, 0, '切换会话模式必须清理合并缓冲区中的旧权限消息');
+      assert.ok(
+        sock.sentFrames.some((f) => f.headers?.req_id === 'cb_mode_switch_buf' && f.body?.stream?.finish === true && String(f.body?.stream?.content || '').includes('权限绑定已变更')),
+        '切换会话模式时缓冲消息流式气泡收到变更收口通知',
+      );
+
+      // [#8] reloadRuntimeSettings 热更新：notifyPort 重绑并刷新 runtime.json、gatewayUrl 同步到网关客户端、concurrency 扩容立即唤醒等待队列
+      const prevNotifySrv = svc.notifyServer;
+      const nextNotifyPort = 19455;
+      holdAgentWait = true;
+      chObj.queue.enqueue({ text: '并发排队任务1', chatTarget: 'single:alex', chatKind: 'single', senderId: 'alex' });
+      chObj.queue.enqueue({ text: '并发排队任务2', chatTarget: 'group:g_conc', chatKind: 'group', senderId: 'alex' });
+      svc.pumpQueue(chObj).catch(() => {});
+      await flushAsync(30);
+      assert.equal(chObj.queue.activeCount, 1, '并发=1 时仅启动 1 个任务');
+      assert.equal(chObj.queue.pendingCount, 1);
+
+      const mirrorHost = ['wecom-gw-mirror', 'internal', 'invalid'].join('.');
+      const customGw = makeEndpoint('wss', mirrorHost, '/aibot');
+      host._state.settingsMap.set('concurrency', 3);
+      host._state.settingsMap.set('notifyPort', nextNotifyPort);
+      host._state.settingsMap.set('gatewayUrl', customGw);
+      await svc.reloadRuntimeSettings('单测热更新');
+      await flushAsync(50);
+
+      assert.equal(chObj.gateway.gatewayUrl, customGw, 'reloadRuntimeSettings 必须将新 gatewayUrl 同步给活跃网关');
+      assert.equal(chObj.queue.activeCount, 2, 'concurrency 调大后必须立即唤醒等待中的队列任务');
+      assert.equal(svc.notifyServer.port, nextNotifyPort, 'notifyPort 变更后必须重绑本地回环通知端口');
+      assert.equal(prevNotifySrv.closed, true, '重绑成功后必须关闭旧回环通知服务实例');
+      const rtDesc = JSON.parse(fs.readFileSync(runtimeDescriptorPath(), 'utf8'));
+      assert.ok(rtDesc?.endpoint?.includes(`:${nextNotifyPort}`), 'runtime.json 必须同步写入重绑后的新端口');
+      assert.equal(rtDesc?.token, `tok_${nextNotifyPort}`);
+
+      holdAgentWait = false;
+      while (waitResolvers.length > 0) waitResolvers.shift()();
+      await flushAsync(60);
+      sock = FakeWebSocket.instances[FakeWebSocket.instances.length - 1];
+
+      // [#1b] stop() 热重载停机排空：缓冲期内的消息随 stop() 同步转入 queue 并 flushPendingPersists 落盘，新实例启动后自动恢复执行
+      sock.emitServerFrame({
+        cmd: 'aibot_msg_callback',
+        headers: { req_id: 'cb_stop_persist_buf' },
+        body: {
+          msgid: 'm_stop_persist_buf',
+          chattype: 'single',
+          from: { userid: 'alex', name: 'Alex' },
+          msgtype: 'text',
+          text: { content: '热重载前缓冲窗口内的保底消息' },
+        },
+      });
+      await flushAsync(25);
+      assert.equal(chObj.coalescer.pendingCount, 1);
+      await svc.stop();
+
+      const persistedQueue = host._state.storageMap.get(STORE_KEYS.QUEUE_PREFIX + created.id);
+      assert.ok(
+        Array.isArray(persistedQueue) && persistedQueue.some((t) => String(t.text || '').includes('热重载前缓冲窗口内的保底消息')),
+        'stop() 停机前必须将合并缓冲区消息排入持久化队列落盘',
+      );
+
+      svcRestart = new WeComBotService({
+        orca: host,
+        WebSocketImpl: FakeWebSocket,
+        runCli: makeCli(),
+        startNotifyServer: fakeStartNotifyServer,
+        mediaFetch,
+        mediaInboxRoot: inboxDir,
+        followUpIntervalMs: 0,
+      });
+      await svcRestart.start();
+      await flushAsync(80);
+      assert.ok(
+        dispatchedPrompts.some((d) => d.prompt.includes('热重载前缓冲窗口内的保底消息')),
+        '新实例重启后自动从持久化队列恢复并执行停机前处于合并缓冲区的消息',
+      );
+    } finally {
+      holdDownload = false;
+      holdAgentWait = false;
+      while (waitResolvers.length > 0) waitResolvers.shift()();
+      await svc.stop().catch(() => {});
+      if (svcRestart) await svcRestart.stop().catch(() => {});
     }
   });
 });

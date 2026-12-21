@@ -1532,4 +1532,265 @@ describe('worker.mjs 全链路端到端流程与安全边界', () => {
       await svc.stop();
     }
   });
+
+  it('转发图片/文件同时附带留言（双向到达乱序 + 慢速 CDN 下载）：自动合并为单轮「附件置顶 + 提问在下」派发且不遗留悬空流式气泡', async () => {
+    FakeWebSocket.instances = [];
+    FakeWebSocket.autoAuthReject = false;
+
+    let clock = 1_780_000_000_000;
+    const host = createFakeOrcaHost({
+      initialWorkspace: { displayName: 'coordinator-hub', branch: '' },
+    });
+
+    const rawKey = crypto.randomBytes(32);
+    const aeskey = rawKey.toString('base64').replace(/=+$/, '');
+    const encPngA = encryptWeComMedia(
+      Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.from('FWD_SHOT_A')]),
+      aeskey,
+    );
+    const encPngB = encryptWeComMedia(
+      Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.from('FWD_SHOT_B')]),
+      aeskey,
+    );
+    const urlA = makeEndpoint('https', 'cdn.wecom.local', '/fwd/shot-a.png');
+    const urlB = makeEndpoint('https', 'cdn.wecom.local', '/fwd/shot-b.png');
+
+    let mediaDownloadDelayMs = 90;
+    const delayedMediaFetch = async (reqUrl) => {
+      await flushAsync(mediaDownloadDelayMs);
+      const buf = reqUrl === urlB ? encPngB : encPngA;
+      return {
+        ok: true,
+        status: 200,
+        headers: { get: () => '' },
+        arrayBuffer: async () => buf.buffer.slice(buf.byteOffset, buf.byteLength + buf.byteOffset),
+      };
+    };
+
+    const sessionsDb = new Map([
+      ['sess_home', { state: 'done', messages: [{ id: 'm0', role: 'assistant', content: 'Ready' }] }],
+    ]);
+    let tabSeq = 0;
+    let reqSeq = 0;
+
+    const fakeRunCli = async (args) => {
+      if (args[0] === 'bot' && args[1] === 'list') {
+        return { ok: true, code: 0, stdout: JSON.stringify({ bots: [{ id: 'b1', name: 'Coordinator', path: '/Users/demo/orca/coordinator-hub' }] }), stderr: '' };
+      }
+      if (args[0] === 'bot' && args[1] === 'chats') {
+        return {
+          ok: true,
+          code: 0,
+          stdout: JSON.stringify({
+            homeChatId: 'sess_home',
+            workspaceSelector: 'path:/Users/demo/orca/coordinator-hub',
+            chats: [{ id: 'sess_home', title: 'Home Chat', isHome: true }],
+          }),
+          stderr: '',
+        };
+      }
+      if (args[0] === 'agent' && args[1] === 'launch') {
+        const id = `sess_fwd_${++tabSeq}`;
+        sessionsDb.set(id, { state: 'done', messages: [] });
+        return { ok: true, code: 0, stdout: JSON.stringify({ sessionId: id }), stderr: '' };
+      }
+      if (args[0] === 'agent' && args[1] === 'read') {
+        const bare = args[2].replace(/^orca_session_id:/, '');
+        const sess = sessionsDb.get(bare) || { state: 'done', messages: [] };
+        return { ok: true, code: 0, stdout: JSON.stringify({ state: sess.state, messages: sess.messages }), stderr: '' };
+      }
+      if (args[0] === 'agent' && args[1] === 'send') {
+        const bare = args[2].replace(/^orca_session_id:/, '');
+        const text = args[3];
+        const sess = sessionsDb.get(bare);
+        const rid = `rq_fwd_${++reqSeq}`;
+        sess.messages.push({ id: `u_${reqSeq}`, role: 'user', content: text });
+        sess.messages.push({ id: `a_${reqSeq}`, role: 'assistant', content: `合并回复 #${reqSeq}` });
+        return { ok: true, code: 0, stdout: JSON.stringify({ requestId: rid }), stderr: '' };
+      }
+      if (args[0] === 'agent' && args[1] === 'wait') {
+        return { ok: true, code: 0, stdout: JSON.stringify({ status: 'done' }), stderr: '' };
+      }
+      return { ok: true, code: 0, stdout: '{}', stderr: '' };
+    };
+
+    const svc = new WeComBotService({
+      orca: host,
+      WebSocketImpl: FakeWebSocket,
+      now: () => clock,
+      runCli: fakeRunCli,
+      mediaFetch: delayedMediaFetch,
+      mediaInboxRoot: path.join(sandbox.tmpHome, 'fwd-inbox'),
+      followUpIntervalMs: 0,
+      streamPollMs: 0,
+      inboundTextCoalesceMs: 80,
+      inboundMediaCoalesceMs: 140,
+      inboundPairSettleMs: 30,
+    });
+    await svc.start();
+
+    try {
+      const created = await svc.dispatchPanelRpc('wecom-bot.channel.create', {
+        botName: 'Coordinator',
+        botId: 'aib_fwd_1',
+        secret: 'sec_fwd_1',
+        sessionMode: 'personal',
+        allowedUsers: 'alex, alice, bob',
+      });
+      await svc.dispatchPanelRpc('wecom-bot.channel.setOwner', { id: created.id, userId: 'alex' });
+      await flushAsync(20);
+      const sock = FakeWebSocket.instances[0];
+
+      // 场景 1：转发图片先到（T=0ms，下载耗时 90ms），附带留言文本紧随其后（T=5ms，零下载耗时）：
+      // 严禁文字超车先发给 Bot，且二者必须合并为单轮会话（图片路径置顶 + 提问紧随其后），前一个流式气泡原位闭合不悬空
+      mediaDownloadDelayMs = 90;
+      sock.emitServerFrame({
+        cmd: 'aibot_msg_callback',
+        headers: { req_id: 'cb_fwd_img_1' },
+        body: {
+          msgid: 'm_fwd_img_1',
+          chattype: 'single',
+          from: { userid: 'alex', name: 'Alex' },
+          msgtype: 'image',
+          image: { url: urlA, aeskey },
+        },
+      });
+      await flushAsync(5);
+      sock.emitServerFrame({
+        cmd: 'aibot_msg_callback',
+        headers: { req_id: 'cb_fwd_txt_1' },
+        body: {
+          msgid: 'm_fwd_txt_1',
+          chattype: 'single',
+          from: { userid: 'alex', name: 'Alex' },
+          msgtype: 'text',
+          text: { content: '在这边触发截图体检是不是不会生效' },
+        },
+      });
+      await flushAsync(220);
+
+      const homeUserTurns1 = sessionsDb.get('sess_home').messages.filter((m) => m.role === 'user');
+      assert.equal(homeUserTurns1.length, 1, '转发图片+留言必须合并为 1 轮 Bot 调用而非拆成 2 轮');
+      const prompt1 = homeUserTurns1[0].content;
+      const imgPos1 = prompt1.indexOf('[企业微信发来图片]');
+      const txtPos1 = prompt1.indexOf('在这边触发截图体检是不是不会生效');
+      assert.ok(imgPos1 >= 0 && txtPos1 > imgPos1, '合并后的提示词中图片附件路径必须排在用户提问前面');
+      assert.ok(
+        sock.sentFrames.some((f) => f.cmd === 'aibot_respond_msg' && f.headers?.req_id === 'cb_fwd_img_1' && f.body?.stream?.finish === true && f.body?.stream?.content?.includes('合并处理')),
+        '先到的附件回调流式气泡必须正常 finish:true 收口，严禁永久转圈',
+      );
+      assert.ok(
+        sock.sentFrames.some((f) => f.cmd === 'aibot_respond_msg' && f.headers?.req_id === 'cb_fwd_txt_1' && f.body?.stream?.finish === true && f.body?.stream?.content === '合并回复 #1'),
+        '最终回答在下方留言气泡原位收口输出',
+      );
+
+      // 场景 2：企微网关先推送轻量留言文本（T=0ms），转发图片稍晚到达（T=40ms，且下载耗时 160ms > inboundTextCoalesceMs=80ms）：
+      // inboundInFlight 必须在下载期间冻结文本合并定时器，下载完成后仍合并为单轮且依然保证「图片在前 + 提问在后」
+      mediaDownloadDelayMs = 160;
+      sock.emitServerFrame({
+        cmd: 'aibot_msg_callback',
+        headers: { req_id: 'cb_fwd_txt_2' },
+        body: {
+          msgid: 'm_fwd_txt_2',
+          chattype: 'single',
+          from: { userid: 'alex', name: 'Alex' },
+          msgtype: 'text',
+          text: { content: '帮我看下左边的灰色小弧形加载图标' },
+        },
+      });
+      await flushAsync(40);
+      sock.emitServerFrame({
+        cmd: 'aibot_msg_callback',
+        headers: { req_id: 'cb_fwd_img_2' },
+        body: {
+          msgid: 'm_fwd_img_2',
+          chattype: 'single',
+          from: { userid: 'alex', name: 'Alex' },
+          msgtype: 'image',
+          image: { url: urlB, aeskey },
+        },
+      });
+      await flushAsync(280);
+
+      const homeUserTurns2 = sessionsDb.get('sess_home').messages.filter((m) => m.role === 'user');
+      assert.equal(homeUserTurns2.length, 2, '文字先到、慢速图片后到时依然合并为单轮调用');
+      const prompt2 = homeUserTurns2[1].content;
+      const imgPos2 = prompt2.indexOf('[企业微信发来图片]');
+      const txtPos2 = prompt2.indexOf('帮我看下左边的灰色小弧形加载图标');
+      assert.ok(imgPos2 >= 0 && txtPos2 > imgPos2, '即使网关先推文字后推图片，合并后依然将图片附件置顶于提问之上');
+      assert.ok(
+        sock.sentFrames.some((f) => f.cmd === 'aibot_respond_msg' && f.headers?.req_id === 'cb_fwd_txt_2' && f.body?.stream?.finish === true && f.body?.stream?.content?.includes('合并处理')),
+      );
+      assert.ok(
+        sock.sentFrames.some((f) => f.cmd === 'aibot_respond_msg' && f.headers?.req_id === 'cb_fwd_img_2' && f.body?.stream?.finish === true && f.body?.stream?.content === '合并回复 #2'),
+      );
+
+      // 场景 3：群聊不同发言人严格隔离（alice 发图后 bob 紧跟发言，绝不跨人误合并），且缓冲期内支持 /stop 取消
+      mediaDownloadDelayMs = 20;
+      sock.emitServerFrame({
+        cmd: 'aibot_msg_callback',
+        headers: { req_id: 'cb_grp_alice_img' },
+        body: {
+          aibotid: 'aib_fwd_1',
+          msgid: 'm_grp_alice_img',
+          chattype: 'group',
+          chatid: 'wr_fwd_grp',
+          from: { userid: 'alice', name: 'Alice' },
+          msgtype: 'image',
+          image: { url: urlA, aeskey },
+        },
+      });
+      await flushAsync(35);
+      sock.emitServerFrame({
+        cmd: 'aibot_msg_callback',
+        headers: { req_id: 'cb_grp_bob_txt' },
+        body: {
+          aibotid: 'aib_fwd_1',
+          msgid: 'm_grp_bob_txt',
+          chattype: 'group',
+          chatid: 'wr_fwd_grp',
+          from: { userid: 'bob', name: 'Bob' },
+          msgtype: 'text',
+          text: { content: '我问另一个独立问题' },
+        },
+      });
+      await flushAsync(200);
+
+      const grpTurns = sessionsDb.get('sess_fwd_1').messages.filter((m) => m.role === 'user');
+      assert.equal(grpTurns.length, 2, '群聊不同成员的消息严格分轮派发，绝不跨人混拼');
+
+      const turnsBeforeStop = sessionsDb.get('sess_home').messages.filter((m) => m.role === 'user').length;
+      sock.emitServerFrame({
+        cmd: 'aibot_msg_callback',
+        headers: { req_id: 'cb_buf_pending' },
+        body: {
+          msgid: 'm_buf_pending',
+          chattype: 'single',
+          from: { userid: 'alex', name: 'Alex' },
+          msgtype: 'text',
+          text: { content: '发错了马上撤回中止' },
+        },
+      });
+      await flushAsync(15);
+      sock.emitServerFrame({
+        cmd: 'aibot_msg_callback',
+        headers: { req_id: 'cb_buf_stop' },
+        body: {
+          msgid: 'm_buf_stop',
+          chattype: 'single',
+          from: { userid: 'alex', name: 'Alex' },
+          msgtype: 'text',
+          text: { content: '/stop' },
+        },
+      });
+      await flushAsync(150);
+      assert.equal(
+        sessionsDb.get('sess_home').messages.filter((m) => m.role === 'user').length,
+        turnsBeforeStop,
+        '合并缓冲窗口内发送 /stop 立即取消尚未派发的消息',
+      );
+    } finally {
+      await svc.stop();
+    }
+  });
 });

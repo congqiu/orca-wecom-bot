@@ -161,6 +161,42 @@ export class TaskQueue {
     return { running, pending, deniedOtherSender };
   }
 
+  cancelTasksBySenders(senderIds) {
+    const dropSet = new Set(
+      [...(senderIds || [])].map((u) => String(u ?? '').trim()).filter(Boolean),
+    );
+    if (dropSet.size === 0) return { running: [], pending: [] };
+
+    const running = [];
+    const pending = [];
+    const kept = [];
+
+    for (const t of this.tasks) {
+      const targetSingleUid = typeof t.chatTarget === 'string' && t.chatTarget.startsWith('single:')
+        ? t.chatTarget.slice(7)
+        : '';
+      const matched = (t.senderId && dropSet.has(t.senderId))
+        || (targetSingleUid && dropSet.has(targetSingleUid));
+      if (!matched) {
+        kept.push(t);
+        continue;
+      }
+      const ctrl = this.#controllers.get(t.id);
+      this.#controllers.delete(t.id);
+      if (ctrl) {
+        try { ctrl.abort('user_revoked'); } catch { /* ignore */ }
+      }
+      if (t.status === 'running') running.push(t);
+      else pending.push(t);
+    }
+
+    if (running.length > 0 || pending.length > 0) {
+      this.tasks = kept;
+      this.#save();
+    }
+    return { running, pending };
+  }
+
   abortInFlight(reason = 'plugin_stop') {
     let abortedCount = 0;
     for (const ctrl of this.#controllers.values()) {

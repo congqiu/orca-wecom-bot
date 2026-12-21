@@ -9,8 +9,9 @@ import {
 } from '../src/orca-cli-locator.mjs';
 import {
   computeAssistantWatermarks, detectAsyncFollowUp, extractLeadingCallerEnvelope,
-  formatCallerEnvelope, inspectLiveTurnProgress, pickTurnAssistantText,
-  runBotTurn, shouldInjectCallerEnvelope,
+  formatCallerEnvelope, inspectLiveTurnProgress, parseTranscriptEntries,
+  pickTurnAssistantText, runBotTurn, shouldInjectCallerEnvelope,
+  stripTransientRetryBanners,
 } from '../src/orca-bridge.mjs';
 import { flushAsync, setupIsolatedTempHome } from './helpers.mjs';
 
@@ -259,6 +260,32 @@ describe('orca-cli-locator.mjs & orca-bridge.mjs 寻址缓存、身份信封与�
     });
     assert.ok(progMonotonic.toolCount >= 24);
     assert.equal(progMonotonic.latestTool, 'Edit');
+
+    // 过滤上游 500 瞬态自动重试提示（Model request failed; retrying (attempt N)...）与 status/retry 元数据块，防止泄露进企微正文
+    const entriesWithRetryNoise = parseTranscriptEntries({
+      state: 'done',
+      messages: [
+        { id: 'u1', role: 'user', content: '看看这张截图里的加载图标是什么状态' },
+        {
+          id: 'a_retry_row',
+          role: 'assistant',
+          content: 'Model request failed; retrying (attempt 2) · in 1s · status · 500 · upstream error: do request failed (request id: 20261222040459)',
+        },
+        {
+          id: 'a_final',
+          role: 'assistant',
+          content: [
+            { type: 'status', text: 'retrying upstream...' },
+            { type: 'text', text: 'Model request failed; retrying (attempt 3) · in 2s · status · 502\n\n截图里灰色小弧形是正在运行中的加载动画。' },
+          ],
+        },
+      ],
+    });
+    assert.equal(
+      pickTurnAssistantText(entriesWithRetryNoise, { userPrompt: '看看这张截图里的加载图标是什么状态' }),
+      '截图里灰色小弧形是正在运行中的加载动画。',
+      '瞬态自动重试横幅已被干净剥离，仅输出最终有效正文',
+    );
   });
 
   test('[P1-8 & Issue #2/#3] 水位线窗口滑动不变性、≥30 步重度工具调用自动扩容防吞结论、以及 plugin_stop 中止免误发 /stop', async () => {
@@ -419,5 +446,46 @@ describe('orca-cli-locator.mjs & orca-bridge.mjs 寻址缓存、身份信封与�
     assert.equal(stoppedTurn.aborted, true);
     assert.equal(stoppedTurn.stopReason, 'plugin_stop');
     assert.equal(steerSent.length, 0, '插件停用/热重载触发 abort(plugin_stop) 时严禁向 Orca 会话误发 /stop 指令');
+
+    // stripTransientRetryBanners：剥离顶层瞬态重试横幅，但完整保留围栏代码块内引用的日志以及用户侧粘贴的报错块
+    const quotedLogLine = 'Model request failed; retrying (attempt 1) · in 2s · status · 502 · bad gateway';
+    const rawAsstWithCode = [
+      'Model request failed; retrying (attempt 2) · in 1s · status · 500 · upstream error: do request failed',
+      '',
+      '排查结果如下，日志原文为：',
+      '```log',
+      quotedLogLine,
+      '```',
+      '~~~text',
+      quotedLogLine,
+      '~~~',
+    ].join('\n');
+    const cleanedAsst = stripTransientRetryBanners(rawAsstWithCode);
+    assert.ok(!cleanedAsst.includes('attempt 2'), '顶层瞬态重试横幅必须被剥离');
+    assert.equal(
+      cleanedAsst.split(quotedLogLine).length - 1,
+      2,
+      '``` 与 ~~~ 围栏代码块中引用的重试日志行必须原样保留',
+    );
+
+    const userLogLine = 'Model request failed; retrying (attempt 3/5) · in 4s · status · 503';
+    const parsedEntries = parseTranscriptEntries({
+      messages: [
+        {
+          id: 'u_arr_1',
+          role: 'user',
+          content: [{ type: 'text', text: `帮我看看这段报错：\n${userLogLine}` }],
+        },
+        {
+          id: 'a_arr_1',
+          role: 'assistant',
+          content: [{ type: 'text', text: `${userLogLine}\n这是上游网关抖动导致的瞬态 503。` }],
+        },
+      ],
+    });
+    assert.equal(parsedEntries.length, 2);
+    assert.ok(parsedEntries[0].text.includes(userLogLine), '用户数组块消息中的报错原文绝不能被误删');
+    assert.ok(!parsedEntries[1].text.includes(userLogLine), '助手数组块消息中的顶层瞬态重试提示正常剥离');
+    assert.equal(parsedEntries[1].text, '这是上游网关抖动导致的瞬态 503。');
   });
 });

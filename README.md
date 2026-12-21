@@ -127,6 +127,7 @@ orca-wecom-bot/
 ├── jsconfig.json           # Node 22 ESM 静态类型与编辑器跳转配置
 ├── src/
 │   ├── worker.mjs          # 插件主控 Worker：生命周期、有状态锁与世代守卫、防抖持久化与并发续推编排
+│   ├── inbound-coalescer.mjs # 入站突发消息保序合并、按发言人隔离定时器、在途下载取消与断连排空状态机
 │   ├── worker-helpers.mjs  # 无状态协议解析、配置归一化、单一权限边界、卡片交互与退避/LRU 淘汰纯函数
 │   ├── orca-cli-locator.mjs# 跨平台 Orca CLI / Node 运行时寻址、AppImage 净化与 ENOENT 自愈闭包缓存
 │   ├── orca-bridge.mjs     # 会话分配、按需身份信封、后缀锚点转录采样与 SHA-256 水位线引擎

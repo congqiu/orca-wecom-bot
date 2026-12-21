@@ -365,26 +365,99 @@ export async function allocateBotSession({
   return { ok: false, error: detail };
 }
 
-function flattenContentBlocks(content) {
-  if (typeof content === 'string') return content.trim();
+const TRANSIENT_MODEL_RETRY_SINGLE_LINE_RE = /^\s*Model request failed;\s*retrying\s*\(attempt\s+\d+(?:\/\d+)?\)\s*·\s*in\s+\S+.*$/i;
+const FENCE_OPEN_RE = /^\s*(`{3,}|~{3,})/;
+const NON_REPLY_BLOCK_KINDS = new Set([
+  'thinking', 'reasoning', 'tool_use', 'tool_result', 'tool_call',
+  'mcp_tool_call', 'mcp_tool_result', 'function_call', 'function_call_output',
+  'command_execution', 'status', 'notice', 'system', 'event', 'retry', 'error_retry',
+]);
+
+export function stripTransientRetryBanners(raw) {
+  const s = String(raw ?? '').trim();
+  if (!s || !/Model request failed;/i.test(s)) return s;
+
+  const lines = s.replace(/\r\n/g, '\n').split('\n');
+  const kept = [];
+  let fenceChar = '';
+  let fenceMinLen = 0;
+  let droppedAny = false;
+  let outsideBlankCount = 0;
+
+  for (const line of lines) {
+    if (fenceChar) {
+      kept.push(line);
+      const trimmed = line.trim();
+      if (
+        trimmed.length >= fenceMinLen
+        && trimmed[0] === fenceChar
+        && [...trimmed].every((ch) => ch === fenceChar)
+      ) {
+        fenceChar = '';
+        fenceMinLen = 0;
+      }
+      continue;
+    }
+
+    const fenceMatch = FENCE_OPEN_RE.exec(line);
+    if (fenceMatch) {
+      outsideBlankCount = 0;
+      fenceChar = fenceMatch[1][0];
+      fenceMinLen = fenceMatch[1].length;
+      kept.push(line);
+      continue;
+    }
+
+    if (TRANSIENT_MODEL_RETRY_SINGLE_LINE_RE.test(line)) {
+      droppedAny = true;
+      continue;
+    }
+
+    if (line.trim() === '') {
+      outsideBlankCount += 1;
+      if (outsideBlankCount <= 1 || !droppedAny) {
+        kept.push('');
+      }
+      continue;
+    }
+
+    outsideBlankCount = 0;
+    kept.push(line);
+  }
+
+  if (!droppedAny) return s;
+  return kept.join('\n').trim();
+}
+
+function flattenContentBlocks(content, { stripRetryBanners = true } = {}) {
+  const cleanText = (val) => (
+    stripRetryBanners ? stripTransientRetryBanners(val) : String(val ?? '').trim()
+  );
+  if (typeof content === 'string') return cleanText(content);
   if (Array.isArray(content)) {
     const pieces = [];
     for (const blk of content) {
       if (typeof blk === 'string') {
-        pieces.push(blk);
+        const cleaned = cleanText(blk);
+        if (cleaned) pieces.push(cleaned);
       } else if (blk && typeof blk === 'object') {
         const kind = String(blk.type ?? blk.kind ?? 'text').toLowerCase();
-        if (kind === 'thinking' || kind === 'reasoning' || kind === 'tool_use' || kind === 'tool_result' || kind === 'tool_call') {
+        if (NON_REPLY_BLOCK_KINDS.has(kind)) {
           continue;
         }
         const txt = blk.text ?? blk.content ?? blk.markdown ?? '';
-        if (typeof txt === 'string' && txt.trim()) pieces.push(txt.trim());
+        if (typeof txt === 'string') {
+          const cleaned = cleanText(txt);
+          if (cleaned) pieces.push(cleaned);
+        }
       }
     }
     return pieces.join('\n').trim();
   }
   if (content && typeof content === 'object') {
-    return String(content.text ?? content.content ?? content.markdown ?? '').trim();
+    const kind = String(content.type ?? content.kind ?? 'text').toLowerCase();
+    if (NON_REPLY_BLOCK_KINDS.has(kind)) return '';
+    return cleanText(content.text ?? content.content ?? content.markdown ?? '');
   }
   return '';
 }
@@ -404,11 +477,12 @@ function rawRowQuickSig(row) {
   if (!row || typeof row !== 'object') return '';
   const id = String(row.id ?? row.messageId ?? row.turnId ?? '').trim();
   const role = String(row.role ?? row.author ?? row.sender ?? row.type ?? '').trim().toLowerCase();
+  const isUserRole = role === 'user' || role === 'human' || role === 'owner';
   const text = typeof row.user === 'string'
     ? row.user
     : (typeof row.assistant === 'string'
       ? row.assistant
-      : flattenContentBlocks(row.content ?? row.text ?? row.body ?? row.message));
+      : flattenContentBlocks(row.content ?? row.text ?? row.body ?? row.message, { stripRetryBanners: !isUserRole }));
   return `${id}|${role}|${text.slice(0, 96)}|${text.length}`;
 }
 
@@ -417,7 +491,7 @@ export function parseTranscriptEntries(parsed, fallbackText = '') {
   const rows = extractRawTranscriptRows(parsed);
   if (rows.length === 0 && root && typeof root === 'object' && !Array.isArray(root)) {
     if (typeof (root.reply ?? root.output ?? root.text) === 'string') {
-      const one = String(root.reply ?? root.output ?? root.text).trim();
+      const one = stripTransientRetryBanners(root.reply ?? root.output ?? root.text);
       return one ? [{ id: 'single', role: 'assistant', text: one }] : [];
     }
   }
@@ -428,7 +502,8 @@ export function parseTranscriptEntries(parsed, fallbackText = '') {
     if (!m || typeof m !== 'object') continue;
     if (typeof m.user === 'string' || typeof m.assistant === 'string') {
       if (m.user?.trim()) entries.push({ id: `${m.id || i}:u`, role: 'user', text: m.user.trim() });
-      if (m.assistant?.trim()) entries.push({ id: `${m.id || i}:a`, role: 'assistant', text: m.assistant.trim() });
+      const cleanedAsst = typeof m.assistant === 'string' ? stripTransientRetryBanners(m.assistant) : '';
+      if (cleanedAsst) entries.push({ id: `${m.id || i}:a`, role: 'assistant', text: cleanedAsst });
       continue;
     }
     const rawRole = String(m.role ?? m.author ?? m.sender ?? m.type ?? '').toLowerCase();
@@ -436,7 +511,13 @@ export function parseTranscriptEntries(parsed, fallbackText = '') {
     if (rawRole === 'user' || rawRole === 'human' || rawRole === 'owner') role = 'user';
     else if (rawRole === 'assistant' || rawRole === 'agent' || rawRole === 'bot' || rawRole === 'model') role = 'assistant';
     if (!role) continue;
-    const text = flattenContentBlocks(m.content ?? m.text ?? m.body ?? m.message);
+    const text = role === 'user'
+      ? String(
+        typeof (m.content ?? m.text) === 'string'
+          ? (m.content ?? m.text)
+          : flattenContentBlocks(m.content ?? m.text ?? m.body ?? m.message, { stripRetryBanners: false }),
+      ).trim()
+      : flattenContentBlocks(m.content ?? m.text ?? m.body ?? m.message, { stripRetryBanners: true });
     if (!text) continue;
     entries.push({
       id: String(m.id ?? m.messageId ?? m.turnId ?? '').trim(),
@@ -446,7 +527,7 @@ export function parseTranscriptEntries(parsed, fallbackText = '') {
   }
 
   if (entries.length === 0 && !parsed && fallbackText) {
-    const raw = String(fallbackText).trim();
+    const raw = stripTransientRetryBanners(fallbackText);
     if (raw) return [{ id: 'raw', role: 'assistant', text: raw }];
   }
   return entries;
