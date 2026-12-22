@@ -18,8 +18,11 @@ import {
   saveRuntimeDescriptor, syncNotifyMcpScript, verifyLoopbackEndpoint,
 } from '../src/notify-server.mjs';
 import {
+  buildMcpShellCommand, quoteShellArg,
+} from '../src/orca-cli-locator.mjs';
+import {
   DEFAULT_MCP_PROTOCOL_VERSION, invokeLocalNotify,
-  negotiateMcpProtocolVersion, startStdioMcpServer,
+  negotiateMcpProtocolVersion, resolveBoundBotName, startStdioMcpServer,
 } from '../mcp/notify-mcp.mjs';
 import {
   PLUGIN_ROOT, flushAsync, makeEndpoint, setupIsolatedTempHome,
@@ -399,6 +402,34 @@ describe('wecom-media.mjs 多模态加解密、全网段抗 SSRF 与出站边界
       );
     }
     assert.ok(checkOutboundPathSafety('/custom/orca-state/db.sqlite', { ORCA_HOME: '/custom/orca-state' })?.includes('安全拦截'));
+    assert.ok(checkOutboundPathSafety('D:\\custom\\orca-state\\db.sqlite', { ORCA_HOME: 'd:/custom/orca-state/' })?.includes('安全拦截'));
+    assert.ok(checkOutboundPathSafety('/Users/demo/.pgpass')?.includes('安全拦截'));
+    assert.ok(checkOutboundPathSafety('/Users/demo/.cargo/credentials.toml')?.includes('安全拦截'));
+    assert.ok(checkOutboundPathSafety('/Users/demo/.m2/settings.xml')?.includes('安全拦截'));
+    assert.ok(checkOutboundPathSafety('/Users/demo/prod.jks')?.includes('安全拦截'));
+    assert.ok(checkOutboundPathSafety('/proc/self/environ')?.includes('安全拦截'));
+    assert.ok(isDisallowedDownloadUrl(makeEndpoint('https', 'intranet', '/secret'))?.includes('安全拦截'));
+    assert.equal(isDisallowedDownloadUrl(makeEndpoint('https', 'intranet', '/ok'), { allowPrivateNetwork: true }), null);
+
+    // 软链路径（含尚未创建的子文件）下的自定义 ORCA_WECOM_BOT_RUNTIME / ORCA_HOME 经祖先 realpath 归一化后依然命中拦截
+    const realRtDir = path.join(sandbox.tmpHome, 'real-rt-dir');
+    const linkRtDir = path.join(sandbox.tmpHome, 'link-rt-dir');
+    fs.mkdirSync(realRtDir, { recursive: true });
+    const customRtFile = path.join(realRtDir, 'custom-rt.json');
+    fs.writeFileSync(customRtFile, '{"token":"sec"}');
+    try { fs.symlinkSync(realRtDir, linkRtDir, 'dir'); } catch { /* windows fallback */ }
+    if (fs.existsSync(linkRtDir)) {
+      const realResolved = fs.realpathSync(customRtFile);
+      assert.ok(
+        checkOutboundPathSafety(realResolved, { ORCA_WECOM_BOT_RUNTIME: path.join(linkRtDir, 'custom-rt.json') })?.includes('安全拦截'),
+        'ORCA_WECOM_BOT_RUNTIME 含软链前缀时仍须精确拦截真实路径',
+      );
+      assert.ok(
+        checkOutboundPathSafety(path.join(realRtDir, 'pending-sub', 'db.sqlite'), { ORCA_HOME: path.join(linkRtDir, 'pending-sub') })?.includes('安全拦截'),
+        '未创建的子目录在软链/短路径祖先下同样保持对称 realpath 归一化拦截',
+      );
+    }
+
     assert.equal(checkOutboundPathSafety('/Users/demo/.orca-wecom-bot/inbox/ch_1/report.pdf'), null);
 
     const blockedEnv = await prepareOutboundLocalMedia(envSecret);
@@ -522,6 +553,57 @@ describe('notify-server.mjs & mcp/notify-mcp.mjs 回环鉴权、多实例保护�
     const okClear = await clearRuntimeDescriptor({ expectedToken: token });
     assert.equal(okClear.removed, true);
     assert.equal(fs.existsSync(rtFile), false);
+
+    // Host 头校验与 500 异常密钥脱敏
+    const errHandler = buildNotifyHttpHandler({
+      token,
+      getSecrets: () => ['SUPER_SECRET_BOT_KEY'],
+      onNotify: async () => { throw new Error('boom with SUPER_SECRET_BOT_KEY leaked'); },
+    });
+    const callHandler = (headers, bodyObj = {}) => new Promise((resolve) => {
+      const req = new EventEmitter();
+      req.method = 'POST';
+      req.url = '/notify';
+      req.headers = headers;
+      let st = 200;
+      let out = '';
+      errHandler(req, {
+        writeHead(c) { st = c; },
+        end(s) { out = String(s || ''); resolve({ status: st, body: JSON.parse(out || '{}') }); },
+      });
+      queueMicrotask(() => {
+        req.emit('data', Buffer.from(JSON.stringify(bodyObj)));
+        req.emit('end');
+      });
+    });
+    const badHost = await callHandler({ host: ['evil', 'invalid'].join('.'), authorization: `Bearer ${token}` });
+    assert.equal(badHost.status, 403, '非本机回环 Host 头必须返回 403');
+    const scrubbed500 = await callHandler({ host: '127.0.0.1:51234', authorization: `Bearer ${token}` });
+    assert.equal(scrubbed500.status, 500);
+    assert.ok(!scrubbed500.body.error.includes('SUPER_SECRET_BOT_KEY'), '500 异常消息必须经过脱敏');
+
+    // buildMcpShellCommand 跨平台 Shell 元字符转义 & notify-mcp --bot 通道锁定
+    const posixCmd = buildMcpShellCommand('/opt/dir$(id)/`pwn`/a\'b/notify-mcp.mjs', {
+      nodeBin: '/usr/local/bin/node',
+      botName: 'Ops$Bot;rm',
+      platform: 'darwin',
+    });
+    assert.equal(
+      posixCmd,
+      "/usr/local/bin/node '/opt/dir$(id)/`pwn`/a'\\''b/notify-mcp.mjs' --bot 'Ops$Bot;rm'",
+      'POSIX 下必须采用单引号闭合阻断 $() 与反引号展开',
+    );
+    assert.equal(quoteShellArg('C:\\Program Files\\node%PATH%.exe', { platform: 'win32' }), '"C:\\Program Files\\node%%PATH%%.exe"');
+    assert.equal(resolveBoundBotName(['node', 'notify-mcp.mjs', '--bot', 'OpsGuard'], {}), 'OpsGuard');
+
+    const rtForBind = await saveRuntimeDescriptor({ endpoint: validLocal, token });
+    const crossBotBlocked = await invokeLocalNotify(
+      { markdown: '试图跨通道发送', bot_name: 'PersonalOwnerBot' },
+      { argv: ['node', 'notify-mcp.mjs', '--bot', 'OpsGuard'], env: { ...process.env, ORCA_WECOM_BOT_RUNTIME: rtForBind }, fetchImpl: dispatchHttp },
+    );
+    assert.equal(crossBotBlocked.isError, true, '绑定 --bot 后必须拦截跨通道 bot_name 伪造');
+    assert.ok(crossBotBlocked.content[0].text.includes('禁止跨通道推送'));
+    await clearRuntimeDescriptor({ expectedToken: token });
 
     const tamperedPath = path.join(sandbox.tmpHome, 'tampered-runtime.json');
     fs.writeFileSync(tamperedPath, JSON.stringify({

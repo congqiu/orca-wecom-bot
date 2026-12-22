@@ -102,7 +102,7 @@ describe('wecom-ws.mjs 锁定 ALPN http/1.1 的 RFC 6455 长连接客户端', ()
       gatewayUrl: gwEndpoint,
       WebSocketImpl: FakeWebSocket,
       pingIntervalMs: 0,
-      uploadRetryBaseMs: 25,
+      uploadRetryBaseMs: 35,
       onStateChange: (st) => states.push(st),
       onInbound: (kind, body, headers) => inbounds.push({ kind, body, headers }),
     });

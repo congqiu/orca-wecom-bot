@@ -1415,6 +1415,38 @@ describe('Manifest v2 规范、工程化配置、并发竞态与资源治理回�
       await flushAsync(60);
       sock = FakeWebSocket.instances[FakeWebSocket.instances.length - 1];
 
+      // [主动通知边界] shared 模式下：禁止推送给未放行的单聊用户，且外发文件受 allowedRoots 约束（Bot 工作区内文件正常发送）
+      const unauthDmRes = await svc.handleProactiveNotify({
+        bot_name: 'OpsGuard',
+        chat_target: 'single:stranger_attacker',
+        markdown: '试图外发给未授权账号',
+      });
+      assert.equal(unauthDmRes.ok, false);
+      assert.equal(unauthDmRes.status, 403, 'strictAllowlist 开启时禁止向白名单外单聊账号主动推送');
+
+      const outsideTmpFile = path.join(path.dirname(sandbox.tmpHome), `outside-secret-${process.pid}-${Date.now()}.txt`);
+      const insideBotFile = path.join(sandbox.tmpHome, 'daily-report.txt');
+      fs.writeFileSync(outsideTmpFile, 'OUTSIDE_WORKSPACE_DATA');
+      fs.writeFileSync(insideBotFile, 'INSIDE_BOT_REPORT_OK');
+      try {
+        const outsideNotify = await svc.handleProactiveNotify({
+          bot_name: 'OpsGuard',
+          chat_target: 'single:alex',
+          file_path: outsideTmpFile,
+        });
+        assert.equal(outsideNotify.ok, false);
+        assert.equal(outsideNotify.status, 403, 'shared 模式主动通知必须拦截 Bot 工作区与 outbox 之外的文件');
+
+        const insideNotify = await svc.handleProactiveNotify({
+          bot_name: 'OpsGuard',
+          chat_target: 'single:alex',
+          file_path: insideBotFile,
+        });
+        assert.equal(insideNotify.ok, true, 'Bot 自身工作区内生成的报告文件在主动通知中正常发送');
+      } finally {
+        try { fs.unlinkSync(outsideTmpFile); } catch { /* ignore */ }
+      }
+
       // [#1b] stop() 热重载停机排空：缓冲期内的消息随 stop() 同步转入 queue 并 flushPendingPersists 落盘，新实例启动后自动恢复执行
       sock.emitServerFrame({
         cmd: 'aibot_msg_callback',

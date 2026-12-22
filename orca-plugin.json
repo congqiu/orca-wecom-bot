@@ -52,7 +52,7 @@
       {
         "key": "gatewayUrl",
         "title": "企业微信长连接网关",
-        "description": "私有化部署企业的长连接网关地址（须以 ws:// 或 wss:// 开头）；留空使用官方默认 wss://openws.work.weixin.qq.com。",
+        "description": "私有化部署企业的长连接网关地址（须以 ws:// 或 wss:// 开头；注意非加密 ws:// 会明文传输 Secret，仅限受信任私有内网使用）；留空使用官方默认 wss://openws.work.weixin.qq.com。",
         "type": "string",
         "default": "",
         "placeholder": "wss://openws.work.weixin.qq.com"

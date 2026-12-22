@@ -66,8 +66,37 @@ export const TOOL_SPEC = {
   },
 };
 
+export function resolveBoundBotName(argv = process.argv, env = process.env) {
+  const list = Array.isArray(argv) ? argv : [];
+  for (let i = 0; i < list.length; i++) {
+    const arg = String(list[i] ?? '').trim();
+    if (arg === '--bot' && i + 1 < list.length) {
+      const val = String(list[i + 1] ?? '').trim();
+      if (val) return val;
+    } else if (arg.startsWith('--bot=')) {
+      const val = arg.slice(6).trim();
+      if (val) return val;
+    }
+  }
+  return String(env?.ORCA_WECOM_NOTIFY_BOT ?? '').trim();
+}
+
 export async function invokeLocalNotify(args = {}, opts = {}) {
   const env = opts?.env ?? process.env;
+  const argv = opts?.argv ?? process.argv;
+  const boundBot = resolveBoundBotName(argv, env);
+  const requestedBot = String(args?.bot_name ?? '').trim();
+  if (boundBot && requestedBot && requestedBot.toLowerCase() !== boundBot.toLowerCase()) {
+    return {
+      isError: true,
+      content: [{
+        type: 'text',
+        text: `安全拦截：当前 wecom_notify 已绑定至 Bot「${boundBot}」，禁止跨通道推送至「${requestedBot}」。`,
+      }],
+    };
+  }
+  const effectiveBotName = boundBot || requestedBot || undefined;
+
   const fetchFn = typeof opts?.fetchImpl === 'function' ? opts.fetchImpl : globalThis.fetch;
   const rtPath = runtimeFilePath(env);
   let desc;
@@ -109,7 +138,7 @@ export async function invokeLocalNotify(args = {}, opts = {}) {
         card: args.card,
         file_path: args.file_path,
         file_paths: args.file_paths,
-        bot_name: args.bot_name,
+        bot_name: effectiveBotName,
         chat_target: args.chat_target ?? args.chat_key,
         task_tag: args.task_tag,
       }),

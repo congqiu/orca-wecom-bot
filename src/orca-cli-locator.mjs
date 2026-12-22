@@ -529,12 +529,31 @@ export async function checkOrcaBotHealth({ botName, runCli = defaultOrcaCliExecu
   return { ok: false, error: `Orca CLI 检测失败：${summarizeCliFailure(chatsRes)}` };
 }
 
-export function buildMcpShellCommand(scriptPath, { nodeBin = 'node' } = {}) {
-  const quote = (v) => {
-    const s = String(v ?? '').trim();
-    return /\s/.test(s) ? `"${s.replace(/"/g, '\\"')}"` : s;
-  };
-  return `${quote(nodeBin || 'node')} ${quote(scriptPath)}`;
+export function quoteShellArg(raw, { platform = process.platform } = {}) {
+  const s = String(raw ?? '').replace(/[\r\n\0]/g, '').trim();
+  if (!s) return platform === 'win32' ? '""' : "''";
+  if (platform === 'win32') {
+    if (/^[A-Za-z0-9_./\\:@=-]+$/.test(s)) return s;
+    return `"${s.replace(/%/g, '%%').replace(/"/g, '\\"')}"`;
+  }
+  if (/^[A-Za-z0-9_./:@=-]+$/.test(s)) return s;
+  return `'${s.replace(/'/g, "'\\''")}'`;
+}
+
+export function buildMcpShellCommand(scriptPath, {
+  nodeBin = 'node',
+  botName = '',
+  platform = process.platform,
+} = {}) {
+  const parts = [
+    quoteShellArg(nodeBin || 'node', { platform }),
+    quoteShellArg(scriptPath, { platform }),
+  ];
+  const cleanBot = String(botName ?? '').replace(/[\r\n\0]/g, '').trim();
+  if (cleanBot) {
+    parts.push('--bot', quoteShellArg(cleanBot, { platform }));
+  }
+  return parts.join(' ');
 }
 
 export function parsePluginKeyFromList(parsed, { pluginId = 'wecom-bot', pluginRoot = '' } = {}) {
@@ -598,7 +617,7 @@ export async function mountNotifyMcp({
   if (!script) return { ok: false, error: '主动通知 MCP 脚本路径未就绪。' };
 
   const nodeExe = nodeBin || locateNodeRuntime();
-  const cmdStr = buildMcpShellCommand(script, { nodeBin: nodeExe });
+  const cmdStr = buildMcpShellCommand(script, { nodeBin: nodeExe, botName: bot });
 
   const addRes = await runCli(['bot', 'tools', 'add', cmdStr, '--name', NOTIFY_MCP_NAME, '--bot', bot]);
   if (addRes.notFound) {

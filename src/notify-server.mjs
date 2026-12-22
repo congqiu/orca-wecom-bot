@@ -6,6 +6,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { promises as fs } from 'node:fs';
 
+import { scrubSecrets } from './sanitize.mjs';
+
 const MAX_BODY_BYTES = 256 * 1024;
 
 export function resolveBridgeHome(env = process.env) {
@@ -131,13 +133,25 @@ function writeJson(res, status, payload) {
   res.end(JSON.stringify(payload));
 }
 
-export function buildNotifyHttpHandler({ token, onNotify }) {
+function isLoopbackHostHeader(rawHost) {
+  const s = String(rawHost ?? '').trim();
+  if (!s) return true;
+  const hostOnly = s.replace(/:\d+$/, '').toLowerCase();
+  return hostOnly === '127.0.0.1' || hostOnly === 'localhost';
+}
+
+export function buildNotifyHttpHandler({ token, onNotify, getSecrets = () => [] }) {
   return (req, res) => {
     const method = String(req.method || '').toUpperCase();
     const urlPath = String(req.url || '').split('?')[0];
 
     if (method !== 'POST' || (urlPath !== '/notify' && urlPath !== '/callback/notify')) {
       writeJson(res, 404, { ok: false, error: 'not_found' });
+      return;
+    }
+
+    if (!isLoopbackHostHeader(req.headers?.host)) {
+      writeJson(res, 403, { ok: false, error: 'forbidden_host' });
       return;
     }
 
@@ -181,19 +195,22 @@ export function buildNotifyHttpHandler({ token, onNotify }) {
         } else {
           writeJson(res, Number(result?.status) || 400, {
             ok: false,
-            error: String(result?.error || 'notify_failed'),
+            error: scrubSecrets(String(result?.error || 'notify_failed'), getSecrets()),
           });
         }
       } catch (err) {
-        writeJson(res, 500, { ok: false, error: String(err?.message || 'internal_error') });
+        writeJson(res, 500, {
+          ok: false,
+          error: scrubSecrets(String(err?.message || 'internal_error'), getSecrets()),
+        });
       }
     });
   };
 }
 
-export async function startLoopbackNotifyServer({ port = 0, onNotify } = {}) {
+export async function startLoopbackNotifyServer({ port = 0, onNotify, getSecrets = () => [] } = {}) {
   const token = crypto.randomBytes(32).toString('hex');
-  const handler = buildNotifyHttpHandler({ token, onNotify });
+  const handler = buildNotifyHttpHandler({ token, onNotify, getSecrets });
   const server = http.createServer(handler);
 
   await new Promise((resolve, reject) => {

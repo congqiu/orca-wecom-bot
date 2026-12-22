@@ -94,7 +94,6 @@ async function fetchJson(url, { fetchImpl = null, env = process.env, timeoutMs =
   if (typeof fetchImpl === 'function') {
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), timeoutMs);
-    timer?.unref?.();
     try {
       const res = await fetchImpl(url, { method: 'GET', signal: ctrl.signal });
       status = Number(res?.status ?? 0);

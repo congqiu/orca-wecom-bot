@@ -68,7 +68,6 @@ export function openProxyConnectTunnel(proxyUrl, targetHost, targetPort, timeout
     const timer = setTimeout(() => {
       req.destroy(new Error('HTTP 代理 CONNECT 隧道超时'));
     }, timeoutMs);
-    timer?.unref?.();
 
     req.once('connect', (res, socket, head) => {
       clearTimeout(timer);
@@ -282,7 +281,6 @@ function executeSingleHopRequest(target, {
       destroyInFlight();
       finishErr(new Error(`HTTP 请求超时 (${budgetMs}ms)`));
     }, budgetMs);
-    hopTimer?.unref?.();
 
     const run = async () => {
       if (activeProxyUrl) {
@@ -453,7 +451,8 @@ export async function requestHttpBuffer(urlStr, {
     }
 
     const elapsed = Date.now() - startedAt;
-    const remainMs = Math.max(200, timeoutMs - elapsed);
+    const minBudgetMs = Math.min(200, Math.max(10, Number(timeoutMs) || 200));
+    const remainMs = Math.max(minBudgetMs, timeoutMs - elapsed);
     const proxyUrl = resolveEnvProxyUrl(target, env);
     const forceProxy = env?.ORCA_WECOM_FORCE_PROXY === '1' && Boolean(proxyUrl);
 

@@ -1549,10 +1549,27 @@
     '   - 当 `消息来源` 为 `企业微信群聊` 时，结合最近一次注入的 `发言人` 字段区分不同成员的接力提问与上下文，针对当前发言人的诉求清晰作答。'
   ].join('\n');
 
+  function quotePosixShellToken(raw) {
+    var s = String(raw == null ? '' : raw).replace(/[\r\n\0]/g, '').trim();
+    if (!s) return "''";
+    if (/^[A-Za-z0-9_./:@=-]+$/.test(s)) return s;
+    return "'" + s.replace(/'/g, "'\\''") + "'";
+  }
+
+  function quoteWinShellToken(raw) {
+    var s = String(raw == null ? '' : raw).replace(/[\r\n\0]/g, '').trim();
+    if (!s) return '""';
+    if (/^[A-Za-z0-9_./\\:@=-]+$/.test(s)) return s;
+    return '"' + s.replace(/%/g, '%%').replace(/"/g, '\\"') + '"';
+  }
+
   function formatMcpCliCmd(c) {
+    var isWin = /^Win/i.test((typeof navigator !== 'undefined' && navigator.platform) || '');
+    var quoteFn = isWin ? quoteWinShellToken : quotePosixShellToken;
     var script = (ui.snap && ui.snap.mcpScriptPath) || '~/.orca-wecom-bot/notify-mcp.mjs';
-    var botArg = /^[A-Za-z0-9_.:-]+$/.test(c.botName || '') ? c.botName : ('"' + String(c.botName || '').replace(/"/g, '\\"') + '"');
-    return 'orca bot tools add "node ' + script + '" --name wecom-notify --bot ' + botArg;
+    var rawBot = String((c && c.botName) || '').replace(/[\r\n\0]/g, '').trim();
+    var innerCmd = 'node ' + quoteFn(script) + (rawBot ? (' --bot ' + quoteFn(rawBot)) : '');
+    return 'orca bot tools add ' + quoteFn(innerCmd) + ' --name wecom-notify' + (rawBot ? (' --bot ' + quoteFn(rawBot)) : '');
   }
 
   function renderLogs(entries) {

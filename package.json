@@ -3,7 +3,16 @@
   "version": "0.1.0",
   "private": true,
   "description": "通过本机 Orca CLI 将每个 Orca Bot 原生直连到企业微信（WeCom）智能机器人的零依赖插件",
+  "author": "congqiu",
   "license": "Apache-2.0",
+  "homepage": "https://github.com/congqiu/orca-wecom-bot",
+  "repository": "https://github.com/congqiu/orca-wecom-bot",
+  "keywords": [
+    "orca",
+    "orca-plugin",
+    "wecom",
+    "enterprise-wechat"
+  ],
   "type": "module",
   "main": "src/worker.mjs",
   "engines": {

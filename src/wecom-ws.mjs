@@ -338,7 +338,6 @@ export class Http1WebSocket {
       if (switchToFallbackProxy()) return;
       this.#abortWithError(new Error(`WebSocket 握手超时 (${attemptBudgetMs}ms)`));
     }, attemptBudgetMs);
-    this.#handshakeTimer?.unref?.();
 
     let rawTunnel = null;
     if (activeProxyUrl) {
@@ -888,8 +887,7 @@ export class WeComGatewayClient {
           const expMs = Math.min(2500, retryBaseDelayMs * (2 ** (attempt - 1)));
           const jitterMs = Math.max(1, Math.round(expMs * (0.8 + Math.random() * 0.4)));
           await new Promise((r) => {
-            const t = setTimeout(r, jitterMs);
-            t?.unref?.();
+            setTimeout(r, jitterMs);
           });
           if (chunkError || !this.#active) return;
         }
@@ -1182,7 +1180,6 @@ export class WeComGatewayClient {
         this.#pendingAcks.delete(reqId);
         resolve({ ok: false, timedOut: true, error: `等待企业微信网关应答超时（${budgetMs}ms）` });
       }, budgetMs);
-      timer?.unref?.();
 
       this.#pendingAcks.set(reqId, {
         resolve,

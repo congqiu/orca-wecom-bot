@@ -337,6 +337,9 @@ export function isDisallowedDownloadUrl(urlStr, { allowHttp = false, allowPrivat
   }
   const ipReason = isBlockedIpAddress(bareHost, { allowPrivateNetwork });
   if (ipReason) return ipReason;
+  if (!allowPrivateNetwork && !net.isIP(bareHost) && !bareHost.includes('.')) {
+    return `安全拦截：禁止从内网单标签主机名拉取外部媒体 (${bareHost})`;
+  }
   return null;
 }
 
@@ -476,7 +479,6 @@ export async function downloadAndStageWeComMedia({
     signal.addEventListener('abort', onExternalAbort, { once: true });
   }
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
-  timer?.unref?.();
 
   let rawBuffer;
   let disposition = '';
@@ -848,30 +850,80 @@ function expandLocalFileInput(rawSpec, env = process.env) {
   return s;
 }
 
+function resolvePathWithExistingAncestorSync(inputPath) {
+  const abs = path.isAbsolute(inputPath) ? path.normalize(inputPath) : inputPath;
+  try {
+    return fs.realpathSync(abs);
+  } catch {
+    // 若末级文件或子目录尚未创建，向上回溯到最近已存在的祖先目录做 realpath，
+    // 兼容 macOS (/tmp -> /private/tmp) 与 Windows 8.3 短路径 (RUNNER~1 -> runneradmin)
+    const tail = [];
+    let cur = abs;
+    while (cur) {
+      const parent = path.dirname(cur);
+      if (!parent || parent === cur) break;
+      tail.unshift(path.basename(cur));
+      cur = parent;
+      try {
+        const realParent = fs.realpathSync(cur);
+        return path.join(realParent, ...tail);
+      } catch { /* keep walking up */ }
+    }
+    try {
+      if (!/^[a-zA-Z]:[\\/]/.test(inputPath) && path.isAbsolute(inputPath)) {
+        return path.resolve(inputPath);
+      }
+    } catch { /* keep inputPath */ }
+    return inputPath;
+  }
+}
+
+function normalizeRawPathForCompare(rawInput, { caseFold = false } = {}) {
+  const trimmed = String(rawInput ?? '').trim();
+  if (!trimmed) return '';
+  const slashed = trimmed.replace(/\\/g, '/').replace(/\/+$/, '');
+  return caseFold ? slashed.toLowerCase() : slashed;
+}
+
+function normalizeCanonicalPathForCompare(rawInput, { caseFold = false } = {}) {
+  const trimmed = String(rawInput ?? '').trim();
+  if (!trimmed) return '';
+  const canonical = resolvePathWithExistingAncestorSync(trimmed);
+  const slashed = canonical.replace(/\\/g, '/').replace(/\/+$/, '');
+  return caseFold ? slashed.toLowerCase() : slashed;
+}
+
 export function checkOutboundPathSafety(resolvedPath, env = process.env) {
   const norm = String(resolvedPath ?? '').replace(/\\/g, '/');
   const lower = norm.toLowerCase();
   const base = norm.split('/').pop() || path.basename(norm);
   const baseLower = base.toLowerCase();
+  const caseFold = process.platform === 'win32' || process.platform === 'darwin' || /^[a-z]:\//i.test(norm);
+  const rawTarget = normalizeRawPathForCompare(resolvedPath, { caseFold });
+  const cmpTarget = normalizeCanonicalPathForCompare(resolvedPath, { caseFold });
 
   // 禁止导出插件本地鉴权描述符与常见密钥/系统敏感文件
   if (
     lower.startsWith('/etc/')
     || lower.startsWith('/private/etc/')
+    || lower.startsWith('/proc/')
+    || lower.startsWith('/var/run/secrets/')
+    || lower.startsWith('/run/secrets/')
     || /^[a-z]:\/windows\/(?:system32\/config|repair)(?:\/|$)/i.test(lower)
   ) {
-    return '安全拦截：禁止向企业微信上传系统配置目录中的敏感文件';
+    return '安全拦截：禁止向企业微信上传系统配置或运行时密钥目录中的敏感文件';
   }
   if (baseLower === '.git' || lower.endsWith('/.git')) {
     return '安全拦截：禁止向企业微信上传 Git 仓库元数据目录 (.git)';
   }
   const blockedDirSegments = [
     '/.git/', '/.svn/', '/.hg/',
-    '/.ssh/', '/.gnupg/', '/.aws/', '/.kube/', '/.docker/',
+    '/.ssh/', '/.gnupg/', '/.aws/', '/.kube/', '/.docker/', '/.terraform.d/',
     '/.orca/', '/.hermes/', '/.config/orca/', '/.config/git/',
     '/.config/gh/', '/.config/gcloud/', '/.gcloud/', '/.aliyun/', '/.azure/', '/.oci/',
     '/.claude/', '/.codex/', '/.gemini/', '/.cursor/', '/.continue/',
     '/.local/share/keyrings/', '/.password-store/',
+    '/.cargo/credentials', '/.gem/credentials', '/.m2/settings.xml',
     '/.config/google-chrome/', '/.config/chromium/', '/.mozilla/firefox/',
     '/library/keychains/', '/library/cookies/',
     '/library/application support/google/chrome/', '/library/application support/chromium/',
@@ -882,6 +934,7 @@ export function checkOutboundPathSafety(resolvedPath, env = process.env) {
     '/appdata/local/microsoft/credentials/',
     '/appdata/local/google/chrome/user data/', '/appdata/local/microsoft/edge/user data/',
     '/windows/system32/config/', '/windows/repair/',
+    '/var/run/secrets/', '/run/secrets/',
     '/etc/shadow', '/etc/passwd', '/etc/sudoers', '/private/etc/', '/var/db/',
   ];
   for (const seg of blockedDirSegments) {
@@ -890,16 +943,29 @@ export function checkOutboundPathSafety(resolvedPath, env = process.env) {
     }
   }
 
-  const orcaHomeEnv = String(env?.ORCA_HOME || '').trim().replace(/\\/g, '/').replace(/\/+$/, '');
-  if (orcaHomeEnv && (norm === orcaHomeEnv || norm.startsWith(`${orcaHomeEnv}/`))) {
+  const orcaHomeRaw = normalizeRawPathForCompare(env?.ORCA_HOME, { caseFold });
+  const orcaHomeCmp = normalizeCanonicalPathForCompare(env?.ORCA_HOME, { caseFold });
+  if (
+    (orcaHomeCmp && (cmpTarget === orcaHomeCmp || cmpTarget.startsWith(`${orcaHomeCmp}/`)))
+    || (orcaHomeRaw && (rawTarget === orcaHomeRaw || rawTarget.startsWith(`${orcaHomeRaw}/`)))
+  ) {
     return '安全拦截：禁止上传 Orca 宿主配置目录中的敏感文件';
   }
 
   if (lower.endsWith('/.orca-wecom-bot/runtime.json') || (baseLower === 'runtime.json' && lower.includes('orca-wecom-bot'))) {
     return '安全拦截：禁止上传插件内部鉴权文件 runtime.json';
   }
-  const rtEnv = String(env?.ORCA_WECOM_BOT_RUNTIME || '').trim().replace(/\\/g, '/');
-  if (rtEnv && norm === rtEnv) {
+  const bridgeHomeRaw = normalizeRawPathForCompare(env?.ORCA_WECOM_BOT_HOME, { caseFold });
+  const bridgeHomeCmp = normalizeCanonicalPathForCompare(env?.ORCA_WECOM_BOT_HOME, { caseFold });
+  if (
+    (bridgeHomeCmp && cmpTarget === `${bridgeHomeCmp}/runtime.json`)
+    || (bridgeHomeRaw && rawTarget === `${bridgeHomeRaw}/runtime.json`)
+  ) {
+    return '安全拦截：禁止上传插件内部鉴权文件 runtime.json';
+  }
+  const rtEnvRaw = normalizeRawPathForCompare(env?.ORCA_WECOM_BOT_RUNTIME, { caseFold });
+  const rtEnvCmp = normalizeCanonicalPathForCompare(env?.ORCA_WECOM_BOT_RUNTIME, { caseFold });
+  if ((rtEnvCmp && cmpTarget === rtEnvCmp) || (rtEnvRaw && rawTarget === rtEnvRaw)) {
     return '安全拦截：禁止上传插件内部鉴权文件';
   }
 
@@ -912,9 +978,9 @@ export function checkOutboundPathSafety(resolvedPath, env = process.env) {
 
   if (
     /^\.env(?:\..+)?$/i.test(base)
-    || /^id_(?:rsa|ed25519|ecdsa|dsa)(?:\..+)?$/i.test(base)
-    || /\.(?:pem|key|p12|pfx|kdbx)$/i.test(base)
-    || /^(?:\.npmrc|\.netrc|\.pypirc|\.gitconfig|\.git-credentials|credentials\.json|secrets\.json|hosts\.yml|logins\.json|key4\.db|cookies\.sqlite|login data)$/i.test(base)
+    || /^id_(?:rsa|ed25519|ecdsa|dsa)(?:_sk)?(?:\..+)?$/i.test(base)
+    || /\.(?:pem|key|p8|p12|pfx|jks|keystore|kdbx|ovpn)$/i.test(base)
+    || /^(?:\.npmrc|\.yarnrc\.yml|\.netrc|\.pypirc|\.pgpass|\.my\.cnf|\.s3cfg|\.boto|\.gitconfig|\.git-credentials|credentials\.json|credentials\.toml|secrets\.json|hosts\.yml|logins\.json|key4\.db|cookies\.sqlite|login data)$/i.test(base)
   ) {
     return `安全拦截：禁止向企业微信上传疑似凭证或私钥文件 (${base})`;
   }
@@ -968,7 +1034,7 @@ export async function prepareOutboundLocalMedia(rawPath, { env = process.env, al
       allowedRoots
         .map((r) => String(r ?? '').trim())
         .filter(Boolean)
-        .map((r) => fsp.realpath(r).catch(() => path.resolve(r))),
+        .map((r) => fsp.realpath(r).catch(() => resolvePathWithExistingAncestorSync(path.resolve(r)))),
     );
     if (!isPathWithinAnyRoot(realPath, resolvedRoots)) {
       return {

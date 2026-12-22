@@ -155,6 +155,9 @@ export class WeComBotService {
   async start() {
     this.started = true;
     this.settings = normalizeRuntimeSettings(await this.#loadRuntimeSettings());
+    if (/^ws:\/\//i.test(this.settings.gatewayUrl || '')) {
+      this.logger.warn('当前配置了非加密 ws:// 网关地址，机器人 Secret 与消息将明文传输，请仅在受信任私有内网使用。');
+    }
     await this.#restoreChannels();
     await this.#bootNotifyServer();
     await this.#ensureMcpScript();
@@ -256,6 +259,9 @@ export class WeComBotService {
       this.logger.warn(`配置的 gatewayUrl 无效（${badGw}），已回退默认网关。`);
     }
     this.settings = normalizeRuntimeSettings(raw);
+    if (/^ws:\/\//i.test(this.settings.gatewayUrl || '') && this.settings.gatewayUrl !== prevSettings.gatewayUrl) {
+      this.logger.warn('当前配置了非加密 ws:// 网关地址，机器人 Secret 与消息将明文传输，请仅在受信任私有内网使用。');
+    }
 
     const prevGwUrl = prevSettings.gatewayUrl || DEFAULT_WECOM_GATEWAY;
     const nextGwUrl = this.settings.gatewayUrl || DEFAULT_WECOM_GATEWAY;
@@ -297,6 +303,7 @@ export class WeComBotService {
       const nextServer = await this.startNotifyServer({
         port: targetPort,
         onNotify: (body) => this.handleProactiveNotify(body),
+        getSecrets: () => [...this.#secrets.values()],
       });
       if (this.stopped) {
         await nextServer.close().catch(() => {});
@@ -329,6 +336,7 @@ export class WeComBotService {
       this.notifyServer = await this.startNotifyServer({
         port: this.settings.notifyPort,
         onNotify: (body) => this.handleProactiveNotify(body),
+        getSecrets: () => [...this.#secrets.values()],
       });
       this.notifyServerToken = this.notifyServer.token;
       await saveRuntimeDescriptor({
@@ -2111,8 +2119,25 @@ export class WeComBotService {
         error: `通道「${ch.config.name}」尚无最近活跃会话，也未配置默认推送目标 defaultChatTarget`,
       };
     }
+    if (
+      ch.config.strictAllowlist !== false
+      && chatKindOf(target) === 'single'
+      && target !== ch.config.defaultChatTarget
+      && !evaluateSenderPermission(ch.config, bareChatId(target)).allowed
+    ) {
+      return {
+        ok: false,
+        status: 403,
+        error: `安全拦截：目标单聊用户不在通道「${ch.config.name}」的放行白名单内`,
+      };
+    }
 
     const tag = String(task_tag ?? '').trim();
+    const effectiveOwner = resolveEffectiveOwnerId(ch.config);
+    const allowedRoots = (rawFiles.length > 0 && !this.#canUseOwnerTools(ch, target, effectiveOwner))
+      ? await this.#resolveRestrictedOutboundRoots(ch, target)
+      : null;
+
     if (hasCard) {
       const sent = await this.#pushCardToTarget(ch, target, card, hasMd ? markdown.trim() : '', { taskTag: tag });
       if (!sent.ok) return { ok: false, status: 502, error: scrubSecrets(sent.error || '发送卡片失败') };
@@ -2123,7 +2148,7 @@ export class WeComBotService {
 
     const sentFiles = [];
     for (const fp of rawFiles) {
-      const up = await this.#pushLocalFileToTarget(ch, target, fp, { taskTag: tag });
+      const up = await this.#pushLocalFileToTarget(ch, target, fp, { taskTag: tag, allowedRoots });
       if (!up.ok) {
         return {
           ok: false,

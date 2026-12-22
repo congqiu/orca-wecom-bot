@@ -9,7 +9,9 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const PLUGIN_ROOT = path.resolve(__dirname, '..');
 
 export function setupIsolatedTempHome(prefix = 'orca-wecom-bot-test-') {
-  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  const rawTmpHome = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  let tmpHome = rawTmpHome;
+  try { tmpHome = fs.realpathSync(rawTmpHome); } catch { /* keep rawTmpHome */ }
   process.env.ORCA_WECOM_BOT_HOME = tmpHome;
   delete process.env.ORCA_WECOM_BOT_RUNTIME;
   return {
