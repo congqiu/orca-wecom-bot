@@ -183,6 +183,10 @@ export function parseInboundSlash(rawText) {
   if (/^\/help(?:\s+.*)?$/i.test(stripped)) return { kind: 'help' };
   const apply = /^\/(?:apply|pair|request)(?:\s+([\s\S]*))?$/i.exec(stripped);
   if (apply) return { kind: 'apply', note: String(apply[1] ?? '').trim() };
+  const chats = /^\/(?:chats|chat|sessions)(?:\s+([\s\S]*))?$/i.exec(stripped);
+  if (chats) return { kind: 'chats', arg: String(chats[1] ?? '').trim() };
+  const cron = /^\/(?:cron|auto|automations)(?:\s+([\s\S]*))?$/i.exec(stripped);
+  if (cron) return { kind: 'cron', arg: String(cron[1] ?? '').trim() };
   const ps = /^\/ps(?:\s+(.*))?$/i.exec(stripped);
   if (ps) return { kind: 'ps', arg: String(ps[1] ?? '').trim() };
   const send = /^\/send(?:\s+([\s\S]*))?$/i.exec(stripped);
@@ -205,6 +209,8 @@ export function buildHelpMarkdown({ sessionMode = SESSION_MODES.SHARED, canUseOw
   ];
   if (canUseOwnerTools) {
     lines.push(
+      '- `/chats [序号|home|new 标题|rename 标题]`：查看并切换桌面 Bot 会话标签页（仅本人单聊）。',
+      '- `/cron [run|pause|resume|runs|add|rm]`：管理与触发本机 Orca 定时自动化任务（仅本人单聊）。',
       '- `/ps`：查看本机 Orca 活跃 Worktree、终端与排队进度（仅本人单聊）。',
       '- `/send <本机文件绝对路径>`：将本机图片、视频或文件分片上传并发送到当前私聊（仅本人单聊）。',
     );

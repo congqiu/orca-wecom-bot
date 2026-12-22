@@ -36,9 +36,18 @@ import {
 } from './notify-server.mjs';
 import {
   EMPTY_BASELINE_WATERMARK, allocateBotSession, bareSessionId, checkOrcaBotHealth,
-  defaultOrcaCliExecutor, detectAsyncFollowUp, inspectWorktreesMarkdown, listOrcaBots,
-  mountNotifyMcp, openPluginPanel, resolveBotHomeSession, resolveFocusedTarget, runBotTurn,
+  defaultOrcaCliExecutor, detectAsyncFollowUp, formatSessionSelector,
+  inspectWorktreesMarkdown, listOrcaBots, mountNotifyMcp, openPluginPanel,
+  resolveBotHomeSession, resolveFocusedTarget, runBotTurn,
 } from './orca-bridge.mjs';
+import {
+  CONTROL_CARD_KEYS, buildAutomationsControlCard, buildChatsSelectorCard,
+  buildCronHelpMarkdown, createOrcaAutomation, inspectOrcaAutomationRuns,
+  listBotChatSessions, listOrcaAutomations, parseChatsCommandArg,
+  parseCronCommandArg, readSessionRecentPreview, removeOrcaAutomation,
+  renameBotChatSession, resolveTargetChatSession, setOrcaAutomationEnabled,
+  triggerOrcaAutomation,
+} from './orca-control.mjs';
 import { InboundCoalescer } from './inbound-coalescer.mjs';
 import {
   BUILTIN_CARD_KEYS, FOLLOWUP_INTERVAL_MS, FOLLOWUP_STABLE_MS,
@@ -63,7 +72,7 @@ import {
 } from './worker-helpers.mjs';
 
 export {
-  BUILTIN_CARD_KEYS, FOLLOWUP_INTERVAL_MS, FOLLOWUP_STABLE_MS,
+  BUILTIN_CARD_KEYS, CONTROL_CARD_KEYS, FOLLOWUP_INTERVAL_MS, FOLLOWUP_STABLE_MS,
   FOLLOWUP_WATCH_WINDOW_MS, INBOUND_MEDIA_COALESCE_MS,
   INBOUND_PAIR_SETTLE_MS, INBOUND_TEXT_COALESCE_MS,
   INBOX_PRUNE_INTERVAL_MS, InboundCoalescer, MAX_SESSION_SLOTS,
@@ -676,6 +685,25 @@ export class WeComBotService {
     }
   }
 
+  async #resolveChannelBotWorktreePath(ch) {
+    const targetBot = String(ch?.config?.botName ?? '').trim().toLowerCase();
+    if (!targetBot) return '';
+    let bots = this.knownBotsCache.bots;
+    if (!Array.isArray(bots) || bots.length === 0) {
+      bots = await this.#loadKnownBots();
+    }
+    for (const b of bots) {
+      if (!b?.path) continue;
+      if (
+        String(b.name || '').toLowerCase() === targetBot
+        || String(b.displayName || '').toLowerCase() === targetBot
+      ) {
+        return String(b.path).trim();
+      }
+    }
+    return '';
+  }
+
   async #resolveRestrictedOutboundRoots(ch, chatTarget = '') {
     const outboxRoot = path.join(path.dirname(this.mediaInboxRoot), 'outbox');
     const chId = ch?.config?.id || 'default';
@@ -690,23 +718,188 @@ export class WeComBotService {
       ]
       : [resolveScopedMediaDir(outboxRoot, chId, '')];
 
-    const targetBot = String(ch?.config?.botName ?? '').trim().toLowerCase();
-    if (targetBot) {
-      let bots = this.knownBotsCache.bots;
-      if (!Array.isArray(bots) || bots.length === 0) {
-        bots = await this.#loadKnownBots();
-      }
-      for (const b of bots) {
-        if (!b?.path) continue;
-        if (
-          String(b.name || '').toLowerCase() === targetBot
-          || String(b.displayName || '').toLowerCase() === targetBot
-        ) {
-          roots.push(b.path);
-        }
-      }
-    }
+    const botPath = await this.#resolveChannelBotWorktreePath(ch);
+    if (botPath) roots.push(botPath);
     return [...new Set(roots.filter(Boolean))];
+  }
+
+  async #bindChatSlotToSession(ch, chatTarget, targetSessionId, { excludeTicketId = '' } = {}) {
+    await this.#cancelChatTasksAndCloseStreams(ch, chatTarget, {
+      isOwner: true,
+      stopHint: '🔄 已切换对话标签页，本次生成已中止。',
+      cancelPendingHint: '🔄 已切换对话标签页，排队任务已取消。',
+      excludeTicketId,
+    });
+    this.#bumpSlotEpoch(ch, chatTarget);
+    ch.sessions.set(chatTarget, {
+      sessionId: formatSessionSelector(targetSessionId),
+      resetNext: false,
+      watchUntil: 0,
+      replyTarget: chatTarget,
+      watermarkSigs: [],
+      desktopSyncSeeded: false,
+      pendingDraft: null,
+      idlePolls: 0,
+      nextPollAt: 0,
+      updatedAt: new Date(this.now()).toISOString(),
+    });
+    await this.#saveChannelSessions(ch);
+    this.#emitStatusChange();
+    this.pumpQueue(ch).catch(() => {});
+  }
+
+  async #executeChatsCommand(ch, chatTarget, senderId, rawArg = '', { excludeTicketId = '' } = {}) {
+    if (!this.#canUseOwnerTools(ch, chatTarget, senderId)) {
+      return {
+        markdown: '🔒 `/chats` 仅在「个人分身」模式下对已点亮 👑 的创建者本人私聊开放；如需重置当前对话请发送 `/new`。',
+        card: null,
+      };
+    }
+    const cliOpt = this.runCli ? { runCli: this.runCli } : {};
+    const knownSecrets = [...this.#secrets.values()];
+    const curSlot = ch.sessions.get(chatTarget);
+    const activeSessionId = (!curSlot?.resetNext && curSlot?.sessionId) ? curSlot.sessionId : '';
+    const cmd = parseChatsCommandArg(rawArg);
+
+    if (cmd.action === 'list') {
+      const listed = await listBotChatSessions({
+        botName: ch.config.botName,
+        activeSessionId,
+        knownSecrets,
+        ...cliOpt,
+      });
+      const card = (listed.ok && listed.sessions.length > 0)
+        ? buildChatsSelectorCard({
+          botName: ch.config.botName,
+          sessions: listed.sessions,
+          activeBareId: listed.activeBareId,
+        })
+        : null;
+      return { markdown: listed.markdown, card };
+    }
+
+    if (cmd.action === 'new') {
+      const customTitle = cmd.title || '企微 · 独立对话';
+      const occupiedIds = [];
+      for (const [k, v] of ch.sessions.entries()) {
+        if (k !== chatTarget && v?.sessionId) occupiedIds.push(v.sessionId);
+      }
+      const alloc = await allocateBotSession({
+        botName: ch.config.botName,
+        slotLabel: customTitle,
+        occupiedIds,
+        preferHomeChat: false,
+        protectHomeChat: true,
+        forceFresh: true,
+        ...cliOpt,
+      });
+      if (!alloc.ok) {
+        return {
+          markdown: `❌ 新建会话标签页失败：${scrubSecrets(alloc.error || '未知错误', knownSecrets)}`,
+          card: null,
+        };
+      }
+      await this.#bindChatSlotToSession(ch, chatTarget, alloc.sessionId, { excludeTicketId });
+      return {
+        markdown: `➕ 已在 Bot「${ch.config.botName}」新建并切换到会话 **${customTitle}**（\`${bareSessionId(alloc.sessionId)}\`）。`,
+        card: null,
+      };
+    }
+
+    if (cmd.action === 'rename') {
+      let targetSid = activeSessionId;
+      if (!targetSid) {
+        const homeRes = await resolveBotHomeSession({ botName: ch.config.botName, ...cliOpt });
+        if (homeRes.ok) targetSid = homeRes.sessionId;
+      }
+      const ren = await renameBotChatSession({
+        sessionId: targetSid,
+        title: cmd.title,
+        knownSecrets,
+        ...cliOpt,
+      });
+      return {
+        markdown: ren.ok
+          ? `✏️ 已将当前会话（\`${ren.bareId}\`）重命名为 **${ren.title}**。`
+          : `⚠️ ${ren.error}`,
+        card: null,
+      };
+    }
+
+    const listed = await listBotChatSessions({
+      botName: ch.config.botName,
+      activeSessionId,
+      knownSecrets,
+      ...cliOpt,
+    });
+    if (!listed.ok) return { markdown: listed.markdown, card: null };
+
+    const selector = cmd.action === 'home' ? 'home' : cmd.target;
+    const resolved = resolveTargetChatSession(listed.sessions, selector);
+    if (!resolved.ok) {
+      return { markdown: `⚠️ ${resolved.error}`, card: null };
+    }
+
+    const targetSess = resolved.session;
+    await this.#bindChatSlotToSession(ch, chatTarget, targetSess.sessionId, { excludeTicketId });
+    const preview = await readSessionRecentPreview({
+      sessionId: targetSess.sessionId,
+      knownSecrets,
+      ...cliOpt,
+    });
+    const headIcon = targetSess.isHome ? '🏠 已切回主聊天' : '🔄 已切换到会话';
+    return {
+      markdown: `${headIcon} **#${targetSess.index} ${targetSess.title}**（\`${targetSess.bareId}\`）。${preview ? `\n> ${preview}` : ''}`,
+      card: null,
+    };
+  }
+
+  async #executeCronCommand(ch, chatTarget, senderId, rawArg = '') {
+    if (!this.#canUseOwnerTools(ch, chatTarget, senderId)) {
+      return {
+        markdown: '🔒 `/cron` 仅在「个人分身」模式下对已点亮 👑 的创建者本人私聊开放。',
+        card: null,
+      };
+    }
+    const cliOpt = this.runCli ? { runCli: this.runCli } : {};
+    const knownSecrets = [...this.#secrets.values()];
+    const cmd = parseCronCommandArg(rawArg);
+
+    if (cmd.action === 'list') {
+      const listed = await listOrcaAutomations({ knownSecrets, ...cliOpt });
+      const card = (listed.ok && listed.automations.length > 0)
+        ? buildAutomationsControlCard({ automations: listed.automations })
+        : null;
+      return { markdown: listed.markdown, card };
+    }
+    if (cmd.action === 'run') {
+      const res = await triggerOrcaAutomation({ target: cmd.target, knownSecrets, ...cliOpt });
+      return { markdown: res.markdown, card: null };
+    }
+    if (cmd.action === 'pause' || cmd.action === 'resume' || cmd.action === 'toggle') {
+      const enabled = cmd.action === 'pause' ? false : (cmd.action === 'resume' ? true : null);
+      const res = await setOrcaAutomationEnabled({ target: cmd.target, enabled, knownSecrets, ...cliOpt });
+      return { markdown: res.markdown, card: null };
+    }
+    if (cmd.action === 'runs') {
+      const res = await inspectOrcaAutomationRuns({ target: cmd.target, knownSecrets, ...cliOpt });
+      return { markdown: res.markdown, card: null };
+    }
+    if (cmd.action === 'remove') {
+      const res = await removeOrcaAutomation({ target: cmd.target, knownSecrets, ...cliOpt });
+      return { markdown: res.markdown, card: null };
+    }
+    if (cmd.action === 'add') {
+      const botWsPath = await this.#resolveChannelBotWorktreePath(ch);
+      const res = await createOrcaAutomation({
+        rawSpec: cmd.rawSpec,
+        botWorktreePath: botWsPath,
+        knownSecrets,
+        ...cliOpt,
+      });
+      return { markdown: res.markdown, card: null };
+    }
+    return { markdown: buildCronHelpMarkdown(), card: null };
   }
 
   async #recordLastTarget(ch, chatTarget) {
@@ -1343,6 +1536,56 @@ export class WeComBotService {
       }
     }
 
+    // Phase 2：手机端会话切换卡片 (__wecom_chats:*) 与定时任务控制卡片 (__wecom_cron:*)
+    if (
+      parsed.eventKey === CONTROL_CARD_KEYS.CHATS_SWITCH
+      || parsed.eventKey === CONTROL_CARD_KEYS.CHATS_NEW
+      || parsed.eventKey === CONTROL_CARD_KEYS.CRON_RUN
+      || parsed.eventKey === CONTROL_CARD_KEYS.CRON_TOGGLE
+      || parsed.eventKey === CONTROL_CARD_KEYS.CRON_RUNS
+    ) {
+      await ch.coalescer.flushTarget(chatTarget);
+      if (!this.#canUseOwnerTools(ch, chatTarget, senderId)) {
+        await this.#pushMarkdownToTarget(
+          ch,
+          chatTarget,
+          '🔒 会话切换与定时自动化管控仅在「个人分身」模式下对已点亮 👑 的创建者本人私聊开放。',
+        ).catch(() => {});
+        return;
+      }
+      if (callbackReqId) {
+        const { card: ackCard } = buildClickedTemplateCardUpdate(cached?.card, { ...parsed, aheadCount: 0 });
+        const upRes = await ch.gateway?.updateTemplateCard(callbackReqId, ackCard);
+        if (upRes?.ok && parsed.taskId && cached) cached.card = ackCard;
+      }
+      const resolvePickedOption = (qKey) => (
+        parsed.selectedItems.find((s) => s.questionKey === qKey)?.optionIds?.[0]
+        || parsed.selectedItems[0]?.optionIds?.[0]
+        || String(cached?.card?.button_selection?.selected_id ?? '').trim()
+      );
+
+      let out;
+      if (parsed.eventKey === CONTROL_CARD_KEYS.CHATS_NEW) {
+        out = await this.#executeChatsCommand(ch, chatTarget, senderId, 'new');
+      } else if (parsed.eventKey === CONTROL_CARD_KEYS.CHATS_SWITCH) {
+        const pickedSid = resolvePickedOption(CONTROL_CARD_KEYS.CHATS_QUESTION_KEY);
+        out = await this.#executeChatsCommand(ch, chatTarget, senderId, pickedSid ? `switch ${pickedSid}` : 'list');
+      } else if (parsed.eventKey === CONTROL_CARD_KEYS.CRON_RUN) {
+        const pickedAutoId = resolvePickedOption(CONTROL_CARD_KEYS.CRON_QUESTION_KEY);
+        out = await this.#executeCronCommand(ch, chatTarget, senderId, pickedAutoId ? `run ${pickedAutoId}` : 'list');
+      } else if (parsed.eventKey === CONTROL_CARD_KEYS.CRON_TOGGLE) {
+        const pickedAutoId = resolvePickedOption(CONTROL_CARD_KEYS.CRON_QUESTION_KEY);
+        out = await this.#executeCronCommand(ch, chatTarget, senderId, pickedAutoId ? `toggle ${pickedAutoId}` : 'list');
+      } else {
+        const pickedAutoId = resolvePickedOption(CONTROL_CARD_KEYS.CRON_QUESTION_KEY);
+        out = await this.#executeCronCommand(ch, chatTarget, senderId, pickedAutoId ? `runs ${pickedAutoId}` : 'runs');
+      }
+      if (out?.markdown) {
+        await this.#pushMarkdownToTarget(ch, chatTarget, out.markdown).catch(() => {});
+      }
+      return;
+    }
+
     await ch.coalescer.flushTarget(chatTarget);
     const aheadEstimate = ch.queue.tasks.length;
     const { card: updatedCard, cardTitle, clickedLabel, optionLabels } = buildClickedTemplateCardUpdate(
@@ -1634,6 +1877,39 @@ export class WeComBotService {
           this.#emitStatusChange();
           this.pumpQueue(ch).catch(() => {});
           await replyFast('🧹 已为你重置会话，下一条消息将在 Orca Bot 中开启全新的独立对话。');
+          return;
+        }
+
+        if (slash?.kind === 'chats' || slash?.kind === 'cron') {
+          await ch.coalescer.flushTarget(chatTarget);
+          if (!this.#canUseOwnerTools(ch, chatTarget, senderId)) {
+            const cmdName = slash.kind === 'chats' ? '/chats' : '/cron';
+            const extra = slash.kind === 'chats' ? '；如需重置当前对话请发送 `/new`' : '';
+            await replyFast(`🔒 \`${cmdName}\` 仅在「个人分身」模式下对已点亮 👑 的创建者本人私聊开放${extra}。`);
+            return;
+          }
+          const streamId = preStreamId || `${slash.kind}_${callbackReqId}`;
+          if (callbackReqId) {
+            ticket.streamClosed = true;
+            const waitHint = slash.kind === 'chats'
+              ? '⏳ 正在同步本机 Orca 会话标签页…'
+              : '⏳ 正在执行 Orca 定时自动化操作…';
+            await ch.gateway?.replyStream(callbackReqId, waitHint, { streamId, finish: false });
+          }
+          const res = slash.kind === 'chats'
+            ? await this.#executeChatsCommand(ch, chatTarget, senderId, slash.arg, { excludeTicketId: ticket.id })
+            : await this.#executeCronCommand(ch, chatTarget, senderId, slash.arg);
+          const done = callbackReqId
+            ? await ch.gateway?.replyStream(callbackReqId, res.markdown, { streamId, finish: true })
+            : null;
+          if (!done?.ok) {
+            await this.#pushMarkdownToTarget(ch, chatTarget, res.markdown);
+          }
+          if (res.card) {
+            await this.#pushCardToTarget(ch, chatTarget, res.card, '', {
+              taskTag: slash.kind === 'chats' ? '会话切换' : '定时自动化',
+            }).catch(() => {});
+          }
           return;
         }
 
