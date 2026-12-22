@@ -5,13 +5,15 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import { after, describe, test } from 'node:test';
+import zlib from 'node:zlib';
 
 import {
   WECOM_UPLOAD_MIN_BYTES, checkOutboundPathSafety, decodeWeComAesKey,
   decryptWeComMedia, downloadAndStageWeComMedia, encryptWeComMedia,
-  extractOutboundMediaDirectives, isBlockedIpAddress, isDisallowedDownloadUrl,
-  isPathWithinAnyRoot, parseContentDispositionFilename, pkcs7Pad32, pkcs7Unpad32,
-  prepareOutboundLocalMedia, sniffMediaExtension,
+  enrichInboundMediaQuote, extractOutboundMediaDirectives, isBlockedIpAddress,
+  isDisallowedDownloadUrl, isPathWithinAnyRoot, parseContentDispositionFilename,
+  pkcs7Pad32, pkcs7Unpad32, prepareOutboundLocalMedia,
+  resolveInboundMessageContent, sanitizeMediaFilename, sniffMediaExtension,
 } from '../src/wecom-media.mjs';
 import {
   buildNotifyHttpHandler, clearRuntimeDescriptor, installedMcpPath,
@@ -435,6 +437,125 @@ describe('wecom-media.mjs 多模态加解密、全网段抗 SSRF 与出站边界
     const blockedEnv = await prepareOutboundLocalMedia(envSecret);
     assert.equal(blockedEnv.ok, false);
     assert.equal(blockedEnv.blocked, true);
+  });
+
+  test('[Phase 1] 无后缀 Office 文档 (.docx/.xlsx/.pptx) ZIP 容器嗅探还原 + video 视频加解密入站与出站指令', async () => {
+    const buildMinimalZip = (entries) => {
+      const localParts = [];
+      const centralParts = [];
+      let offset = 0;
+      for (const ent of entries) {
+        const nameBuf = Buffer.from(ent.name, 'utf8');
+        const rawData = Buffer.from(ent.content || '', 'utf8');
+        const deflate = Boolean(ent.deflate);
+        const compData = deflate ? zlib.deflateRawSync(rawData) : rawData;
+        const method = deflate ? 8 : 0;
+
+        const lfh = Buffer.alloc(30);
+        lfh.writeUInt32LE(0x04034b50, 0);
+        lfh.writeUInt16LE(20, 4);
+        lfh.writeUInt16LE(0, 6);
+        lfh.writeUInt16LE(method, 8);
+        lfh.writeUInt32LE(compData.length, 18);
+        lfh.writeUInt32LE(rawData.length, 22);
+        lfh.writeUInt16LE(nameBuf.length, 26);
+        localParts.push(lfh, nameBuf, compData);
+
+        const cdh = Buffer.alloc(46);
+        cdh.writeUInt32LE(0x02014b50, 0);
+        cdh.writeUInt16LE(20, 4);
+        cdh.writeUInt16LE(20, 6);
+        cdh.writeUInt16LE(method, 10);
+        cdh.writeUInt32LE(compData.length, 20);
+        cdh.writeUInt32LE(rawData.length, 24);
+        cdh.writeUInt16LE(nameBuf.length, 28);
+        cdh.writeUInt32LE(offset, 42);
+        centralParts.push(cdh, nameBuf);
+
+        offset += 30 + nameBuf.length + compData.length;
+      }
+      const cdBuf = Buffer.concat(centralParts);
+      const eocd = Buffer.alloc(22);
+      eocd.writeUInt32LE(0x06054b50, 0);
+      eocd.writeUInt16LE(entries.length, 8);
+      eocd.writeUInt16LE(entries.length, 10);
+      eocd.writeUInt32LE(cdBuf.length, 12);
+      eocd.writeUInt32LE(offset, 16);
+      return Buffer.concat([...localParts, cdBuf, eocd]);
+    };
+
+    const docxZip = buildMinimalZip([
+      { name: '[Content_Types].xml', content: '<Types><Override ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>' },
+      { name: 'word/document.xml', content: '<w:document/>' },
+    ]);
+    const xlsxDeflatedZip = buildMinimalZip([
+      { name: '[Content_Types].xml', content: '<Types><Override ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/></Types>', deflate: true },
+      { name: '_rels/.rels', content: '<Relationships/>', deflate: true },
+    ]);
+    const pptxZip = buildMinimalZip([
+      { name: '_rels/.rels', content: '<Relationships/>' },
+      { name: 'ppt/presentation.xml', content: '<p:presentation/>' },
+    ]);
+    const plainZip = buildMinimalZip([
+      { name: 'bundle/readme.txt', content: 'hello' },
+    ]);
+
+    assert.equal(sniffMediaExtension(docxZip, 'file'), '.docx');
+    assert.equal(sniffMediaExtension(xlsxDeflatedZip, 'file'), '.xlsx');
+    assert.equal(sniffMediaExtension(pptxZip, 'file'), '.pptx');
+    assert.equal(sniffMediaExtension(plainZip, 'file'), '.zip');
+    assert.equal(sanitizeMediaFilename('季度架构评审', docxZip, 'file'), '季度架构评审.docx');
+    assert.equal(sanitizeMediaFilename('attachment.bin', xlsxDeflatedZip, 'file'), 'attachment.xlsx');
+    assert.equal(sanitizeMediaFilename('', pptxZip, 'file'), 'wecom-file.pptx');
+
+    // 视频魔数嗅探（MP4 / MOV / WebM / AVI）+ 入站 video / mixed / quote 解密落盘
+    const mp4Buf = Buffer.from([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, 0x69, 0x73, 0x6f, 0x6d, 0x01, 0x02, 0x03, 0x04]);
+    const movBuf = Buffer.from([0x00, 0x00, 0x00, 0x14, 0x66, 0x74, 0x79, 0x70, 0x71, 0x74, 0x20, 0x20, 0xaa, 0xbb]);
+    const webmBuf = Buffer.from([0x1a, 0x45, 0xdf, 0xa3, 0x93, 0x42, 0x82, 0x88]);
+    const aviBuf = Buffer.from('RIFF   AVI LIST', 'ascii');
+    assert.equal(sniffMediaExtension(mp4Buf, 'video'), '.mp4');
+    assert.equal(sniffMediaExtension(movBuf, 'video'), '.mov');
+    assert.equal(sniffMediaExtension(webmBuf, 'video'), '.webm');
+    assert.equal(sniffMediaExtension(aviBuf, 'video'), '.avi');
+
+    const aesKey = crypto.randomBytes(32).toString('base64').replace(/=+$/, '');
+    const encVideo = encryptWeComMedia(mp4Buf, aesKey);
+    const videoUrl = makeEndpoint('https', 'cdn.wecom.local', '/v/screen_record');
+    const stageOpts = {
+      channelId: 'ch_vid',
+      chatTarget: 'single:alex',
+      inboxRoot: path.join(sandbox.tmpHome, 'video-inbox'),
+      fetchImpl: async () => ({
+        ok: true,
+        status: 200,
+        headers: { get: () => '' },
+        arrayBuffer: async () => encVideo.buffer.slice(encVideo.byteOffset, encVideo.byteOffset + encVideo.byteLength),
+      }),
+    };
+
+    const inboundVideo = await resolveInboundMessageContent({
+      msgtype: 'video',
+      video: { url: videoUrl, aeskey: aesKey },
+    }, stageOpts);
+    assert.equal(inboundVideo.ok, true);
+    assert.equal(inboundVideo.attachments[0].kind, 'video');
+    assert.ok(inboundVideo.attachments[0].filename.endsWith('.mp4'));
+    assert.ok(inboundVideo.promptText.includes('[企业微信发来视频]'));
+    assert.deepEqual(fs.readFileSync(inboundVideo.attachments[0].savedPath), mp4Buf);
+
+    const quotedVideo = await enrichInboundMediaQuote({
+      quote: { msgtype: 'video', video: { url: videoUrl, aeskey: aesKey } },
+    }, null, stageOpts);
+    assert.ok(quotedVideo?.text?.includes('[企业微信发来视频]'));
+
+    const outMp4Path = path.join(sandbox.tmpHome, 'video-inbox', 'demo_out.mp4');
+    fs.writeFileSync(outMp4Path, mp4Buf);
+    const dirExtracted = extractOutboundMediaDirectives(`录屏回放如下：\n[[wecom:video:${outMp4Path}]]`);
+    assert.equal(dirExtracted.files.length, 1);
+    assert.equal(dirExtracted.files[0].preferredKind, 'video');
+    const prepVid = await prepareOutboundLocalMedia(outMp4Path, { preferredKind: 'video' });
+    assert.equal(prepVid.ok, true);
+    assert.equal(prepVid.mediaType, 'video');
   });
 });
 

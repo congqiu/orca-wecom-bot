@@ -10,9 +10,10 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import {
-  RingLogger, clonePlain, describeError, maskToken, newFrameReqId,
-  normalizeChatTarget, parseUserList, sanitizeEnvelopeToken,
-  sanitizeUserAlias, scrubSecrets, splitStreamAndContinuation,
+  RingLogger, clonePlain, composeStreamWithThinkBlock, describeError,
+  maskToken, newFrameReqId, normalizeChatTarget, parseUserList,
+  sanitizeEnvelopeToken, sanitizeUserAlias, scrubSecrets,
+  splitStreamAndContinuation, stripWeComThinkBlocks,
 } from './sanitize.mjs';
 import {
   enrichInboundMediaQuote, extractOutboundMediaDirectives,
@@ -40,39 +41,47 @@ import {
 } from './orca-bridge.mjs';
 import { InboundCoalescer } from './inbound-coalescer.mjs';
 import {
-  FOLLOWUP_INTERVAL_MS, FOLLOWUP_STABLE_MS, FOLLOWUP_WATCH_WINDOW_MS,
-  INBOUND_MEDIA_COALESCE_MS, INBOUND_PAIR_SETTLE_MS, INBOUND_TEXT_COALESCE_MS,
-  INBOX_PRUNE_INTERVAL_MS, MAX_SESSION_SLOTS, PERSIST_DEBOUNCE_MS,
-  PERSIST_WARN_COOLDOWN_MS, PLUGIN_VERSION, QR_CREDENTIAL_HOLD_MS,
-  RUNTIME_DEFAULTS, SESSION_IDLE_TTL_MS, SESSION_MODES, STATELESS_SLOT,
-  STORE_KEYS, STREAM_CLOSE_HINT_MAX_MS, STREAM_SAFE_WINDOW_MS,
-  UNSUPPORTED_MSG_HINT, bareChatId, buildCardCallbackPrompt,
+  BUILTIN_CARD_KEYS, FOLLOWUP_INTERVAL_MS, FOLLOWUP_STABLE_MS,
+  FOLLOWUP_WATCH_WINDOW_MS, INBOUND_MEDIA_COALESCE_MS,
+  INBOUND_PAIR_SETTLE_MS, INBOUND_TEXT_COALESCE_MS,
+  INBOX_PRUNE_INTERVAL_MS, MAX_SESSION_SLOTS, PAIRING_REQUEST_COOLDOWN_MS,
+  PERSIST_DEBOUNCE_MS, PERSIST_WARN_COOLDOWN_MS, PLUGIN_VERSION,
+  QR_CREDENTIAL_HOLD_MS, RUNTIME_DEFAULTS, SESSION_IDLE_TTL_MS,
+  SESSION_MODES, STATELESS_SLOT, STORE_KEYS, STREAM_CLOSE_HINT_MAX_MS,
+  STREAM_SAFE_WINDOW_MS, UNSUPPORTED_MSG_HINT, bareChatId,
+  buildApplicantRequestUpdatedCard, buildCardCallbackPrompt,
   buildChannelSnapshotView, buildChannelTestMarkdown,
-  buildClickedTemplateCardUpdate, buildHelpMarkdown, buildStatusSummary,
+  buildClickedTemplateCardUpdate, buildEnterChatWelcomePayload,
+  buildHelpMarkdown, buildOwnerPairingApprovalCard,
+  buildResolvedOwnerPairingCard, buildStatusSummary,
   canUseOwnerPersonalTools, chatKindOf, computeFollowUpPollDelayMs,
   evaluateSenderPermission, extractChatTarget, formatQueueReceipt,
   mergeCoalescedInboundItems, normalizeChannelConfig, normalizeRuntimeSettings,
-  normalizeSessionMode, parseInboundSlash, parseTemplateCardEvent,
-  pruneSessionSlotsMap, resolveEffectiveOwnerId, validateGatewayUrl,
-  verifyGroupTargetBot,
+  normalizeSessionMode, parseBuiltinPairingAdminKey, parseInboundSlash,
+  parseTemplateCardEvent, pruneSessionSlotsMap, resolveEffectiveOwnerId,
+  validateGatewayUrl, verifyGroupTargetBot,
 } from './worker-helpers.mjs';
 
 export {
-  FOLLOWUP_INTERVAL_MS, FOLLOWUP_STABLE_MS, FOLLOWUP_WATCH_WINDOW_MS,
-  INBOUND_MEDIA_COALESCE_MS, INBOUND_PAIR_SETTLE_MS, INBOUND_TEXT_COALESCE_MS,
-  INBOX_PRUNE_INTERVAL_MS, InboundCoalescer, MAX_SESSION_SLOTS, PERSIST_DEBOUNCE_MS,
-  PERSIST_WARN_COOLDOWN_MS, PLUGIN_VERSION, QR_CREDENTIAL_HOLD_MS,
-  RUNTIME_DEFAULTS, SESSION_IDLE_TTL_MS, SESSION_MODES, STATELESS_SLOT,
-  STORE_KEYS, STREAM_CLOSE_HINT_MAX_MS, STREAM_SAFE_WINDOW_MS,
-  UNSUPPORTED_MSG_HINT, bareChatId, buildCardCallbackPrompt,
+  BUILTIN_CARD_KEYS, FOLLOWUP_INTERVAL_MS, FOLLOWUP_STABLE_MS,
+  FOLLOWUP_WATCH_WINDOW_MS, INBOUND_MEDIA_COALESCE_MS,
+  INBOUND_PAIR_SETTLE_MS, INBOUND_TEXT_COALESCE_MS,
+  INBOX_PRUNE_INTERVAL_MS, InboundCoalescer, MAX_SESSION_SLOTS,
+  PAIRING_REQUEST_COOLDOWN_MS, PERSIST_DEBOUNCE_MS, PERSIST_WARN_COOLDOWN_MS,
+  PLUGIN_VERSION, QR_CREDENTIAL_HOLD_MS, RUNTIME_DEFAULTS,
+  SESSION_IDLE_TTL_MS, SESSION_MODES, STATELESS_SLOT, STORE_KEYS,
+  STREAM_CLOSE_HINT_MAX_MS, STREAM_SAFE_WINDOW_MS, UNSUPPORTED_MSG_HINT,
+  bareChatId, buildApplicantRequestUpdatedCard, buildCardCallbackPrompt,
   buildChannelSnapshotView, buildChannelTestMarkdown,
-  buildClickedTemplateCardUpdate, buildHelpMarkdown, buildStatusSummary,
+  buildClickedTemplateCardUpdate, buildEnterChatWelcomePayload,
+  buildHelpMarkdown, buildOwnerPairingApprovalCard,
+  buildResolvedOwnerPairingCard, buildStatusSummary,
   canUseOwnerPersonalTools, chatKindOf, computeFollowUpPollDelayMs,
   evaluateSenderPermission, extractChatTarget, formatQueueReceipt,
   mergeCoalescedInboundItems, normalizeChannelConfig, normalizeRuntimeSettings,
-  normalizeSessionMode, parseInboundSlash, parseTemplateCardEvent,
-  pruneSessionSlotsMap, resolveEffectiveOwnerId, validateGatewayUrl,
-  verifyGroupTargetBot,
+  normalizeSessionMode, parseBuiltinPairingAdminKey, parseInboundSlash,
+  parseTemplateCardEvent, pruneSessionSlotsMap, resolveEffectiveOwnerId,
+  validateGatewayUrl, verifyGroupTargetBot,
 };
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -449,6 +458,7 @@ export class WeComBotService {
       blockedSenders: [],
       rebootInterruptedChats: [],
       sentCards: new Map(),
+      pairingRequests: new Map(),
       sessions: new Map(),
       sessionEpoch: 0,
       slotEpochs: new Map(),
@@ -856,12 +866,13 @@ export class WeComBotService {
     callbackReqId = '',
     taskTag = '',
     allowedRoots = null,
+    preferredKind = 'auto',
   } = {}) {
     if (!ch?.gateway?.isOnline) return { ok: false, error: '企业微信通道未连接' };
     const chatId = bareChatId(chatTarget);
     if (!chatId) return { ok: false, error: '目标会话无效' };
 
-    const prepared = await prepareOutboundLocalMedia(rawFilePath, { allowedRoots });
+    const prepared = await prepareOutboundLocalMedia(rawFilePath, { allowedRoots, preferredKind });
     if (!prepared.ok) {
       this.logger.warn(`[${ch.config.name}] 准备上传文件失败：${scrubSecrets(prepared.error)}`);
       return prepared;
@@ -879,12 +890,14 @@ export class WeComBotService {
     }
 
     const chatType = chatKindOf(chatTarget) === 'group' ? 2 : 1;
+    const effectiveMediaType = uploaded.type || prepared.mediaType;
+    const kindLabel = effectiveMediaType === 'image' ? '图片' : (effectiveMediaType === 'video' ? '视频' : '文件');
     let sendRes = null;
     if (callbackReqId) {
-      sendRes = await ch.gateway.replyMedia(callbackReqId, uploaded.type || prepared.mediaType, uploaded.mediaId);
+      sendRes = await ch.gateway.replyMedia(callbackReqId, effectiveMediaType, uploaded.mediaId);
     }
     if (!sendRes?.ok) {
-      sendRes = await ch.gateway.pushMedia(chatId, uploaded.type || prepared.mediaType, uploaded.mediaId, { chatType });
+      sendRes = await ch.gateway.pushMedia(chatId, effectiveMediaType, uploaded.mediaId, { chatType });
     }
     if (!sendRes.ok) {
       const errMsg = scrubSecrets(sendRes.error || '发送媒体消息失败');
@@ -893,18 +906,63 @@ export class WeComBotService {
     }
 
     ch.quotes.recordOutbound({
-      text: `[已发送${prepared.mediaType === 'image' ? '图片' : '文件'}: ${prepared.filename}]`,
+      text: `[已发送${kindLabel}: ${prepared.filename}]`,
       chatTarget,
       taskTag,
     });
-    this.logger.info(`[${ch.config.name}] 已上传并发送${prepared.mediaType === 'image' ? '图片' : '文件'}「${prepared.filename}」（${prepared.sizeText} · ${uploaded.chunks} 片）→ ${chatTarget}`);
+    this.logger.info(`[${ch.config.name}] 已上传并发送${kindLabel}「${prepared.filename}」（${prepared.sizeText} · ${uploaded.chunks} 片）→ ${chatTarget}`);
     return {
       ok: true,
       filename: prepared.filename,
-      mediaType: uploaded.type || prepared.mediaType,
+      mediaType: effectiveMediaType,
       mediaId: uploaded.mediaId,
       chunks: uploaded.chunks,
     };
+  }
+
+  async #dispatchPairingRequestToOwner(ch, { applicantId = '', applicantName = '', note = '' } = {}) {
+    const uid = String(applicantId ?? '').trim();
+    const effectiveOwnerId = resolveEffectiveOwnerId(ch?.config);
+    if (!uid || !effectiveOwnerId || uid === effectiveOwnerId || !ch?.gateway?.isOnline) {
+      return { sent: false, alreadyPending: false };
+    }
+    const nowTs = this.now();
+    const cleanAlias = sanitizeUserAlias(note || applicantName || '');
+    const prev = ch.pairingRequests.get(uid);
+    if (prev && (nowTs - Number(prev.lastSentAt || 0)) < PAIRING_REQUEST_COOLDOWN_MS) {
+      if (cleanAlias) prev.alias = cleanAlias;
+      return { sent: false, alreadyPending: true };
+    }
+    const card = buildOwnerPairingApprovalCard({
+      channelName: ch.config.name,
+      botName: ch.config.botName,
+      applicantId: uid,
+      applicantName,
+      note,
+      nowTs,
+    });
+    const pushed = await this.#pushCardToTarget(
+      ch,
+      `single:${effectiveOwnerId}`,
+      card,
+      `[白名单访问申请] ${cleanAlias ? `${cleanAlias} (${uid})` : uid}`,
+      { taskTag: '白名单审批' },
+    );
+    if (!pushed.ok) {
+      this.logger.warn(`[${ch.config.name}] 推送白名单审批卡片至管理员失败：${scrubSecrets(pushed.error || '')}`);
+      return { sent: false, alreadyPending: false };
+    }
+    ch.pairingRequests.set(uid, {
+      lastSentAt: nowTs,
+      alias: cleanAlias || prev?.alias || '',
+      taskId: pushed.taskId || card.task_id,
+    });
+    if (ch.pairingRequests.size > 100) {
+      const oldest = ch.pairingRequests.keys().next().value;
+      if (oldest) ch.pairingRequests.delete(oldest);
+    }
+    this.logger.info(`[${ch.config.name}] 已向创建者推送白名单审批卡片（申请人：${maskToken(uid)}）`);
+    return { sent: true, alreadyPending: false };
   }
 
   // ------------------------------------------------------------------ 入站消息路由
@@ -1060,9 +1118,60 @@ export class WeComBotService {
     return { ...mergedCancelled, touchedSessions };
   }
 
+  async #handleEnterChatEvent(ch, body, callbackReqId) {
+    const msgId = String(body?.msgid ?? body?.msg_id ?? '').trim();
+    if (msgId) {
+      if (!ch.dedupe.acceptOnce(msgId)) return;
+      this.#scheduleSaveChannelDedupe(ch);
+    }
+    const senderId = String(body?.from?.userid ?? body?.userid ?? '').trim();
+    const chatTarget = extractChatTarget(body) || (senderId ? `single:${senderId}` : '');
+    const perm = evaluateSenderPermission(ch.config, senderId);
+    if (!perm.allowed) {
+      if (senderId) {
+        ch.blockedSenders = [senderId, ...ch.blockedSenders.filter((u) => u !== senderId)].slice(0, 6);
+        this.#emitStatusChange();
+      }
+    } else if (chatTarget) {
+      this.#recordLastTarget(ch, chatTarget).catch(() => {});
+    }
+    if (!callbackReqId) return;
+
+    const welcomePayload = buildEnterChatWelcomePayload({
+      config: ch.config,
+      senderId,
+      allowed: perm.allowed,
+      permReply: perm.reply,
+      canUseOwnerTools: perm.allowed && this.#canUseOwnerTools(ch, chatTarget || 'single', senderId),
+    });
+    if (welcomePayload.msgtype === 'template_card' && welcomePayload.template_card?.task_id) {
+      const tid = welcomePayload.template_card.task_id;
+      ch.sentCards.set(tid, {
+        card: welcomePayload.template_card,
+        chatTarget,
+        taskTag: '欢迎卡片',
+        summaryText: '',
+        sentAt: this.now(),
+      });
+      if (ch.sentCards.size > 120) {
+        const oldestKey = ch.sentCards.keys().next().value;
+        if (oldestKey) ch.sentCards.delete(oldestKey);
+      }
+    }
+    const wRes = await ch.gateway?.replyWelcome(callbackReqId, welcomePayload);
+    if (!wRes?.ok && welcomePayload.msgtype === 'template_card') {
+      const fallbackTxt = welcomePayload.template_card?.sub_title_text || `👋 欢迎使用 ${ch.config.name || 'Orca 助手'}`;
+      await ch.gateway?.replyWelcome(callbackReqId, fallbackTxt).catch(() => {});
+    }
+  }
+
   async #handleGatewayEvent(ch, body, headers) {
     const callbackReqId = String(headers?.req_id ?? headers?.reqId ?? '').trim();
     const parsed = parseTemplateCardEvent(body);
+    if (parsed.eventType === 'enter_chat') {
+      await this.#handleEnterChatEvent(ch, body, callbackReqId);
+      return;
+    }
     if (parsed.eventType !== 'template_card_event') {
       return;
     }
@@ -1080,6 +1189,36 @@ export class WeComBotService {
 
     const senderId = String(body?.from?.userid ?? body?.userid ?? '').trim();
     const perm = evaluateSenderPermission(ch.config, senderId);
+
+    // 未授权成员在 enter_chat 欢迎卡上点击「🙋 申请访问权限」：向已点亮 👑 的管理员私聊推送一键审批卡
+    if (parsed.eventKey === BUILTIN_CARD_KEYS.PAIR_APPLY) {
+      if (perm.allowed) {
+        if (callbackReqId) {
+          const alreadyOkCard = buildApplicantRequestUpdatedCard(cached?.card, { alreadyPending: false, taskId: parsed.taskId });
+          alreadyOkCard.sub_title_text = '✅ 你已在当前机器人的白名单内，直接发送消息即可对话。';
+          alreadyOkCard.button_list = [{ text: '✓ 已获得访问权限', style: 1, key: BUILTIN_CARD_KEYS.PAIR_APPLY }];
+          await ch.gateway?.updateTemplateCard(callbackReqId, alreadyOkCard).catch(() => {});
+        }
+        return;
+      }
+      if (senderId) {
+        ch.blockedSenders = [senderId, ...ch.blockedSenders.filter((u) => u !== senderId)].slice(0, 6);
+        this.#emitStatusChange();
+      }
+      const pairRes = await this.#dispatchPairingRequestToOwner(ch, {
+        applicantId: senderId,
+        applicantName: body?.from?.name ?? body?.from?.alias ?? '',
+      });
+      if (callbackReqId) {
+        const updatedReqCard = buildApplicantRequestUpdatedCard(cached?.card, {
+          alreadyPending: Boolean(pairRes.alreadyPending),
+          taskId: parsed.taskId,
+        });
+        await ch.gateway?.updateTemplateCard(callbackReqId, updatedReqCard).catch(() => {});
+      }
+      return;
+    }
+
     if (!perm.allowed) {
       if (senderId) {
         ch.blockedSenders = [senderId, ...ch.blockedSenders.filter((u) => u !== senderId)].slice(0, 6);
@@ -1090,6 +1229,119 @@ export class WeComBotService {
     }
 
     this.#recordLastTarget(ch, chatTarget).catch(() => {});
+
+    // 管理员手机端点击白名单审批卡片（严格校验单聊 + senderId === effectiveOwnerId）
+    const adminDecision = parseBuiltinPairingAdminKey(parsed.eventKey);
+    if (adminDecision) {
+      const effectiveOwnerId = resolveEffectiveOwnerId(ch.config);
+      if (chatKindOf(chatTarget) !== 'single' || !effectiveOwnerId || senderId !== effectiveOwnerId) {
+        this.logger.warn(`[${ch.config.name}] 拒绝非创建者执行白名单审批按钮 (${maskToken(senderId)})`);
+        return;
+      }
+      const applicantId = adminDecision.applicantId;
+      if (!applicantId || applicantId === 'done') return;
+      const pendingRec = ch.pairingRequests.get(applicantId);
+      const alias = sanitizeUserAlias(pendingRec?.alias || '');
+      ch.pairingRequests.delete(applicantId);
+
+      const approved = adminDecision.decision === 'approve';
+      if (approved) {
+        await this.allowChannelUser(ch.config.id, applicantId);
+        if (alias && !ch.config.userAliases?.[applicantId]) {
+          await this.setChannelUserAlias(ch.config.id, applicantId, alias);
+        }
+      }
+      if (callbackReqId) {
+        const resolvedCard = buildResolvedOwnerPairingCard(cached?.card, {
+          approved,
+          applicantId,
+          alias,
+          nowTs: this.now(),
+          taskId: parsed.taskId,
+        });
+        const upRes = await ch.gateway?.updateTemplateCard(callbackReqId, resolvedCard);
+        if (upRes?.ok && parsed.taskId && cached) cached.card = resolvedCard;
+      }
+      if (approved) {
+        await this.#pushMarkdownToTarget(
+          ch,
+          `single:${applicantId}`,
+          `🎉 你的访问申请已获批准！现在可以直接向 **${ch.config.name}** 发送文字、图片、视频或文档开始对话（发送 \`/help\` 查看指令速查）。`,
+          { taskTag: '白名单已批准' },
+        ).catch(() => {});
+      }
+      return;
+    }
+
+    // 内置欢迎卡片快捷按钮（指令帮助 / 开启新对话 / 运行状态）
+    if (
+      parsed.eventKey === BUILTIN_CARD_KEYS.HELP
+      || parsed.eventKey === BUILTIN_CARD_KEYS.NEW
+      || parsed.eventKey === BUILTIN_CARD_KEYS.PS
+    ) {
+      await ch.coalescer.flushTarget(chatTarget);
+      if (callbackReqId) {
+        const { card: ackCard } = buildClickedTemplateCardUpdate(cached?.card, { ...parsed, aheadCount: 0 });
+        const upRes = await ch.gateway?.updateTemplateCard(callbackReqId, ackCard);
+        if (upRes?.ok && parsed.taskId && cached) cached.card = ackCard;
+      }
+      if (parsed.eventKey === BUILTIN_CARD_KEYS.HELP) {
+        const helpMd = buildHelpMarkdown({
+          sessionMode: ch.config.sessionMode,
+          canUseOwnerTools: this.#canUseOwnerTools(ch, chatTarget, senderId),
+        });
+        await this.#pushMarkdownToTarget(ch, chatTarget, helpMd).catch(() => {});
+        return;
+      }
+      if (parsed.eventKey === BUILTIN_CARD_KEYS.NEW) {
+        if (ch.config.sessionMode === SESSION_MODES.STATELESS) {
+          await this.#pushMarkdownToTarget(ch, chatTarget, '🧹 当前机器人已设为「单次问答」模式，每条消息都会自动清空上下文独立执行。').catch(() => {});
+          return;
+        }
+        const effectiveOwnerId = resolveEffectiveOwnerId(ch.config);
+        const isOwner = Boolean(effectiveOwnerId && senderId && senderId === effectiveOwnerId);
+        await this.#cancelChatTasksAndCloseStreams(ch, chatTarget, {
+          senderId,
+          isOwner,
+          stopHint: '🧹 会话已重置，本次生成已中止。',
+          cancelPendingHint: '🧹 会话已重置，排队任务已取消。',
+        });
+        this.#bumpSlotEpoch(ch, chatTarget);
+        ch.sessions.set(chatTarget, {
+          sessionId: '',
+          resetNext: true,
+          watchUntil: 0,
+          replyTarget: chatTarget,
+          watermarkSigs: [],
+          pendingDraft: null,
+          idlePolls: 0,
+          nextPollAt: 0,
+          updatedAt: new Date(this.now()).toISOString(),
+        });
+        await this.#saveChannelSessions(ch);
+        this.#emitStatusChange();
+        this.pumpQueue(ch).catch(() => {});
+        await this.#pushMarkdownToTarget(ch, chatTarget, '🧹 已为你重置会话，下一条消息将在 Orca Bot 中开启全新的独立对话。').catch(() => {});
+        return;
+      }
+      if (parsed.eventKey === BUILTIN_CARD_KEYS.PS) {
+        if (!this.#canUseOwnerTools(ch, chatTarget, senderId)) {
+          await this.#pushMarkdownToTarget(ch, chatTarget, '🔒 `/ps` 仅在「个人分身」模式下对已点亮 👑 的创建者本人私聊开放。').catch(() => {});
+          return;
+        }
+        const queueOverview = {
+          running: [...this.channels.values()].reduce((n, c) => n + c.queue.activeCount, 0),
+          pending: [...this.channels.values()].reduce((n, c) => n + c.queue.pendingCount + c.coalescer.pendingCount, 0),
+        };
+        const ps = await inspectWorktreesMarkdown({
+          queueOverview,
+          knownSecrets: [...this.#secrets.values()],
+          ...(this.runCli ? { runCli: this.runCli } : {}),
+        });
+        await this.#pushMarkdownToTarget(ch, chatTarget, ps.markdown).catch(() => {});
+        return;
+      }
+    }
 
     await ch.coalescer.flushTarget(chatTarget);
     const aheadEstimate = ch.queue.tasks.length;
@@ -1168,7 +1420,26 @@ export class WeComBotService {
         this.#emitStatusChange();
       }
       this.logger.info(`[${ch.config.name}] 已拦截未授权企微用户 ${maskToken(senderId)}`);
-      await ch.gateway?.replyOnce(callbackReqId, perm.reply);
+      let replyText = perm.reply;
+      if (chatKindOf(chatTarget) === 'single' && senderId && resolveEffectiveOwnerId(ch.config)) {
+        const msgTypeRaw = String(body?.msgtype ?? body?.msg_type ?? '').trim().toLowerCase();
+        const rawTxt = msgTypeRaw === 'text'
+          ? String(body?.text?.content ?? body?.content ?? '').trim()
+          : '';
+        const slashReq = rawTxt ? parseInboundSlash(rawTxt) : null;
+        const note = slashReq?.kind === 'apply' ? slashReq.note : '';
+        const pairRes = await this.#dispatchPairingRequestToOwner(ch, {
+          applicantId: senderId,
+          applicantName: body?.from?.name ?? body?.from?.alias ?? '',
+          note,
+        });
+        if (pairRes.sent) {
+          replyText = `${perm.reply}\n\n📨 已自动向机器人管理员推送白名单审批卡片，批准后将通知你直接开始对话（也可发送 \`/apply 你的姓名\` 补充备注）。`;
+        } else if (pairRes.alreadyPending) {
+          replyText = `${perm.reply}\n\n⏳ 访问申请已提交给机器人管理员，请稍候审批。`;
+        }
+      }
+      await ch.gateway?.replyOnce(callbackReqId, replyText);
       return;
     }
 
@@ -1179,6 +1450,11 @@ export class WeComBotService {
       ? (typeof body?.text?.content === 'string' ? body.text.content : (typeof body?.content === 'string' ? body.content : ''))
       : '';
     const instantSlash = msgType === 'text' ? parseInboundSlash(instantText) : null;
+
+    if (instantSlash?.kind === 'apply') {
+      await ch.gateway?.replyOnce(callbackReqId, '✅ 你已在当前机器人的访问白名单中，可直接发送消息对话。');
+      return;
+    }
 
     if (instantSlash?.kind === 'help') {
       await ch.gateway?.replyOnce(callbackReqId, buildHelpMarkdown({
@@ -1241,8 +1517,8 @@ export class WeComBotService {
     // 立即异步发出首帧流式回执保活企微 ~5s 回调窗口，但严禁在进入 #withInboundLock 前 await 网络 ACK，
     // 确保先到的转发图片同步占位入站锁，绝不被紧随其后零下载开销的留言文本超车。
     const quoteType = String((body?.quote || body?.quoted_msg || body?.msg_quote)?.msgtype ?? '').trim().toLowerCase();
-    const needsMediaDownload = msgType === 'image' || msgType === 'file' || msgType === 'mixed'
-      || quoteType === 'image' || quoteType === 'file' || quoteType === 'mixed';
+    const needsMediaDownload = msgType === 'image' || msgType === 'file' || msgType === 'video' || msgType === 'mixed'
+      || quoteType === 'image' || quoteType === 'file' || quoteType === 'video' || quoteType === 'mixed';
     const lockContended = ch.inboundLocks.has(chatTarget) || ch.coalescer.inFlightCount(chatTarget) > 0;
 
     let preStreamPromise = null;
@@ -1406,8 +1682,9 @@ export class WeComBotService {
             await ch.gateway?.replyStream(callbackReqId, '📤 正在读取并分片上传本机文件…', { streamId: sId, finish: false });
           }
           const sent = await this.#pushLocalFileToTarget(ch, chatTarget, slash.filePath);
+          const sentKindLabel = sent.mediaType === 'image' ? '图片' : (sent.mediaType === 'video' ? '视频' : '文件');
           const summary = sent.ok
-            ? `✅ 已回传${sent.mediaType === 'image' ? '图片' : '文件'}：\`${sent.filename}\`（共 ${sent.chunks} 片）`
+            ? `✅ 已回传${sentKindLabel}：\`${sent.filename}\`（共 ${sent.chunks} 片）`
             : `❌ 上传失败：${scrubSecrets(sent.error || '未知错误')}`;
           if (callbackReqId) {
             const done = await ch.gateway?.replyStream(callbackReqId, summary, { streamId: sId, finish: true });
@@ -1729,7 +2006,9 @@ export class WeComBotService {
           this.#pruneChannelSessions(ch);
           await this.#saveChannelSessions(ch);
         }
-        await this.finalizeTask(ch, taskId, turn.answer);
+        await this.finalizeTask(ch, taskId, turn.answer, {
+          thinkingSummary: turn.thinkingSummary || '',
+        });
       } else {
         if (epochUnchanged && turn.sessionId && turn.sessionId !== boundSessionId) {
           const prev = ch.sessions.get(slotKey) || {};
@@ -1748,7 +2027,7 @@ export class WeComBotService {
     });
   }
 
-  async finalizeTask(ch, taskId, replyText) {
+  async finalizeTask(ch, taskId, replyText, { thinkingSummary = '' } = {}) {
     if (this.stopped || ch?.removed) return;
     const task = ch.queue.find(taskId);
     if (!task) return;
@@ -1757,14 +2036,17 @@ export class WeComBotService {
       const { cleanedText, files } = extractOutboundMediaDirectives(raw);
       const textToDeliver = cleanedText || (files.length > 0 ? `📎 已生成并回传 ${files.length} 个附件。` : '');
       if (textToDeliver) {
-        await this.#deliverTaskReply(ch, task, textToDeliver);
+        await this.#deliverTaskReply(ch, task, textToDeliver, { thinkingSummary });
       }
       if (files.length > 0) {
         const canFullDisk = !task.stateless && this.#canUseOwnerTools(ch, task.chatKind, task.senderId);
         const allowedRoots = canFullDisk ? null : await this.#resolveRestrictedOutboundRoots(ch, task.chatTarget);
         const failedFiles = [];
         for (const item of files) {
-          const up = await this.#pushLocalFileToTarget(ch, task.chatTarget, item.path, { allowedRoots });
+          const up = await this.#pushLocalFileToTarget(ch, task.chatTarget, item.path, {
+            allowedRoots,
+            preferredKind: item.preferredKind || 'auto',
+          });
           if (!up.ok) failedFiles.push(up.error);
         }
         if (failedFiles.length > 0) {
@@ -1778,32 +2060,39 @@ export class WeComBotService {
     this.pumpQueue(ch).catch(() => {});
   }
 
-  async #deliverTaskReply(ch, task, content) {
+  async #deliverTaskReply(ch, task, content, { thinkingSummary = '' } = {}) {
     const ageMs = Math.max(0, this.now() - Number(task.createdAt || 0));
-    const fitsStream = Buffer.byteLength(content, 'utf8') <= WECOM_STREAM_BYTE_LIMIT;
+    const cleanBody = stripWeComThinkBlocks(content) || content;
+    const streamContent = thinkingSummary
+      ? composeStreamWithThinkBlock(content, thinkingSummary)
+      : content;
+    const fitsStream = Buffer.byteLength(streamContent, 'utf8') <= WECOM_STREAM_BYTE_LIMIT;
     const canStream = Boolean(task.streamOpen && task.callbackReqId && ch.gateway?.isOnline);
 
     if (canStream && ageMs <= this.streamSafeWindowMs) {
       if (fitsStream) {
-        const sr = await ch.gateway.replyStream(task.callbackReqId, content, {
+        const sr = await ch.gateway.replyStream(task.callbackReqId, streamContent, {
           streamId: task.streamId,
           finish: true,
         });
         task.streamOpen = false;
         if (sr.ok) {
-          ch.quotes.recordOutbound({ text: content, chatTarget: task.chatTarget });
+          ch.quotes.recordOutbound({ text: cleanBody, chatTarget: task.chatTarget });
           return;
         }
       } else {
-        // 超出 20KB 流式上限时：原流式气泡无损保留前半段正文并闭合代码块收口，仅将溢出部分作为续篇紧接补发
-        const split = splitStreamAndContinuation(content, { maxBytes: WECOM_STREAM_BYTE_LIMIT });
+        // 超出 20KB 流式上限时：原流式气泡无损保留前半段正文（含 <think> 折叠区）并闭合代码块/表格收口，仅将溢出部分作为续篇紧接补发
+        const split = splitStreamAndContinuation(streamContent, { maxBytes: WECOM_STREAM_BYTE_LIMIT });
         const sr = await ch.gateway.replyStream(task.callbackReqId, split.streamHead, {
           streamId: task.streamId,
           finish: true,
         });
         task.streamOpen = false;
         if (sr.ok) {
-          ch.quotes.recordOutbound({ text: split.streamHead, chatTarget: task.chatTarget });
+          ch.quotes.recordOutbound({
+            text: stripWeComThinkBlocks(split.streamHead) || cleanBody,
+            chatTarget: task.chatTarget,
+          });
           if (split.remainder) {
             const cont = await this.#pushMarkdownToTarget(ch, task.chatTarget, split.remainder, {
               labelPrefix: '续篇',
@@ -1825,7 +2114,7 @@ export class WeComBotService {
     }
 
     task.streamOpen = false;
-    const pushed = await this.#pushMarkdownToTarget(ch, task.chatTarget, content);
+    const pushed = await this.#pushMarkdownToTarget(ch, task.chatTarget, cleanBody);
     if (!pushed.ok) {
       this.logger.warn(`[${ch.config.name}] 发送回复失败：${scrubSecrets(pushed.error || '')}`);
     }
@@ -2022,7 +2311,10 @@ export class WeComBotService {
               const canFullDisk = chatKindOf(target) === 'single' && this.#canUseOwnerTools(ch, target, bareChatId(target));
               const allowedRoots = canFullDisk ? null : await this.#resolveRestrictedOutboundRoots(ch, target);
               for (const item of files) {
-                const up = await this.#pushLocalFileToTarget(ch, target, item.path, { allowedRoots });
+                const up = await this.#pushLocalFileToTarget(ch, target, item.path, {
+                  allowedRoots,
+                  preferredKind: item.preferredKind || 'auto',
+                });
                 if (up.ok) anyFileDelivered = true;
                 else failedFiles.push(scrubSecrets(up.error || '附件上传失败'));
               }

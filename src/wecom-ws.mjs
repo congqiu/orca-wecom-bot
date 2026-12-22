@@ -14,7 +14,7 @@ import tls from 'node:tls';
 
 import { openProxyConnectTunnel, resolveEnvProxyUrl } from './http-client.mjs';
 import {
-  chunkMarkdown, describeError, maskToken, newFrameReqId, scrubSecrets,
+  chunkMarkdown, describeError, maskToken, newFrameReqId, scrubSecrets, stripWeComThinkBlocks,
 } from './sanitize.mjs';
 
 export const DEFAULT_WECOM_GATEWAY = 'wss://openws.work.weixin.qq.com';
@@ -765,11 +765,54 @@ export class WeComGatewayClient {
     });
   }
 
+  /**
+   * 响应 enter_chat 进入会话事件下发欢迎语或欢迎卡片（官方限制须在收到事件后 5 秒内调用）。
+   */
+  async replyWelcome(callbackReqId, welcomeBody) {
+    const reqId = String(callbackReqId ?? '').trim();
+    if (!reqId) return { ok: false, error: '缺少欢迎语回调 req_id' };
+    let body = null;
+    if (typeof welcomeBody === 'string') {
+      const content = welcomeBody.trim();
+      if (!content) return { ok: false, error: '欢迎语文本为空' };
+      body = { msgtype: 'text', text: { content } };
+    } else if (welcomeBody && typeof welcomeBody === 'object') {
+      if (welcomeBody.msgtype === 'text' && welcomeBody.text?.content) {
+        body = { msgtype: 'text', text: { content: String(welcomeBody.text.content) } };
+      } else if (welcomeBody.msgtype === 'template_card' && welcomeBody.template_card) {
+        body = { msgtype: 'template_card', template_card: welcomeBody.template_card };
+      } else if (welcomeBody.card_type) {
+        body = { msgtype: 'template_card', template_card: welcomeBody };
+      }
+    }
+    if (!body) return { ok: false, error: '无效的欢迎语消息体' };
+    return this.#requestFrame({
+      cmd: 'aibot_respond_welcome_msg',
+      headers: { req_id: reqId },
+      body,
+    }, { timeoutMs: Math.min(this.ackTimeoutMs, 5000) });
+  }
+
+  async replyTemplateCard(callbackReqId, templateCard) {
+    const reqId = String(callbackReqId ?? '').trim();
+    if (!reqId || !templateCard || typeof templateCard !== 'object') {
+      return { ok: false, error: '缺少模板卡片回复回调 req_id 或 template_card' };
+    }
+    return this.#requestFrame({
+      cmd: 'aibot_respond_msg',
+      headers: { req_id: reqId },
+      body: {
+        msgtype: 'template_card',
+        template_card: templateCard,
+      },
+    });
+  }
 
   async pushMarkdown(chatId, markdown, { chatType = 0, labelPrefix = '', maxChunks = 6 } = {}) {
     const target = String(chatId ?? '').trim();
     if (!target) return { ok: false, error: '目标 chatId 为空' };
-    const chunks = chunkMarkdown(markdown, { labelPrefix, maxChunks });
+    const cleanMd = stripWeComThinkBlocks(markdown);
+    const chunks = chunkMarkdown(cleanMd, { labelPrefix, maxChunks });
     if (chunks.length === 0) return { ok: false, error: '推送内容为空' };
     const cType = (chatType === 1 || chatType === 2) ? chatType : 0;
     for (const part of chunks) {

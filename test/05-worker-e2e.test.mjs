@@ -1793,4 +1793,367 @@ describe('worker.mjs 全链路端到端流程与安全边界', () => {
       await svc.stop();
     }
   });
+
+  it('[Phase 1] enter_chat 欢迎卡片快捷按钮 + 未授权成员申请与 Owner 手机端一键审批加白（含 10 分钟防刷与非本人防伪造）+ 终态 <think> 折叠区 + 转发视频合并与出站 video 回传', async () => {
+    FakeWebSocket.instances = [];
+    FakeWebSocket.autoAuthReject = false;
+
+    let clock = 1_800_000_000_000;
+    const host = createFakeOrcaHost({
+      initialWorkspace: { displayName: 'coordinator-hub', branch: '' },
+    });
+
+    const wsDir = path.join(sandbox.tmpHome, 'p1-bot-ws');
+    fs.mkdirSync(wsDir, { recursive: true });
+    const mp4Plain = Buffer.from([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, 0x69, 0x73, 0x6f, 0x6d, 0x11, 0x22, 0x33, 0x44]);
+    const outClipPath = path.join(wsDir, 'replay_fix.mp4');
+    fs.writeFileSync(outClipPath, mp4Plain);
+
+    const aeskey = crypto.randomBytes(32).toString('base64').replace(/=+$/, '');
+    const encVid = encryptWeComMedia(mp4Plain, aeskey);
+    const vidUrl = makeEndpoint('https', 'cdn.wecom.local', '/vid/crash_recording');
+
+    const fakeMediaFetch = async () => ({
+      ok: true,
+      status: 200,
+      headers: { get: () => '' },
+      arrayBuffer: async () => encVid.buffer.slice(encVid.byteOffset, encVid.byteOffset + encVid.byteLength),
+    });
+
+    const sessionsDb = new Map([
+      ['sess_home', { state: 'done', messages: [{ id: 'm0', role: 'assistant', content: 'Ready' }] }],
+    ]);
+    let tabSeq = 0;
+    let reqSeq = 0;
+    let customTurnFn = null;
+
+    const fakeRunCli = async (args) => {
+      if (args[0] === 'bot' && args[1] === 'list') {
+        return { ok: true, code: 0, stdout: JSON.stringify({ bots: [{ id: 'b1', name: 'Coordinator', path: wsDir }] }), stderr: '' };
+      }
+      if (args[0] === 'bot' && args[1] === 'chats') {
+        return {
+          ok: true,
+          code: 0,
+          stdout: JSON.stringify({
+            homeChatId: 'sess_home',
+            workspaceSelector: `path:${wsDir}`,
+            chats: [{ id: 'sess_home', title: 'Home Chat', isHome: true }],
+          }),
+          stderr: '',
+        };
+      }
+      if (args[0] === 'agent' && args[1] === 'launch') {
+        const id = `sess_p1_${++tabSeq}`;
+        sessionsDb.set(id, { state: 'done', messages: [] });
+        return { ok: true, code: 0, stdout: JSON.stringify({ sessionId: id }), stderr: '' };
+      }
+      if (args[0] === 'agent' && args[1] === 'read') {
+        const bare = args[2].replace(/^orca_session_id:/, '');
+        const sess = sessionsDb.get(bare) || { state: 'done', messages: [] };
+        return { ok: true, code: 0, stdout: JSON.stringify({ state: sess.state, messages: sess.messages }), stderr: '' };
+      }
+      if (args[0] === 'agent' && args[1] === 'send') {
+        const bare = args[2].replace(/^orca_session_id:/, '');
+        const text = args[3];
+        const sess = sessionsDb.get(bare);
+        const rid = `rq_p1_${++reqSeq}`;
+        sess.messages.push({ id: `u_${reqSeq}`, role: 'user', content: text });
+        if (customTurnFn) {
+          customTurnFn(sess, text, reqSeq);
+        } else {
+          sess.messages.push({ id: `a_${reqSeq}`, role: 'assistant', content: `已处理(${bare})：${text.split('\n').pop()}` });
+        }
+        return { ok: true, code: 0, stdout: JSON.stringify({ requestId: rid }), stderr: '' };
+      }
+      if (args[0] === 'agent' && args[1] === 'wait') {
+        return { ok: true, code: 0, stdout: JSON.stringify({ status: 'done' }), stderr: '' };
+      }
+      if (args[0] === 'worktree' && args[1] === 'ps') {
+        return {
+          ok: true,
+          code: 0,
+          stdout: JSON.stringify({
+            totalCount: 1,
+            worktrees: [{ repo: 'orca-wecom-bot', branch: 'main', liveTerminalCount: 1, hasAttachedPty: true, preview: 'Phase 1 green' }],
+          }),
+          stderr: '',
+        };
+      }
+      return { ok: true, code: 0, stdout: '{}', stderr: '' };
+    };
+
+    const svc = new WeComBotService({
+      orca: host,
+      WebSocketImpl: FakeWebSocket,
+      now: () => clock,
+      runCli: fakeRunCli,
+      mediaFetch: fakeMediaFetch,
+      mediaInboxRoot: path.join(sandbox.tmpHome, 'p1-inbox'),
+      followUpIntervalMs: 0,
+      streamPollMs: 0,
+      inboundTextCoalesceMs: 70,
+      inboundMediaCoalesceMs: 120,
+      inboundPairSettleMs: 25,
+    });
+    await svc.start();
+
+    try {
+      const created = await svc.dispatchPanelRpc('wecom-bot.channel.create', {
+        botName: 'Coordinator',
+        botId: 'aib_p1_1',
+        secret: 'sec_p1_1',
+        sessionMode: 'personal',
+        allowedUsers: 'alex, mallory',
+      });
+      assert.equal(created.ok, true);
+      await svc.dispatchPanelRpc('wecom-bot.channel.setOwner', { id: created.id, userId: 'alex' });
+      await flushAsync(20);
+      const sock = FakeWebSocket.instances[0];
+
+      // 1) Owner 首次进入单聊触发 enter_chat -> aibot_respond_welcome_msg 下发带「💡 指令帮助 / 🧹 开启新对话 / 📊 运行状态」的欢迎卡片
+      sock.emitServerFrame({
+        cmd: 'aibot_event_callback',
+        headers: { req_id: 'ev_welcome_owner' },
+        body: {
+          msgid: 'mev_wlc_1',
+          aibotid: 'aib_p1_1',
+          chattype: 'single',
+          from: { userid: 'alex', name: 'Alex' },
+          msgtype: 'event',
+          event: { eventtype: 'enter_chat' },
+        },
+      });
+      await flushAsync(40);
+      const ownerWelcome = sock.sentFrames.find(
+        (f) => f.cmd === 'aibot_respond_welcome_msg' && f.headers?.req_id === 'ev_welcome_owner',
+      );
+      assert.ok(Boolean(ownerWelcome), '必须使用 aibot_respond_welcome_msg 响应 enter_chat 事件');
+      assert.equal(ownerWelcome.body.msgtype, 'template_card');
+      const ownerBtns = ownerWelcome.body.template_card.button_list.map((b) => b.key);
+      assert.deepEqual(ownerBtns, ['__wecom_builtin:help', '__wecom_builtin:new', '__wecom_builtin:ps']);
+
+      // 点击欢迎卡上的「📊 运行状态」快捷按钮：原位更新卡片按钮并直接推送 /ps 状态，不走模型会话
+      sock.emitServerFrame({
+        cmd: 'aibot_event_callback',
+        headers: { req_id: 'ev_wlc_click_ps' },
+        body: {
+          msgid: 'mev_wlc_ps',
+          aibotid: 'aib_p1_1',
+          chattype: 'single',
+          from: { userid: 'alex', name: 'Alex' },
+          msgtype: 'event',
+          event: {
+            eventtype: 'template_card_event',
+            template_card_event: {
+              card_type: 'button_interaction',
+              event_key: '__wecom_builtin:ps',
+              task_id: ownerWelcome.body.template_card.task_id,
+            },
+          },
+        },
+      });
+      await flushAsync(50);
+      assert.ok(sock.sentFrames.some((f) => f.cmd === 'aibot_respond_update_msg' && f.headers?.req_id === 'ev_wlc_click_ps'));
+      assert.ok(sock.sentFrames.some((f) => f.cmd === 'aibot_send_msg' && f.body?.chatid === 'alex' && f.body?.markdown?.content?.includes('Phase 1 green')));
+
+      // 2) 未授权同事 bob 触发 enter_chat：立即点亮面板 blockedSenders，并下发「🙋 申请访问权限」欢迎卡
+      sock.emitServerFrame({
+        cmd: 'aibot_event_callback',
+        headers: { req_id: 'ev_welcome_bob' },
+        body: {
+          msgid: 'mev_wlc_bob',
+          aibotid: 'aib_p1_1',
+          chattype: 'single',
+          from: { userid: 'bob', name: 'Bob' },
+          msgtype: 'event',
+          event: { eventtype: 'enter_chat' },
+        },
+      });
+      await flushAsync(40);
+      let snap = await svc.dispatchPanelRpc('wecom-bot.snapshot', {});
+      assert.ok(snap.channels[0].blockedSenders.includes('bob'), 'enter_chat 即刻记录未授权 userid 供桌面面板一键放行');
+      const bobWelcome = sock.sentFrames.find(
+        (f) => f.cmd === 'aibot_respond_welcome_msg' && f.headers?.req_id === 'ev_welcome_bob',
+      );
+      assert.equal(bobWelcome?.body?.template_card?.button_list?.[0]?.key, '__wecom_pair_req:apply');
+
+      // bob 点击「🙋 申请访问权限」-> 向 Owner (single:alex) 推送一键审批卡片，并更新 bob 卡片状态
+      sock.emitServerFrame({
+        cmd: 'aibot_event_callback',
+        headers: { req_id: 'ev_bob_apply_click' },
+        body: {
+          msgid: 'mev_bob_apply_1',
+          aibotid: 'aib_p1_1',
+          chattype: 'single',
+          from: { userid: 'bob', name: 'Bob' },
+          msgtype: 'event',
+          event: {
+            eventtype: 'template_card_event',
+            template_card_event: {
+              card_type: 'button_interaction',
+              event_key: '__wecom_pair_req:apply',
+              task_id: bobWelcome.body.template_card.task_id,
+            },
+          },
+        },
+      });
+      await flushAsync(50);
+
+      const approvalCards1 = sock.sentFrames.filter(
+        (f) => f.cmd === 'aibot_send_msg' && f.body?.chatid === 'alex' && f.body?.msgtype === 'template_card',
+      );
+      assert.equal(approvalCards1.length, 1, '已向 Owner 手机端私聊推送 1 张白名单审批卡');
+      const adminCard = approvalCards1[0].body.template_card;
+      const approveKey = adminCard.button_list[0].key;
+      assert.equal(approveKey, '__wecom_pair_admin:approve:bob');
+
+      // 10 分钟冷却窗口内 bob 再发 `/apply 李四`：不重复向 Owner 刷第 2 张卡，但自动记忆备注名「李四」且回复仍含“白名单”
+      clock += 30_000;
+      sock.emitServerFrame({
+        cmd: 'aibot_msg_callback',
+        headers: { req_id: 'cb_bob_apply_note' },
+        body: {
+          msgid: 'm_bob_note_1',
+          chattype: 'single',
+          from: { userid: 'bob', name: 'Bob' },
+          msgtype: 'text',
+          text: { content: '/apply 李四' },
+        },
+      });
+      await flushAsync(40);
+      const approvalCardsAfterCooldown = sock.sentFrames.filter(
+        (f) => f.cmd === 'aibot_send_msg' && f.body?.chatid === 'alex' && f.body?.msgtype === 'template_card',
+      );
+      assert.equal(approvalCardsAfterCooldown.length, 1, '10 分钟冷却期内零重复打扰 Owner');
+      assert.ok(sock.sentFrames.some((f) => f.headers?.req_id === 'cb_bob_apply_note' && f.body?.stream?.content?.includes('白名单')));
+
+      // 安全边界：另一名已授权但非 Owner 的成员 mallory 伪造审批回调事件，必须被严格拒绝！
+      sock.emitServerFrame({
+        cmd: 'aibot_event_callback',
+        headers: { req_id: 'ev_mallory_forge_approve' },
+        body: {
+          msgid: 'mev_mallory_forge',
+          aibotid: 'aib_p1_1',
+          chattype: 'single',
+          from: { userid: 'mallory', name: 'Mallory' },
+          msgtype: 'event',
+          event: {
+            eventtype: 'template_card_event',
+            template_card_event: {
+              card_type: 'button_interaction',
+              event_key: approveKey,
+              task_id: adminCard.task_id,
+            },
+          },
+        },
+      });
+      await flushAsync(40);
+      snap = await svc.dispatchPanelRpc('wecom-bot.snapshot', {});
+      assert.ok(!snap.channels[0].allowedUsers.includes('bob'), '非 Owner 成员严禁越权批准白名单');
+
+      // Owner alex 在手机企微点击「✅ 批准加入白名单」：自动放行 bob、写入备注名「李四」、原位更新审批卡并主动通知 bob
+      sock.emitServerFrame({
+        cmd: 'aibot_event_callback',
+        headers: { req_id: 'ev_alex_approve_bob' },
+        body: {
+          msgid: 'mev_alex_approve',
+          aibotid: 'aib_p1_1',
+          chattype: 'single',
+          from: { userid: 'alex', name: 'Alex' },
+          msgtype: 'event',
+          event: {
+            eventtype: 'template_card_event',
+            template_card_event: {
+              card_type: 'button_interaction',
+              event_key: approveKey,
+              task_id: adminCard.task_id,
+            },
+          },
+        },
+      });
+      await flushAsync(70);
+
+      snap = await svc.dispatchPanelRpc('wecom-bot.snapshot', {});
+      assert.ok(snap.channels[0].allowedUsers.includes('bob'), 'Owner 手机端点击批准后 bob 立即进入白名单');
+      assert.equal(snap.channels[0].userAliases.bob, '李四', '申请时填写的备注名自动同步至成员别名表');
+      assert.ok(!snap.channels[0].blockedSenders.includes('bob'));
+      assert.ok(
+        sock.sentFrames.some((f) => f.cmd === 'aibot_respond_update_msg' && f.headers?.req_id === 'ev_alex_approve_bob' && f.body?.template_card?.main_title?.title?.includes('已批准')),
+      );
+      assert.ok(
+        sock.sentFrames.some((f) => f.cmd === 'aibot_send_msg' && f.body?.chatid === 'bob' && f.body?.markdown?.content?.includes('访问申请已获批准')),
+      );
+
+      // 3) 获批后的 bob 转发加密录屏视频 (video) + 留言提问：自动合并为单轮「视频路径置顶 + 提问在下」，
+      // 且助手带工具调用与 [[wecom:video:...]] 回传时，终态流式气泡携带原生 <think>...</think> 折叠区并回传 video 素材！
+      customTurnFn = (sess) => {
+        sess.messages.push({
+          id: 'a_vid_think_1',
+          role: 'assistant',
+          content: [
+            { type: 'thinking', thinking: '读取录屏帧并核对修复前后交互' },
+            { type: 'tool_use', name: 'Read' },
+            { type: 'tool_use', name: 'Bash' },
+            { type: 'text', text: `录屏根因已定位并修复，回放如下：\n[[wecom:video:${outClipPath}]]` },
+          ],
+        });
+      };
+
+      sock.emitServerFrame({
+        cmd: 'aibot_msg_callback',
+        headers: { req_id: 'cb_bob_vid_1' },
+        body: {
+          msgid: 'm_bob_vid_1',
+          chattype: 'single',
+          from: { userid: 'bob', name: 'Bob' },
+          msgtype: 'video',
+          video: { url: vidUrl, aeskey },
+        },
+      });
+      await flushAsync(10);
+      sock.emitServerFrame({
+        cmd: 'aibot_msg_callback',
+        headers: { req_id: 'cb_bob_txt_1' },
+        body: {
+          msgid: 'm_bob_txt_1',
+          chattype: 'single',
+          from: { userid: 'bob', name: 'Bob' },
+          msgtype: 'text',
+          text: { content: '帮我看看这段崩溃录屏' },
+        },
+      });
+      await flushAsync(240);
+      customTurnFn = null;
+
+      const bobTab = sessionsDb.get('sess_p1_1');
+      const bobUserMsgs = bobTab.messages.filter((m) => m.role === 'user');
+      assert.equal(bobUserMsgs.length, 1, '转发视频 + 附带文字留言合并为单轮派发');
+      assert.ok(
+        bobUserMsgs[0].content.includes('发言人: 李四 (userid: bob)')
+        && bobUserMsgs[0].content.indexOf('[企业微信发来视频]') < bobUserMsgs[0].content.indexOf('帮我看看这段崩溃录屏'),
+      );
+
+      const finalThinkStream = sock.sentFrames.find(
+        (f) => f.cmd === 'aibot_respond_msg' && f.headers?.req_id === 'cb_bob_txt_1' && f.body?.stream?.finish === true,
+      );
+      assert.ok(Boolean(finalThinkStream));
+      const finalStreamContent = finalThinkStream.body.stream.content;
+      assert.ok(
+        finalStreamContent.startsWith('<think>\n')
+        && finalStreamContent.includes('已完成 2 步工具调用：Read → Bash')
+        && finalStreamContent.includes('读取录屏帧并核对修复前后交互')
+        && finalStreamContent.includes('</think>\n录屏根因已定位并修复，回放如下：'),
+        `终态流式消息应包含闭合 <think> 思考折叠块与正文，实际: ${finalStreamContent}`,
+      );
+
+      const lastUploaded = sock.uploadedMedia[sock.uploadedMedia.length - 1];
+      assert.equal(lastUploaded?.type, 'video', '[[wecom:video:*.mp4]] 应以原生 video 类型分片上传');
+      assert.ok(
+        sock.sentFrames.some((f) => f.cmd === 'aibot_send_msg' && f.body?.chatid === 'bob' && f.body?.msgtype === 'video'),
+      );
+    } finally {
+      await svc.stop();
+    }
+  });
 });

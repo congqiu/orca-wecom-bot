@@ -4,9 +4,11 @@ import { PassThrough } from 'node:stream';
 import { describe, test } from 'node:test';
 
 import {
-  RingLogger, chunkMarkdown, clampInt, detectUnclosedCodeFence, digest24,
-  maskToken, normalizeChatTarget, normalizeUserAliases, parseUserList,
-  sanitizeEnvelopeToken, sanitizeUserAlias, scrubSecrets, splitStreamAndContinuation,
+  RingLogger, chunkMarkdown, clampInt, composeStreamWithThinkBlock,
+  detectUnclosedCodeFence, digest24, maskToken, normalizeChatTarget,
+  normalizeUserAliases, normalizeWeComStreamThinkTags, parseUserList,
+  rewriteOversizedTableRows, sanitizeEnvelopeToken, sanitizeUserAlias,
+  scrubSecrets, splitStreamAndContinuation, stripWeComThinkBlocks,
 } from '../src/sanitize.mjs';
 import {
   buildQrMatrix, createQrSession, interpretQrPollPayload,
@@ -122,6 +124,65 @@ describe('sanitize.mjs 脱敏、信封消毒与 Markdown 代码块安全分片',
       pySplit.remainder.startsWith('```python\n    '),
       `续篇代码块重开后首行必须保留 Python 4/8 空格缩进，实际为: ${JSON.stringify(remSecondLine)}`,
     );
+  });
+
+  test('[Phase 1] <think> 思考折叠标签规范化/剥离 + 长 Markdown 表格跨片续表头、防孤立表头与超宽行降级列表', () => {
+    assert.equal(
+      normalizeWeComStreamThinkTags('<thinking>先查日志\n再比对配置'),
+      '<think>先查日志\n再比对配置\n</think>',
+      '未闭合 <thinking> 自动归一化为企微原生 <think>...</think>',
+    );
+    const composed = composeStreamWithThinkBlock('最终结论：一切正常', '🔧 工具轨迹 (2 步)：Read → Grep');
+    assert.equal(composed, '<think>\n🔧 工具轨迹 (2 步)：Read → Grep\n</think>\n最终结论：一切正常');
+    assert.equal(stripWeComThinkBlocks(composed), '最终结论：一切正常', '主动推送/引用摘要自动剥离前导 <think> 折叠块');
+
+    // 1) 长 Markdown 表格跨多片：每片整行完整、严禁孤立表头（0 数据行），且续片自动重复「表头 + 对齐分隔行」
+    const tableHeader = '| 服务模块 | P99 延迟 | 状态 | 诊断说明 |';
+    const tableSep = '| :--- | ---: | :---: | :--- |';
+    const tableRows = Array.from(
+      { length: 36 },
+      (_, i) => `| service_node_${String(i + 1).padStart(2, '0')} | ${12 + i}ms | OK | 链路采样正常，连接池命中率 99.${i % 9}% |`,
+    );
+    const longTableMd = ['### 巡检汇总报表', '', tableHeader, tableSep, ...tableRows, '', '以上为全部 36 个节点。'].join('\n');
+
+    const tblChunks = chunkMarkdown(longTableMd, { maxBytes: 820, maxChunks: 12 });
+    assert.ok(tblChunks.length >= 4, `36 行表格应拆分为至少 4 片，实际 ${tblChunks.length} 片`);
+    for (let idx = 0; idx < tblChunks.length; idx++) {
+      const c = tblChunks[idx];
+      assert.ok(Buffer.byteLength(c, 'utf8') <= 820, `第 ${idx + 1} 片严格不超过 820 UTF-8 字节`);
+      if (c.includes('| service_node_')) {
+        assert.ok(
+          c.includes(`${tableHeader}\n${tableSep}\n| service_node_`),
+          `含表格数据行的第 ${idx + 1} 片必须自带完整表头与对齐分隔行`,
+        );
+      }
+      assert.ok(!c.trimEnd().endsWith(tableSep), `第 ${idx + 1} 片末尾严禁遗留 0 数据行的孤立表头`);
+    }
+    const recoveredRows = tblChunks.join('\n').match(/\| service_node_\d+ \|/g) || [];
+    assert.equal(new Set(recoveredRows).size, 36, '跨片分页后 36 行数据零丢失、零截断半行');
+
+    // splitStreamAndContinuation 在流式 20KB 溢出切分表格时，续篇首部同样自动补齐表头
+    const streamTblSplit = splitStreamAndContinuation(longTableMd, { maxBytes: 1200 });
+    assert.equal(streamTblSplit.fitsSingle, false);
+    assert.ok(streamTblSplit.remainder.startsWith(`${tableHeader}\n${tableSep}\n| service_node_`));
+
+    // 2) 超宽表格行自动降级为纵向字段列表，前后正常宽度行保持原表格并自动重开表头
+    const hugeCell = '超长堆栈摘要_'.repeat(35);
+    const mixedWidthTable = [
+      '| 接口 | 状态 | 详情 |',
+      '| --- | --- | --- |',
+      '| /api/health | 200 | 正常 |',
+      `| /api/crash | 500 | ${hugeCell} |`,
+      '| /api/metrics | 200 | 耗时 4ms |',
+    ].join('\n');
+    const rewritten = rewriteOversizedTableRows(mixedWidthTable, { maxRowWithHeaderBytes: 420 });
+    assert.ok(rewritten.includes('- **接口**：/api/crash') && rewritten.includes('  - **状态**：500'), '超宽行降级为手机端易读的纵向字段列表');
+    const headerOccurrences = (rewritten.match(/\| 接口 \| 状态 \| 详情 \|/g) || []).length;
+    assert.equal(headerOccurrences, 2, '超宽行前后的正常数据行各自保有完整表头');
+
+    // 3) 三反引号代码块内的管道符绝不误判为 Markdown 表格
+    const codeWithPipes = ['```bash', '| a | b |', '| --- | --- |', `| cmd | ${'x'.repeat(500)} |`, '```'].join('\n');
+    assert.equal(rewriteOversizedTableRows(codeWithPipes, { maxRowWithHeaderBytes: 200 }), codeWithPipes);
   });
 });
 

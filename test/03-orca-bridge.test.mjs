@@ -8,10 +8,10 @@ import {
   mountNotifyMcp, resolveFocusedTarget,
 } from '../src/orca-cli-locator.mjs';
 import {
-  computeAssistantWatermarks, detectAsyncFollowUp, extractLeadingCallerEnvelope,
-  formatCallerEnvelope, inspectLiveTurnProgress, parseTranscriptEntries,
-  pickTurnAssistantText, runBotTurn, shouldInjectCallerEnvelope,
-  stripTransientRetryBanners,
+  buildTurnThinkingSummary, computeAssistantWatermarks, detectAsyncFollowUp,
+  extractLeadingCallerEnvelope, formatCallerEnvelope, inspectLiveTurnProgress,
+  parseTranscriptEntries, pickTurnAssistantText, runBotTurn,
+  shouldInjectCallerEnvelope, stripTransientRetryBanners,
 } from '../src/orca-bridge.mjs';
 import { flushAsync, setupIsolatedTempHome } from './helpers.mjs';
 
@@ -487,5 +487,84 @@ describe('orca-cli-locator.mjs & orca-bridge.mjs 寻址缓存、身份信封与�
     assert.ok(parsedEntries[0].text.includes(userLogLine), '用户数组块消息中的报错原文绝不能被误删');
     assert.ok(!parsedEntries[1].text.includes(userLogLine), '助手数组块消息中的顶层瞬态重试提示正常剥离');
     assert.equal(parsedEntries[1].text, '这是上游网关抖动导致的瞬态 503。');
+  });
+
+  test('[Phase 1] 企微原生 <think> 思考折叠区：工具轨迹聚合 (Read×2 → Grep)、凭据脱敏与零工具轮次纯净直出', async () => {
+    const secret = 'sec_think_secret_7788';
+    assert.equal(
+      buildTurnThinkingSummary({ toolCount: 0, toolTrail: [], thinkingSnippet: '', finished: true }),
+      '',
+      '零工具调用且无推理块时返回空摘要，不强插多余 <think> 标签',
+    );
+
+    const summaryDone = buildTurnThinkingSummary({
+      toolCount: 4,
+      toolTrail: ['Read', 'Read', 'Grep', 'Bash'],
+      thinkingSnippet: `对比网关 token=${secret} 与重连退避曲线`,
+      elapsedSec: 12,
+      finished: true,
+      knownSecrets: [secret],
+    });
+    assert.ok(summaryDone.includes('✅ 已完成 4 步工具调用：Read×2 → Grep → Bash（耗时 12s）'));
+    assert.ok(!summaryDone.includes(secret) && summaryDone.includes('[redacted]'), '思考摘要强制擦除凭据');
+
+    const liveProg = inspectLiveTurnProgress({
+      state: 'working',
+      messages: [
+        { id: 'u1', role: 'user', content: '查死锁' },
+        {
+          id: 'a1',
+          role: 'assistant',
+          content: [
+            { type: 'thinking', thinking: '正在检查锁顺序' },
+            { type: 'tool_use', name: 'Read' },
+            { type: 'tool_use', name: 'Read' },
+            { type: 'tool_use', name: 'Grep' },
+          ],
+        },
+      ],
+    }, { beforeCount: 0, userPrompt: '查死锁', elapsedSec: 8 });
+    assert.ok(
+      liveProg.statusText.startsWith('<think>\n')
+      && liveProg.statusText.includes('Read×2 → Grep')
+      && liveProg.statusText.includes('正在检查锁顺序')
+      && liveProg.statusText.includes('</think>\n⏳ 已执行 3 步工具调用'),
+    );
+
+    let currentMessages = [];
+    const turnWithTools = await runBotTurn({
+      botName: 'Coordinator',
+      text: '检查配置',
+      sessionId: 'orca_session_id:sess_think_1',
+      streamPollMs: 0,
+      runCli: async (args) => {
+        if (args[0] === 'agent' && args[1] === 'read') {
+          return { ok: true, code: 0, stdout: JSON.stringify({ state: 'done', messages: currentMessages }), stderr: '' };
+        }
+        if (args[0] === 'agent' && args[1] === 'send') {
+          currentMessages = [
+            { id: 'u1', role: 'user', content: args[3] },
+            {
+              id: 'a1',
+              role: 'assistant',
+              content: [
+                { type: 'thinking', thinking: '核验环境变量与端口' },
+                { type: 'tool_use', name: 'Read' },
+                { type: 'tool_use', name: 'Bash' },
+                { type: 'text', text: '配置核验通过。' },
+              ],
+            },
+          ];
+          return { ok: true, code: 0, stdout: JSON.stringify({ requestId: 'rq_t1' }), stderr: '' };
+        }
+        if (args[0] === 'agent' && args[1] === 'wait') {
+          return { ok: true, code: 0, stdout: JSON.stringify({ status: 'done' }), stderr: '' };
+        }
+        return { ok: true, code: 0, stdout: '{}' };
+      },
+    });
+    assert.equal(turnWithTools.ok, true);
+    assert.equal(turnWithTools.answer, '配置核验通过。');
+    assert.ok(turnWithTools.thinkingSummary.includes('已完成 2 步工具调用：Read → Bash') && turnWithTools.thinkingSummary.includes('核验环境变量与端口'));
   });
 });

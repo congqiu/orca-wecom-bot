@@ -19,6 +19,7 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import zlib from 'node:zlib';
 
 import { requestHttpBuffer } from './http-client.mjs';
 import { describeError, digest24 } from './sanitize.mjs';
@@ -27,6 +28,7 @@ export const WECOM_UPLOAD_CHUNK_BYTES = 512 * 1024;
 export const WECOM_UPLOAD_MAX_CHUNKS = 100;
 export const WECOM_UPLOAD_MIN_BYTES = 5;
 export const WECOM_IMAGE_MAX_BYTES = 10 * 1024 * 1024;
+export const WECOM_VIDEO_MAX_BYTES = 10 * 1024 * 1024;
 export const WECOM_FILE_MAX_BYTES = 20 * 1024 * 1024;
 export const WECOM_INBOUND_MAX_BYTES = 25 * 1024 * 1024;
 export const WECOM_INBOX_TTL_MS = 7 * 24 * 60 * 60 * 1000;
@@ -172,6 +174,95 @@ export function parseContentDispositionFilename(disposition) {
   return candidate;
 }
 
+function classifyOoxmlEntries(entryNames, contentTypesXml = '') {
+  for (const rawName of entryNames) {
+    const lower = String(rawName ?? '').replace(/\\/g, '/').toLowerCase();
+    if (lower === 'word/document.xml' || lower.startsWith('word/')) return '.docx';
+    if (lower === 'xl/workbook.xml' || lower.startsWith('xl/')) return '.xlsx';
+    if (lower === 'ppt/presentation.xml' || lower.startsWith('ppt/')) return '.pptx';
+  }
+  const xmlLower = String(contentTypesXml ?? '').toLowerCase();
+  if (xmlLower) {
+    if (xmlLower.includes('wordprocessingml')) return '.docx';
+    if (xmlLower.includes('spreadsheetml')) return '.xlsx';
+    if (xmlLower.includes('presentationml')) return '.pptx';
+  }
+  return '.zip';
+}
+
+/**
+ * 解析 ZIP 容器条目清单与 `[Content_Types].xml`，精准还原企微无后缀 Office 文档（.docx / .xlsx / .pptx）。
+ */
+export function sniffZipContainerExtension(buffer) {
+  const b = Buffer.isBuffer(buffer) ? buffer : Buffer.alloc(0);
+  if (b.length < 30 || b.readUInt32LE(0) !== 0x04034b50) return '.zip';
+
+  const entryNames = [];
+  let contentTypesXml = '';
+
+  // 1) 优先从末尾 End of Central Directory (0x06054b50) 定位中央目录，O(1) 覆盖含大型内嵌媒体的 20MB Office 文档
+  const minEocd = Math.max(0, b.length - 65_557);
+  for (let p = b.length - 22; p >= minEocd; p--) {
+    if (b.readUInt32LE(p) === 0x06054b50) {
+      const cdSize = b.readUInt32LE(p + 12);
+      const cdOffset = b.readUInt32LE(p + 16);
+      if (cdOffset < b.length && (cdOffset + cdSize) <= b.length) {
+        let cur = cdOffset;
+        const cdEnd = cdOffset + cdSize;
+        for (let count = 0; count < 256 && (cur + 46) <= cdEnd; count++) {
+          if (b.readUInt32LE(cur) !== 0x02014b50) break;
+          const nameLen = b.readUInt16LE(cur + 28);
+          const extraLen = b.readUInt16LE(cur + 30);
+          const commentLen = b.readUInt16LE(cur + 32);
+          if ((cur + 46 + nameLen) > cdEnd) break;
+          entryNames.push(b.subarray(cur + 46, cur + 46 + nameLen).toString('utf8'));
+          cur += 46 + nameLen + extraLen + commentLen;
+        }
+      }
+      break;
+    }
+  }
+
+  // 2) 顺序扫描头部 Local File Headers (0x04034b50)，并按需读取 [Content_Types].xml
+  let pos = 0;
+  for (let count = 0; count < 64 && (pos + 30) <= b.length; count++) {
+    if (b.readUInt32LE(pos) !== 0x04034b50) break;
+    const flags = b.readUInt16LE(pos + 6);
+    const method = b.readUInt16LE(pos + 8);
+    const compSize = b.readUInt32LE(pos + 18);
+    const nameLen = b.readUInt16LE(pos + 26);
+    const extraLen = b.readUInt16LE(pos + 28);
+    const dataStart = pos + 30 + nameLen + extraLen;
+    if ((pos + 30 + nameLen) > b.length) break;
+    const name = b.subarray(pos + 30, pos + 30 + nameLen).toString('utf8');
+    entryNames.push(name);
+
+    if (
+      !contentTypesXml
+      && name.replace(/\\/g, '/').toLowerCase() === '[content_types].xml'
+      && compSize > 0
+      && compSize <= 65_536
+      && (dataStart + compSize) <= b.length
+    ) {
+      const rawSlice = b.subarray(dataStart, dataStart + compSize);
+      if (method === 0) {
+        contentTypesXml = rawSlice.toString('utf8');
+      } else if (method === 8) {
+        try {
+          contentTypesXml = zlib.inflateRawSync(rawSlice, { maxOutputLength: 262_144 }).toString('utf8');
+        } catch { /* ignore malformed deflate */ }
+      }
+    }
+
+    if ((flags & 0x08) !== 0 && compSize === 0) break;
+    const nextPos = dataStart + compSize;
+    if (nextPos <= pos || nextPos > b.length) break;
+    pos = nextPos;
+  }
+
+  return classifyOoxmlEntries(entryNames, contentTypesXml);
+}
+
 export function sniffMediaExtension(buffer, fallbackKind = 'file') {
   const b = Buffer.isBuffer(buffer) ? buffer : Buffer.alloc(0);
   if (b.length >= 8
@@ -186,21 +277,30 @@ export function sniffMediaExtension(buffer, fallbackKind = 'file') {
     const h6 = b.subarray(0, 6).toString('ascii');
     if (h6 === 'GIF87a' || h6 === 'GIF89a') return '.gif';
   }
-  if (b.length >= 12
-    && b.subarray(0, 4).toString('ascii') === 'RIFF'
-    && b.subarray(8, 12).toString('ascii') === 'WEBP') {
-    return '.webp';
+  if (b.length >= 12 && b.subarray(0, 4).toString('ascii') === 'RIFF') {
+    const riffType = b.subarray(8, 12).toString('ascii');
+    if (riffType === 'WEBP') return '.webp';
+    if (riffType === 'AVI ') return '.avi';
+  }
+  if (b.length >= 12 && b.subarray(4, 8).toString('ascii') === 'ftyp') {
+    const brand = b.subarray(8, 12).toString('ascii');
+    return brand === 'qt  ' ? '.mov' : '.mp4';
+  }
+  if (b.length >= 4 && b[0] === 0x1a && b[1] === 0x45 && b[2] === 0xdf && b[3] === 0xa3) {
+    return '.webm';
   }
   if (b.length >= 5 && b.subarray(0, 5).toString('ascii') === '%PDF-') {
     return '.pdf';
   }
   if (b.length >= 4 && b[0] === 0x50 && b[1] === 0x4b && b[2] === 0x03 && b[3] === 0x04) {
-    return '.zip';
+    return sniffZipContainerExtension(b);
   }
   if (b.length >= 2 && b[0] === 0x1f && b[1] === 0x8b) {
     return '.gz';
   }
-  return fallbackKind === 'image' ? '.png' : '.bin';
+  if (fallbackKind === 'image') return '.png';
+  if (fallbackKind === 'video') return '.mp4';
+  return '.bin';
 }
 
 export function sanitizeMediaFilename(rawName, buffer, fallbackKind = 'file') {
@@ -216,13 +316,19 @@ export function sanitizeMediaFilename(rawName, buffer, fallbackKind = 'file') {
 
   let ext = path.extname(cleaned);
   let stem = ext ? cleaned.slice(0, -ext.length) : cleaned;
+  const extLower = ext.toLowerCase();
 
-  if (!ext || ext === '.' || ext.length > 12) {
-    ext = sniffMediaExtension(buffer, fallbackKind);
+  if (!ext || ext === '.' || ext.length > 12 || extLower === '.bin' || extLower === '.dat') {
+    const sniffed = sniffMediaExtension(buffer, fallbackKind);
+    if (!ext || ext === '.' || ext.length > 12 || sniffed !== '.bin') {
+      ext = sniffed;
+    }
   }
   stem = stem.replace(/^[-\s.]+|[-\s.]+$/g, '').slice(0, 80);
   if (!stem) {
-    stem = fallbackKind === 'image' ? 'wecom-image' : 'wecom-file';
+    stem = fallbackKind === 'image'
+      ? 'wecom-image'
+      : (fallbackKind === 'video' ? 'wecom-video' : 'wecom-file');
   }
   return `${stem}${ext}`;
 }
@@ -580,7 +686,7 @@ export async function downloadAndStageWeComMedia({
 
   const ext = path.extname(safeName).toLowerCase();
   return {
-    kind: kind === 'image' ? 'image' : 'file',
+    kind: (kind === 'image' || kind === 'video') ? kind : 'file',
     filename: safeName,
     savedPath,
     size: plainBuffer.length,
@@ -734,6 +840,35 @@ export async function resolveInboundMessageContent(body, stageOpts = {}) {
     }
   }
 
+  if (msgType === 'video') {
+    const videoObj = body?.video || {};
+    const url = String(videoObj.url ?? '').trim();
+    if (!url) {
+      return { ok: false, supported: true, msgType, userError: '未获取到视频下载链接，请重新发送。' };
+    }
+    try {
+      const staged = await downloadAndStageWeComMedia({
+        ...stageOpts,
+        url,
+        aesKey: videoObj.aeskey ?? videoObj.aes_key ?? '',
+        kind: 'video',
+        filenameHint: extractFilenameField(videoObj),
+      });
+      const lines = [
+        '[企业微信发来视频]',
+        `- 文件名: \`${staged.filename}\`（${staged.sizeText}）`,
+        `- 本地路径: \`${staged.savedPath}\``,
+        '请直接读取并分析该本地视频文件后回应用户；如需向企微回传处理后的文件或图表，可在回复末尾附上 `[[wecom:file:/绝对路径]]`。',
+      ];
+      return { ok: true, supported: true, msgType, promptText: lines.join('\n'), attachments: [staged] };
+    } catch (err) {
+      if (err?.aborted || stageOpts?.signal?.aborted) {
+        return { ok: false, aborted: true, supported: true, msgType };
+      }
+      return { ok: false, supported: true, msgType, userError: `视频下载或解密失败：${describeError(err)}` };
+    }
+  }
+
   if (msgType === 'mixed') {
     const items = Array.isArray(body?.mixed?.msg_item) ? body.mixed.msg_item : [];
     if (items.length === 0) {
@@ -749,7 +884,7 @@ export async function resolveInboundMessageContent(body, stageOpts = {}) {
       if (subType === 'text') {
         const txt = String(item.text?.content ?? item.content ?? '').trim();
         if (txt) segments.push(txt);
-      } else if ((subType === 'image' || subType === 'file') && attachments.length < MAX_MIXED_ATTACHMENTS) {
+      } else if ((subType === 'image' || subType === 'file' || subType === 'video') && attachments.length < MAX_MIXED_ATTACHMENTS) {
         const subObj = item[subType] || {};
         const url = String(subObj.url ?? '').trim();
         if (!url) continue;
@@ -763,7 +898,9 @@ export async function resolveInboundMessageContent(body, stageOpts = {}) {
             filenameHint: extractFilenameField(subObj),
           });
           attachments.push(staged);
-          const tag = subType === 'image' ? `附图 #${mediaIdx}` : `附文件 #${mediaIdx}`;
+          const tag = subType === 'image'
+            ? `附图 #${mediaIdx}`
+            : (subType === 'video' ? `附视频 #${mediaIdx}` : `附文件 #${mediaIdx}`);
           segments.push(`[${tag}: \`${staged.savedPath}\` (${staged.filename} · ${staged.sizeText})]`);
         } catch (err) {
           if (err?.aborted || stageOpts?.signal?.aborted) {
@@ -798,14 +935,14 @@ export async function resolveInboundMessageContent(body, stageOpts = {}) {
 }
 
 /**
- * 若入站长按引用（`body.quote`）指向一条图片、文件或图文混排消息，补充下载解密被引用附件。
+ * 若入站长按引用（`body.quote`）指向一条图片、文件、视频或图文混排消息，补充下载解密被引用附件。
  */
 export async function enrichInboundMediaQuote(body, baseQuote = null, stageOpts = {}) {
   const quoteObj = body?.quote || body?.quoted_msg || body?.msg_quote || null;
   if (!quoteObj || typeof quoteObj !== 'object') return baseQuote;
 
   const qType = String(quoteObj.msgtype ?? '').trim().toLowerCase();
-  if (qType !== 'image' && qType !== 'file' && qType !== 'mixed') {
+  if (qType !== 'image' && qType !== 'file' && qType !== 'video' && qType !== 'mixed') {
     if (!baseQuote && qType === 'voice' && quoteObj.voice?.content) {
       return { text: String(quoteObj.voice.content).trim().slice(0, 800), taskTag: '' };
     }
@@ -1006,7 +1143,11 @@ export function isPathWithinAnyRoot(targetRealPath, allowedRealRoots = []) {
   return false;
 }
 
-export async function prepareOutboundLocalMedia(rawPath, { env = process.env, allowedRoots = null } = {}) {
+export async function prepareOutboundLocalMedia(rawPath, {
+  env = process.env,
+  allowedRoots = null,
+  preferredKind = 'auto',
+} = {}) {
   const candidate = expandLocalFileInput(rawPath, env);
   if (!candidate || !path.isAbsolute(candidate)) {
     return { ok: false, error: `无效的本地文件绝对路径：${rawPath}` };
@@ -1068,8 +1209,9 @@ export async function prepareOutboundLocalMedia(rawPath, { env = process.env, al
     }
   }
 
-  const isNativeImage = NATIVE_WECOM_IMAGE_EXTS.has(ext) && buffer.length <= WECOM_IMAGE_MAX_BYTES;
-  const mediaType = isNativeImage ? 'image' : 'file';
+  const isNativeImage = NATIVE_WECOM_IMAGE_EXTS.has(ext) && buffer.length <= WECOM_IMAGE_MAX_BYTES && preferredKind !== 'file';
+  const isNativeVideo = preferredKind === 'video' && ext === '.mp4' && buffer.length <= WECOM_VIDEO_MAX_BYTES;
+  const mediaType = isNativeVideo ? 'video' : (isNativeImage ? 'image' : 'file');
 
   // 文件名不能超过 256 UTF-8 字节
   let filename = path.basename(realPath);
@@ -1125,9 +1267,9 @@ export function extractOutboundMediaDirectives(markdownText, {
     files.push({ path: expanded, preferredKind });
   };
 
-  // 单遍按正文出现顺序提取：[[wecom:file:/abs/path]] / [[wecom:image:/abs/path]] 与本地图片 ![说明](/abs/path.png)
+  // 单遍按正文出现顺序提取：[[wecom:file:/abs/path]] / [[wecom:image:/abs/path]] / [[wecom:video:/abs/path.mp4]] 与本地图片 ![说明](/abs/path.png)
   working = working.replace(
-    /\[\[wecom:(file|image):([^\]]+?)\]\]|!\[([^\]]*)\]\(([^)\n]+)\)/gi,
+    /\[\[wecom:(file|image|video):([^\]]+?)\]\]|!\[([^\]]*)\]\(([^)\n]+)\)/gi,
     (fullMatch, explicitKind, explicitPath, mdAlt, mdTargetRaw) => {
       if (explicitKind) {
         pushCandidate(explicitPath, String(explicitKind).toLowerCase());

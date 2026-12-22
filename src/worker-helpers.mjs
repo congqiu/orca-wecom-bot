@@ -3,8 +3,8 @@
 //   - worker.mjs 统一重导出本模块符号，保证对外 API 100% 兼容
 
 import {
-  clampInt, clonePlain, formatTimeHMS, maskToken, newChannelId,
-  normalizeChatTarget, normalizeUserAliases, parseUserList,
+  clampInt, clonePlain, formatTimeHMS, maskToken, newChannelId, newFrameReqId,
+  normalizeChatTarget, normalizeUserAliases, parseUserList, sanitizeUserAlias,
 } from './sanitize.mjs';
 import { GATEWAY_STATE, gatewayStateLabel } from './wecom-ws.mjs';
 
@@ -44,6 +44,16 @@ export const MAX_SESSION_SLOTS = 200;
 export const INBOUND_TEXT_COALESCE_MS = 650;
 export const INBOUND_MEDIA_COALESCE_MS = 1200;
 export const INBOUND_PAIR_SETTLE_MS = 160;
+export const PAIRING_REQUEST_COOLDOWN_MS = 10 * 60 * 1000;
+
+export const BUILTIN_CARD_KEYS = Object.freeze({
+  HELP: '__wecom_builtin:help',
+  NEW: '__wecom_builtin:new',
+  PS: '__wecom_builtin:ps',
+  PAIR_APPLY: '__wecom_pair_req:apply',
+  PAIR_APPROVE_PREFIX: '__wecom_pair_admin:approve:',
+  PAIR_REJECT_PREFIX: '__wecom_pair_admin:reject:',
+});
 
 export const RUNTIME_DEFAULTS = Object.freeze({
   gatewayUrl: '',
@@ -53,7 +63,7 @@ export const RUNTIME_DEFAULTS = Object.freeze({
   showStatusBar: true,
 });
 
-export const UNSUPPORTED_MSG_HINT = '当前暂不支持该消息类型（目前已支持文本、图片、文件、图文混排及语音消息）。';
+export const UNSUPPORTED_MSG_HINT = '当前暂不支持该消息类型（目前已支持文本、图片、视频、文件、图文混排及语音消息）。';
 
 export function normalizeSessionMode(raw, fallback = SESSION_MODES.SHARED) {
   const v = String(raw ?? '').trim().toLowerCase();
@@ -171,6 +181,8 @@ export function parseInboundSlash(rawText) {
   if (/^\/(?:new|clear|reset)(?:\s+.*)?$/i.test(stripped)) return { kind: 'reset' };
   if (/^\/(?:stop|abort|cancel)(?:\s+.*)?$/i.test(stripped)) return { kind: 'stop' };
   if (/^\/help(?:\s+.*)?$/i.test(stripped)) return { kind: 'help' };
+  const apply = /^\/(?:apply|pair|request)(?:\s+([\s\S]*))?$/i.exec(stripped);
+  if (apply) return { kind: 'apply', note: String(apply[1] ?? '').trim() };
   const ps = /^\/ps(?:\s+(.*))?$/i.exec(stripped);
   if (ps) return { kind: 'ps', arg: String(ps[1] ?? '').trim() };
   const send = /^\/send(?:\s+([\s\S]*))?$/i.exec(stripped);
@@ -186,7 +198,7 @@ export function buildHelpMarkdown({ sessionMode = SESSION_MODES.SHARED, canUseOw
     : (sessionMode === SESSION_MODES.STATELESS ? '单次问答' : '对外 / 群助手');
   const lines = [
     `### 💡 企业微信对话指令速查（当前模式：${modeLabel}）`,
-    '- **多轮对话 & 多模态**：直接发送文字、图片、文件、图文混排或语音即可；长按历史消息点「引用」可带上下文追问。',
+    '- **多轮对话 & 多模态**：直接发送文字、图片、视频、Office 文档/文件、图文混排或语音即可；长按历史消息点「引用」可带上下文追问。',
     '- `/stop`（或 `/abort`）：立即中止当前会话正在执行或排队中的任务。',
     '- `/new`（或 `/clear`）：重置当前会话上下文，下一条消息开启全新对话。',
     '- `/once <问题>`：在独立无状态槽位单次执行，不污染当前持久会话。',
@@ -194,7 +206,7 @@ export function buildHelpMarkdown({ sessionMode = SESSION_MODES.SHARED, canUseOw
   if (canUseOwnerTools) {
     lines.push(
       '- `/ps`：查看本机 Orca 活跃 Worktree、终端与排队进度（仅本人单聊）。',
-      '- `/send <本机文件绝对路径>`：将本机图片或文件分片上传并发送到当前私聊（仅本人单聊）。',
+      '- `/send <本机文件绝对路径>`：将本机图片、视频或文件分片上传并发送到当前私聊（仅本人单聊）。',
     );
   }
   lines.push('- `/help`：显示本帮助说明。');
@@ -660,7 +672,7 @@ export function buildChannelSnapshotView(ch) {
   };
 }
 
-const STANDALONE_MEDIA_PROMPT_TAIL_RE = /\n请直接读取并(?:查看该本地图片|分析该本地)文件后回应用户[^\n]*$/;
+const STANDALONE_MEDIA_PROMPT_TAIL_RE = /\n请直接读取并(?:查看该本地图片|分析该本地(?:视频)?)文件后回应用户[^\n]*$/;
 
 /**
  * 将同一发送者在突发窗口内连续到达的多条企微消息（例如「转发图片/文件 + 附带给朋友留言」被企微拆成两条独立回调）
@@ -736,7 +748,7 @@ export function mergeCoalescedInboundItems(items = []) {
   for (const it of valid) {
     const raw = String(it.rawText ?? '').trim();
     if (!raw) continue;
-    if (it.msgType === 'image' || it.msgType === 'file') {
+    if (it.msgType === 'image' || it.msgType === 'file' || it.msgType === 'video') {
       pureMediaBlocks.push(raw.replace(STANDALONE_MEDIA_PROMPT_TAIL_RE, '').trim());
     } else {
       textBlocks.push(raw);
@@ -784,5 +796,178 @@ export function mergeCoalescedInboundItems(items = []) {
     senderName: String(lastItem.senderName ?? ''),
     supersededStreams,
     coalescedCount: valid.length,
+  };
+}
+
+export function buildEnterChatWelcomePayload({
+  config,
+  senderId = '',
+  allowed = false,
+  permReply = '',
+  canUseOwnerTools = false,
+  taskId = '',
+} = {}) {
+  const botTitle = String(config?.name || config?.botName || 'Orca 助手').trim().slice(0, 24);
+  const modeLabel = config?.sessionMode === SESSION_MODES.PERSONAL
+    ? '个人分身'
+    : (config?.sessionMode === SESSION_MODES.STATELESS ? '单次问答' : '对外 / 群助手');
+  const safeTaskId = String(taskId || newFrameReqId('wlc')).replace(/[^0-9A-Za-z_-]/g, '_').slice(0, 96);
+
+  if (allowed) {
+    const buttons = [
+      { text: '💡 指令帮助', style: 1, key: BUILTIN_CARD_KEYS.HELP },
+      { text: '🧹 开启新对话', style: 2, key: BUILTIN_CARD_KEYS.NEW },
+    ];
+    if (canUseOwnerTools) {
+      buttons.push({ text: '📊 运行状态', style: 2, key: BUILTIN_CARD_KEYS.PS });
+    }
+    return {
+      msgtype: 'template_card',
+      template_card: {
+        card_type: 'button_interaction',
+        source: { desc: 'WeCom Bot · Orca' },
+        main_title: {
+          title: `👋 欢迎使用 ${botTitle}`.slice(0, 34),
+          desc: `模式：${modeLabel} · 已连接本机 Orca`.slice(0, 42),
+        },
+        sub_title_text: '直接发送文字、图片、视频、Office 文档或语音即可对话，也可点击快捷操作：',
+        task_id: safeTaskId,
+        button_list: buttons,
+      },
+    };
+  }
+
+  const effectiveOwnerId = resolveEffectiveOwnerId(config);
+  const uid = String(senderId ?? '').trim();
+  if (effectiveOwnerId && uid) {
+    return {
+      msgtype: 'template_card',
+      template_card: {
+        card_type: 'button_interaction',
+        source: { desc: 'WeCom Bot · 访问保护' },
+        main_title: {
+          title: `🔒 ${botTitle} 需授权访问`.slice(0, 34),
+          desc: `你的企微账号：${uid}`.slice(0, 42),
+        },
+        sub_title_text: '点击下方按钮可一键向机器人管理员发送白名单审批卡片，也可以直接发 /apply 你的姓名 附带备注：',
+        task_id: safeTaskId,
+        button_list: [
+          { text: '🙋 申请访问权限', style: 1, key: BUILTIN_CARD_KEYS.PAIR_APPLY },
+        ],
+      },
+    };
+  }
+
+  const fallbackText = String(permReply || '').replace(/[*`]/g, '').trim()
+    || `当前机器人启用了白名单保护，请在桌面端 Orca 的 WeCom Bot 面板中放行账号 ${uid || ''}。`;
+  return {
+    msgtype: 'text',
+    text: { content: fallbackText },
+  };
+}
+
+export function buildApplicantRequestUpdatedCard(originalCard, { alreadyPending = false, taskId = '' } = {}) {
+  const baseTitle = String(originalCard?.main_title?.title || '🔒 访问权限申请已提交').slice(0, 34);
+  const baseDesc = String(originalCard?.main_title?.desc || '等待机器人管理员审批').slice(0, 42);
+  const safeTaskId = String(taskId || originalCard?.task_id || newFrameReqId('pair_req')).replace(/[^0-9A-Za-z_-]/g, '_').slice(0, 96);
+  return {
+    card_type: 'button_interaction',
+    source: { desc: 'WeCom Bot · 访问保护' },
+    main_title: { title: baseTitle, desc: baseDesc },
+    sub_title_text: alreadyPending
+      ? '访问申请已在等待管理员审批中，批准后将第一时间通知你。'
+      : '已向机器人管理员推送审批卡片，批准后将自动通知你开始对话。',
+    task_id: safeTaskId,
+    button_list: [
+      { text: '✓ 已发送申请', style: 2, key: BUILTIN_CARD_KEYS.PAIR_APPLY },
+    ],
+  };
+}
+
+export function buildOwnerPairingApprovalCard({
+  channelName = '',
+  botName = '',
+  applicantId = '',
+  applicantName = '',
+  note = '',
+  nowTs = Date.now(),
+  taskId = '',
+} = {}) {
+  const uid = String(applicantId ?? '').trim();
+  const cleanAlias = sanitizeUserAlias(note || applicantName || '');
+  const safeTaskId = String(taskId || newFrameReqId('pair_adm')).replace(/[^0-9A-Za-z_-]/g, '_').slice(0, 96);
+  const encodedUid = encodeURIComponent(uid).slice(0, 88);
+  const fields = [
+    { keyname: '申请人', value: uid.slice(0, 30) || '未知' },
+  ];
+  if (cleanAlias && cleanAlias !== uid) {
+    fields.push({ keyname: '备注', value: cleanAlias.slice(0, 30) });
+  }
+  fields.push(
+    { keyname: '机器人', value: String(channelName || botName || 'Orca').slice(0, 30) },
+    { keyname: '时间', value: formatTimeHMS(nowTs) },
+  );
+  return {
+    card_type: 'button_interaction',
+    source: { desc: 'WeCom Bot · 白名单审批' },
+    main_title: {
+      title: '🔑 收到新的机器人访问申请',
+      desc: `绑定 Orca Bot：${String(botName || channelName || 'Orca')}`.slice(0, 42),
+    },
+    sub_title_text: '批准后将自动把该成员加入当前机器人的独立白名单并通知对方：',
+    horizontal_content_list: fields,
+    task_id: safeTaskId,
+    button_list: [
+      { text: '✅ 批准加入白名单', style: 1, key: `${BUILTIN_CARD_KEYS.PAIR_APPROVE_PREFIX}${encodedUid}` },
+      { text: '❌ 忽略 / 拒绝', style: 2, key: `${BUILTIN_CARD_KEYS.PAIR_REJECT_PREFIX}${encodedUid}` },
+    ],
+  };
+}
+
+export function parseBuiltinPairingAdminKey(eventKey) {
+  const key = String(eventKey ?? '').trim();
+  if (key.startsWith(BUILTIN_CARD_KEYS.PAIR_APPROVE_PREFIX)) {
+    const raw = key.slice(BUILTIN_CARD_KEYS.PAIR_APPROVE_PREFIX.length);
+    try { return { decision: 'approve', applicantId: decodeURIComponent(raw).trim() }; } catch { return { decision: 'approve', applicantId: raw.trim() }; }
+  }
+  if (key.startsWith(BUILTIN_CARD_KEYS.PAIR_REJECT_PREFIX)) {
+    const raw = key.slice(BUILTIN_CARD_KEYS.PAIR_REJECT_PREFIX.length);
+    try { return { decision: 'reject', applicantId: decodeURIComponent(raw).trim() }; } catch { return { decision: 'reject', applicantId: raw.trim() }; }
+  }
+  return null;
+}
+
+export function buildResolvedOwnerPairingCard(originalCard, {
+  approved = false,
+  applicantId = '',
+  alias = '',
+  nowTs = Date.now(),
+  taskId = '',
+} = {}) {
+  const uid = String(applicantId ?? '').trim();
+  const display = alias && alias !== uid ? `${alias} (${uid})` : uid;
+  const safeTaskId = String(taskId || originalCard?.task_id || newFrameReqId('pair_done')).replace(/[^0-9A-Za-z_-]/g, '_').slice(0, 96);
+  const fields = Array.isArray(originalCard?.horizontal_content_list)
+    ? clonePlain(originalCard.horizontal_content_list)
+    : [{ keyname: '申请人', value: uid.slice(0, 30) || '未知' }];
+  return {
+    card_type: 'button_interaction',
+    source: { desc: 'WeCom Bot · 白名单审批' },
+    main_title: {
+      title: approved ? '✅ 已批准加入白名单' : '🚫 已忽略该访问申请',
+      desc: `${display} · ${formatTimeHMS(nowTs)}`.slice(0, 42),
+    },
+    sub_title_text: approved
+      ? '该成员现已获得当前机器人的对话权限，如需撤回可在桌面端 WeCom Bot 面板移除。'
+      : '本次未授予访问权限，对方仍处于白名单拦截状态。',
+    horizontal_content_list: fields,
+    task_id: safeTaskId,
+    button_list: [
+      {
+        text: approved ? '✓ 已批准放行' : '✓ 已拒绝申请',
+        style: approved ? 1 : 2,
+        key: approved ? `${BUILTIN_CARD_KEYS.PAIR_APPROVE_PREFIX}done` : `${BUILTIN_CARD_KEYS.PAIR_REJECT_PREFIX}done`,
+      },
+    ],
   };
 }

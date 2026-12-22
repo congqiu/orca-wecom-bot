@@ -3,7 +3,9 @@
 //   - 持久多轮会话（自动绑定 Home Chat + 多用户独立会话标签页 + 关闭自愈）与单次无状态会话（复用单槽位原地 /clear）
 //   - 生成期间增量流式读取（严格后置锚点 + 单调工具步数）+ 子 Worker 异步回报与桌面主聊天同步（无纯文本哈希误吞）
 
-import { digest24, sanitizeEnvelopeToken, scrubSecrets } from './sanitize.mjs';
+import {
+  composeStreamWithThinkBlock, digest24, sanitizeEnvelopeToken, scrubSecrets,
+} from './sanitize.mjs';
 import {
   NOTIFY_MCP_NAME,
   bareSessionId,
@@ -542,8 +544,80 @@ function cleanToolDisplayName(rawName, knownSecrets = []) {
   return firstToken.slice(0, 28);
 }
 
+function cleanThinkingExcerpt(rawVal, knownSecrets = [], maxChars = 280) {
+  let raw = '';
+  if (typeof rawVal === 'string') {
+    raw = rawVal;
+  } else if (rawVal && typeof rawVal === 'object') {
+    raw = String(rawVal.thinking ?? rawVal.reasoning ?? rawVal.summary ?? rawVal.text ?? '');
+  }
+  if (!raw) return '';
+  const cleaned = scrubSecrets(raw, knownSecrets)
+    .replace(/<\/?(?:think|thinking|thought)>/gi, '')
+    .replace(/\r\n/g, '\n')
+    .replace(/\n{2,}/g, '\n')
+    .trim();
+  if (!cleaned) return '';
+  return cleaned.length > maxChars ? `${cleaned.slice(0, maxChars).trimEnd()}…` : cleaned;
+}
+
+function formatToolTrailPreview(toolTrail = [], maxItems = 6) {
+  if (!Array.isArray(toolTrail) || toolTrail.length === 0) return '';
+  const folded = [];
+  for (const raw of toolTrail) {
+    const name = String(raw ?? '').trim();
+    if (!name) continue;
+    const last = folded[folded.length - 1];
+    if (last && last.name === name) {
+      last.count += 1;
+    } else {
+      folded.push({ name, count: 1 });
+    }
+  }
+  if (folded.length === 0) return '';
+  const rendered = folded.map((it) => (it.count > 1 ? `${it.name}×${it.count}` : it.name));
+  if (rendered.length <= maxItems) return rendered.join(' → ');
+  return `… → ${rendered.slice(-maxItems).join(' → ')}`;
+}
+
+export function buildTurnThinkingSummary({
+  toolCount = 0,
+  latestTool = '',
+  toolTrail = [],
+  hasThinking = false,
+  thinkingSnippet = '',
+  elapsedSec = 0,
+  finished = false,
+  knownSecrets = [],
+} = {}) {
+  const sec = Math.max(0, Math.round(Number(elapsedSec) || 0));
+  const lines = [];
+  const cleanSnippet = cleanThinkingExcerpt(thinkingSnippet, knownSecrets);
+  if (cleanSnippet) {
+    lines.push(`💭 ${cleanSnippet}`);
+  } else if (hasThinking && toolCount === 0 && !finished) {
+    lines.push(`💭 正在分析上下文与拆解执行步骤…${sec >= 4 ? `（${sec}s）` : ''}`);
+  }
+  if (toolCount > 0) {
+    const cleanedTrail = Array.isArray(toolTrail)
+      ? toolTrail.map((t) => cleanToolDisplayName(t, knownSecrets)).filter(Boolean)
+      : [];
+    const cleanLatest = cleanToolDisplayName(latestTool, knownSecrets);
+    const trailStr = formatToolTrailPreview(cleanedTrail);
+    if (finished) {
+      lines.push(`✅ 已完成 ${toolCount} 步工具调用${trailStr ? `：${trailStr}` : ''}${sec >= 2 ? `（耗时 ${sec}s）` : ''}`);
+    } else {
+      const tailMeta = [];
+      if (cleanLatest) tailMeta.push(`当前 \`${cleanLatest}\``);
+      if (sec >= 4) tailMeta.push(`${sec}s`);
+      lines.push(`🔧 工具轨迹 (${toolCount} 步)${trailStr ? `：${trailStr}` : ''}${tailMeta.length > 0 ? `（${tailMeta.join(' · ')}）` : ''}`);
+    }
+  }
+  return lines.join('\n').trim();
+}
+
 /**
- * 在大模型尚未产出最终回复正文前，从会话最新轮次的原始消息块中提取工具调用步数与思考状态：
+ * 在大模型生成期间与收尾阶段提取本轮工具调用轨迹与思考摘要，并组装企微原生 `<think>...</think>` 折叠面板：
  *   - 优先基于 `lastBeforeRowSig` 定位上轮末尾锚点，避免连续发送相同短语（如“继续”）误统计上轮工具块；
  *   - 支持 `minToolCount` 单调递增水位，即使超长工具链滚动超出单次窗口也不会出现步数回跳。
  */
@@ -555,6 +629,9 @@ export function inspectLiveTurnProgress(
     userPrompt = '',
     elapsedSec = 0,
     minToolCount = 0,
+    fallbackToolTrail = [],
+    fallbackThinkingSnippet = '',
+    finished = false,
     knownSecrets = [],
   } = {},
 ) {
@@ -630,18 +707,31 @@ export function inspectLiveTurnProgress(
   let toolResultOnlyCount = 0;
   let latestTool = '';
   let hasThinking = false;
+  let thinkingSnippet = '';
+  const toolTrail = [];
+
+  const recordThinking = (candidate) => {
+    hasThinking = true;
+    const excerpt = cleanThinkingExcerpt(candidate, knownSecrets);
+    if (excerpt) thinkingSnippet = excerpt;
+  };
 
   const recordTool = (nameCandidate) => {
     toolCount += 1;
     const cleaned = cleanToolDisplayName(nameCandidate, knownSecrets);
-    if (cleaned) latestTool = cleaned;
+    if (cleaned) {
+      latestTool = cleaned;
+      toolTrail.push(cleaned);
+    }
   };
 
   for (const row of tailRows) {
     if (!row || typeof row !== 'object') continue;
     const roleOrType = String(row.role ?? row.type ?? row.kind ?? '').toLowerCase();
-    if (roleOrType === 'thinking' || roleOrType === 'reasoning' || row.thinking || row.reasoning) {
-      hasThinking = true;
+    if (roleOrType === 'thinking' || roleOrType === 'reasoning') {
+      recordThinking(row.thinking ?? row.reasoning ?? row.summary ?? row.content ?? row.text);
+    } else if (row.thinking || row.reasoning) {
+      recordThinking(row.thinking ?? row.reasoning);
     }
     if (
       roleOrType === 'tool_use'
@@ -654,7 +744,10 @@ export function inspectLiveTurnProgress(
     } else if (roleOrType === 'tool' || roleOrType === 'tool_result') {
       toolResultOnlyCount += 1;
       const cleaned = cleanToolDisplayName(row.name ?? row.toolName ?? row.tool ?? '', knownSecrets);
-      if (cleaned) latestTool = cleaned;
+      if (cleaned) {
+        latestTool = cleaned;
+        if (toolCount === 0) toolTrail.push(cleaned);
+      }
     }
 
     if (Array.isArray(row.tool_calls)) {
@@ -672,7 +765,7 @@ export function inspectLiveTurnProgress(
         if (!blk || typeof blk !== 'object') continue;
         const kind = String(blk.type ?? blk.kind ?? '').toLowerCase();
         if (kind === 'thinking' || kind === 'reasoning') {
-          hasThinking = true;
+          recordThinking(blk);
         } else if (
           kind === 'tool_use'
           || kind === 'tool_call'
@@ -686,14 +779,36 @@ export function inspectLiveTurnProgress(
     }
   }
 
+  const effectiveTrail = toolTrail.length > 0
+    ? toolTrail
+    : (Array.isArray(fallbackToolTrail) ? fallbackToolTrail : []);
+  const effectiveSnippet = thinkingSnippet || String(fallbackThinkingSnippet ?? '').trim();
+  if (effectiveSnippet) hasThinking = true;
+
   const observedNow = toolCount > 0 ? toolCount : toolResultOnlyCount;
   const effectiveTools = Math.max(Math.max(0, Number(minToolCount) || 0), observedNow);
   const sec = Math.max(0, Math.round(Number(elapsedSec) || 0));
+  const thinkingSummary = buildTurnThinkingSummary({
+    toolCount: effectiveTools,
+    latestTool,
+    toolTrail: effectiveTrail,
+    hasThinking,
+    thinkingSnippet: effectiveSnippet,
+    elapsedSec: sec,
+    finished,
+    knownSecrets,
+  });
+
   let statusText = '';
-  if (effectiveTools > 0) {
-    statusText = `⏳ 正在处理中…（已执行 ${effectiveTools} 步工具调用${latestTool ? ` · 当前 \`${latestTool}\`` : ''}${sec >= 4 ? ` · ${sec}s` : ''}）`;
-  } else if (hasThinking) {
-    statusText = `⏳ 正在思考分析中…${sec >= 4 ? `（${sec}s）` : ''}`;
+  if (thinkingSummary) {
+    let progressTail = '⏳ 正在思考分析中…';
+    if (effectiveTools > 0) {
+      const tailMeta = [];
+      if (latestTool) tailMeta.push(`当前 \`${latestTool}\``);
+      if (sec >= 4) tailMeta.push(`已耗时 ${sec}s`);
+      progressTail = `⏳ 已执行 ${effectiveTools} 步工具调用${tailMeta.length > 0 ? `（${tailMeta.join(' · ')}）` : ''}…`;
+    }
+    statusText = composeStreamWithThinkBlock(progressTail, thinkingSummary);
   } else if (sec >= 10) {
     statusText = `⏳ 正在处理中…（已耗时 ${sec}s，发送 \`/stop\` 可随时中止）`;
   }
@@ -701,7 +816,10 @@ export function inspectLiveTurnProgress(
   return {
     toolCount: effectiveTools,
     latestTool,
+    toolTrail: effectiveTrail,
     hasThinking,
+    thinkingSnippet: effectiveSnippet,
+    thinkingSummary,
     statusText,
   };
 }
@@ -961,6 +1079,9 @@ export async function runBotTurn({
   let lastStatusPushAt = 0;
   let maxObservedTools = 0;
   let latestObservedToolName = '';
+  let latestToolTrail = [];
+  let latestThinkingSnippet = '';
+  let latestThinkingSummary = '';
   let reading = false;
   let settled = false;
 
@@ -1000,16 +1121,6 @@ export async function runBotTurn({
       );
       if (!r.ok || settled || signal?.aborted) return;
       const parsedJson = parseLooseJson(r.stdout);
-      const entries = parseTranscriptEntries(parsedJson);
-      const draft = pickTurnAssistantText(entries, { beforeEntries, userPrompt: rawQuestion });
-      if (draft) {
-        if (lastSnapshot === '' || (draft !== lastSnapshot && Math.abs(draft.length - lastSnapshot.length) >= 8)) {
-          lastSnapshot = draft;
-          await Promise.resolve(onStreamDelta(draft)).catch(() => {});
-        }
-        return;
-      }
-
       const nowMs = now();
       const elapsedSec = Math.max(0, Math.round((nowMs - turnStartedAt) / 1000));
       const prog = inspectLiveTurnProgress(parsedJson, {
@@ -1018,6 +1129,8 @@ export async function runBotTurn({
         userPrompt: rawQuestion,
         elapsedSec,
         minToolCount: maxObservedTools,
+        fallbackToolTrail: latestToolTrail,
+        fallbackThinkingSnippet: latestThinkingSnippet,
         knownSecrets,
       });
       if (prog.toolCount > maxObservedTools) {
@@ -1026,12 +1139,49 @@ export async function runBotTurn({
       if (prog.latestTool) {
         latestObservedToolName = prog.latestTool;
       }
-      const statusText = (maxObservedTools > 0 && !prog.latestTool && latestObservedToolName)
-        ? `⏳ 正在处理中…（已执行 ${maxObservedTools} 步工具调用 · 当前 \`${latestObservedToolName}\`${elapsedSec >= 4 ? ` · ${elapsedSec}s` : ''}）`
-        : prog.statusText;
+      if (prog.toolTrail.length > 0) {
+        latestToolTrail = prog.toolTrail;
+      }
+      if (prog.thinkingSnippet) {
+        latestThinkingSnippet = prog.thinkingSnippet;
+      }
+      if (prog.thinkingSummary) {
+        latestThinkingSummary = prog.thinkingSummary;
+      }
+
+      const entries = parseTranscriptEntries(parsedJson);
+      const draft = pickTurnAssistantText(entries, { beforeEntries, userPrompt: rawQuestion });
+      if (draft) {
+        if (lastSnapshot === '' || (draft !== lastSnapshot && Math.abs(draft.length - lastSnapshot.length) >= 8)) {
+          lastSnapshot = draft;
+          await Promise.resolve(onStreamDelta(composeStreamWithThinkBlock(draft, latestThinkingSummary))).catch(() => {});
+        }
+        return;
+      }
+
+      let statusText = prog.statusText;
+      if (maxObservedTools > 0 && !prog.latestTool && latestObservedToolName) {
+        const mergedSummary = buildTurnThinkingSummary({
+          toolCount: maxObservedTools,
+          latestTool: latestObservedToolName,
+          toolTrail: latestToolTrail,
+          hasThinking: prog.hasThinking,
+          thinkingSnippet: latestThinkingSnippet,
+          elapsedSec,
+          finished: false,
+          knownSecrets,
+        });
+        latestThinkingSummary = mergedSummary;
+        const tailMeta = [`当前 \`${latestObservedToolName}\``];
+        if (elapsedSec >= 4) tailMeta.push(`已耗时 ${elapsedSec}s`);
+        statusText = composeStreamWithThinkBlock(
+          `⏳ 已执行 ${maxObservedTools} 步工具调用（${tailMeta.join(' · ')}）…`,
+          mergedSummary,
+        );
+      }
       if (!statusText) return;
-      const sig = `${maxObservedTools}|${prog.latestTool || latestObservedToolName}|${prog.hasThinking ? 1 : 0}`;
-      const stepChanged = sig !== '0||0' && sig !== lastStatusSig;
+      const sig = `${maxObservedTools}|${prog.latestTool || latestObservedToolName}|${prog.hasThinking ? 1 : 0}|${latestThinkingSnippet.slice(0, 48)}`;
+      const stepChanged = sig !== '0||0|' && sig !== lastStatusSig;
       if (stepChanged || (nowMs - lastStatusPushAt) >= 6000) {
         lastStatusSig = sig;
         lastStatusPushAt = nowMs;
@@ -1125,9 +1275,34 @@ export async function runBotTurn({
   const finalRead = await runCli(['agent', 'read', selector, '--limit', String(finalLimit), '--json']);
   let afterEntries = [];
   let reply = '';
+  let finalThinkingSummary = '';
+  const finalElapsedSec = Math.max(0, Math.round((now() - turnStartedAt) / 1000));
   if (finalRead.ok) {
-    afterEntries = parseTranscriptEntries(parseLooseJson(finalRead.stdout), finalRead.stdout);
+    const finalParsed = parseLooseJson(finalRead.stdout);
+    afterEntries = parseTranscriptEntries(finalParsed, finalRead.stdout);
     reply = pickTurnAssistantText(afterEntries, { beforeEntries, userPrompt: rawQuestion });
+    const finalProg = inspectLiveTurnProgress(finalParsed, {
+      beforeCount: beforeEntries.length,
+      lastBeforeRowSig,
+      userPrompt: rawQuestion,
+      elapsedSec: finalElapsedSec,
+      minToolCount: maxObservedTools,
+      fallbackToolTrail: latestToolTrail,
+      fallbackThinkingSnippet: latestThinkingSnippet,
+      finished: true,
+      knownSecrets,
+    });
+    finalThinkingSummary = finalProg.thinkingSummary;
+  } else if (maxObservedTools > 0 || latestThinkingSnippet) {
+    finalThinkingSummary = buildTurnThinkingSummary({
+      toolCount: maxObservedTools,
+      latestTool: latestObservedToolName,
+      toolTrail: latestToolTrail,
+      hasThinking: Boolean(latestThinkingSnippet),
+      thinkingSnippet: latestThinkingSnippet,
+      elapsedSec: finalElapsedSec,
+      finished: true,
+    });
   }
   if (!reply && lastSnapshot) reply = lastSnapshot;
   if (afterEntries.length === 0 && reply) {
@@ -1140,6 +1315,7 @@ export async function runBotTurn({
     sessionId: selector,
     requestId,
     answer: reply || '（Orca Bot 本轮已完成，但未输出文本内容）',
+    thinkingSummary: finalThinkingSummary,
     watermarkSigs,
   };
 }
