@@ -5,6 +5,7 @@
 import {
   clampInt, clonePlain, formatTimeHMS, maskToken, newChannelId, newFrameReqId,
   normalizeChatTarget, normalizeUserAliases, parseUserList, sanitizeUserAlias,
+  sliceCodePoints,
 } from './sanitize.mjs';
 import { GATEWAY_STATE, gatewayStateLabel } from './wecom-ws.mjs';
 
@@ -187,6 +188,10 @@ export function parseInboundSlash(rawText) {
   if (chats) return { kind: 'chats', arg: String(chats[1] ?? '').trim() };
   const cron = /^\/(?:cron|auto|automations)(?:\s+([\s\S]*))?$/i.exec(stripped);
   if (cron) return { kind: 'cron', arg: String(cron[1] ?? '').trim() };
+  const gates = /^\/(?:gates|gate)(?:\s+([\s\S]*))?$/i.exec(stripped);
+  if (gates) return { kind: 'gates', arg: String(gates[1] ?? '').trim() };
+  const workers = /^\/(?:workers|worker)(?:\s+([\s\S]*))?$/i.exec(stripped);
+  if (workers) return { kind: 'workers', arg: String(workers[1] ?? '').trim() };
   const ps = /^\/ps(?:\s+(.*))?$/i.exec(stripped);
   if (ps) return { kind: 'ps', arg: String(ps[1] ?? '').trim() };
   const send = /^\/send(?:\s+([\s\S]*))?$/i.exec(stripped);
@@ -211,6 +216,8 @@ export function buildHelpMarkdown({ sessionMode = SESSION_MODES.SHARED, canUseOw
     lines.push(
       '- `/chats [序号|home|new 标题|rename 标题]`：查看并切换桌面 Bot 会话标签页（仅本人单聊）。',
       '- `/cron [run|pause|resume|runs|add|rm]`：管理与触发本机 Orca 定时自动化任务（仅本人单聊）。',
+      '- `/gates [all|approve|reject|resolve]`：查看并手机端一键审批编排阻塞决策门禁（仅本人单聊）。',
+      '- `/workers [active|read|show|stop|release]`：查看子 Worker 状态/等待、读取输出与回收终端（仅本人单聊）。',
       '- `/ps`：查看本机 Orca 活跃 Worktree、终端与排队进度（仅本人单聊）。',
       '- `/send <本机文件绝对路径>`：将本机图片、视频或文件分片上传并发送到当前私聊（仅本人单聊）。',
     );
@@ -265,9 +272,9 @@ export function buildClickedTemplateCardUpdate(originalCard, {
     if (ahead > 0) {
       const suffix = ` (排${ahead})`;
       const maxBaseChars = Math.max(4, 24 - 2 - suffix.length);
-      return `✓ ${cleanBase.slice(0, maxBaseChars)}${suffix}`;
+      return `✓ ${sliceCodePoints(cleanBase, maxBaseChars)}${suffix}`;
     }
-    return `✓ ${cleanBase}`.slice(0, 24);
+    return sliceCodePoints(`✓ ${cleanBase}`, 24);
   };
 
   const selectedMap = new Map();
@@ -361,7 +368,7 @@ export function buildClickedTemplateCardUpdate(originalCard, {
     ...(taskId ? { task_id: taskId } : {}),
     button_list: [
       {
-        text: ahead > 0 ? `✓ 已入队 (前${ahead}条)`.slice(0, 24) : '✓ 已受理，处理中',
+        text: ahead > 0 ? sliceCodePoints(`✓ 已入队 (前${ahead}条)`, 24) : '✓ 已受理，处理中',
         style: 1,
         key: eventKey || 'ack',
       },
@@ -373,6 +380,73 @@ export function buildClickedTemplateCardUpdate(originalCard, {
     clickedLabel: eventKey || cardType || '卡片提交',
     optionLabels: fallbackOptionLabels,
   };
+}
+
+/**
+ * 为可复用的手机端控制台选择器卡片（`/chats`、`/cron`、`/workers`）生成原位回执更新：
+ *   - 保持 `button_selection` / `select_list` 可继续下拉选择（绝不写入 `disable: true`），同步更新 `selected_id`；
+ *   - 每次点击先清理相邻按钮残留的 `✓ ` 前缀，仅在本次命令执行成功（`succeeded !== false`）时为当前按钮打上 `✓ `。
+ */
+export function buildConsoleCardAckUpdate(originalCard, {
+  taskId = '',
+  eventKey = '',
+  selectedItems = [],
+  succeeded = true,
+} = {}) {
+  if (!originalCard || typeof originalCard !== 'object') {
+    return { card: null };
+  }
+  const updated = clonePlain(originalCard);
+  if (taskId && !updated.task_id) updated.task_id = taskId;
+
+  const selectedMap = new Map();
+  for (const item of selectedItems) {
+    if (item?.questionKey && Array.isArray(item.optionIds) && item.optionIds.length > 0) {
+      selectedMap.set(item.questionKey, item.optionIds);
+    }
+  }
+
+  const hasMultiSelectList = Array.isArray(updated.select_list) && updated.select_list.length > 0;
+  const syncSelect = (sel, allowPositionalFallback = false) => {
+    if (!sel || typeof sel !== 'object') return;
+    delete sel.disable;
+    const qKey = String(sel.question_key ?? '');
+    const exactChosen = qKey ? selectedMap.get(qKey) : null;
+    const fallbackChosen = (
+      allowPositionalFallback
+      && selectedItems.length === 1
+      && (!selectedItems[0]?.questionKey || !qKey)
+    )
+      ? selectedItems[0]?.optionIds
+      : null;
+    const chosen = exactChosen || fallbackChosen;
+    if (chosen && chosen.length > 0) {
+      sel.selected_id = chosen[0];
+    }
+  };
+  if (updated.button_selection) {
+    syncSelect(updated.button_selection, !hasMultiSelectList);
+  }
+  if (Array.isArray(updated.select_list)) {
+    const allowSingleFallback = updated.select_list.length === 1 && !updated.button_selection;
+    for (const sel of updated.select_list) {
+      syncSelect(sel, allowSingleFallback);
+    }
+  }
+
+  if (Array.isArray(updated.button_list)) {
+    for (const btn of updated.button_list) {
+      if (!btn || typeof btn !== 'object') continue;
+      const cleanBase = String(btn.text ?? '').replace(/^✓\s*/, '').trim();
+      if (succeeded !== false && eventKey && String(btn.key ?? '') === eventKey) {
+        btn.text = sliceCodePoints(`✓ ${cleanBase || '已执行'}`, 24);
+      } else if (cleanBase) {
+        btn.text = sliceCodePoints(cleanBase, 24);
+      }
+    }
+  }
+
+  return { card: updated };
 }
 
 export function buildCardCallbackPrompt({
@@ -813,7 +887,7 @@ export function buildEnterChatWelcomePayload({
   canUseOwnerTools = false,
   taskId = '',
 } = {}) {
-  const botTitle = String(config?.name || config?.botName || 'Orca 助手').trim().slice(0, 24);
+  const botTitle = sliceCodePoints(String(config?.name || config?.botName || 'Orca 助手').trim(), 24);
   const modeLabel = config?.sessionMode === SESSION_MODES.PERSONAL
     ? '个人分身'
     : (config?.sessionMode === SESSION_MODES.STATELESS ? '单次问答' : '对外 / 群助手');
@@ -833,8 +907,8 @@ export function buildEnterChatWelcomePayload({
         card_type: 'button_interaction',
         source: { desc: 'WeCom Bot · Orca' },
         main_title: {
-          title: `👋 欢迎使用 ${botTitle}`.slice(0, 34),
-          desc: `模式：${modeLabel} · 已连接本机 Orca`.slice(0, 42),
+          title: sliceCodePoints(`👋 欢迎使用 ${botTitle}`, 34),
+          desc: sliceCodePoints(`模式：${modeLabel} · 已连接本机 Orca`, 42),
         },
         sub_title_text: '直接发送文字、图片、视频、Office 文档或语音即可对话，也可点击快捷操作：',
         task_id: safeTaskId,
@@ -852,8 +926,8 @@ export function buildEnterChatWelcomePayload({
         card_type: 'button_interaction',
         source: { desc: 'WeCom Bot · 访问保护' },
         main_title: {
-          title: `🔒 ${botTitle} 需授权访问`.slice(0, 34),
-          desc: `你的企微账号：${uid}`.slice(0, 42),
+          title: sliceCodePoints(`🔒 ${botTitle} 需授权访问`, 34),
+          desc: sliceCodePoints(`你的企微账号：${uid}`, 42),
         },
         sub_title_text: '点击下方按钮可一键向机器人管理员发送白名单审批卡片，也可以直接发 /apply 你的姓名 附带备注：',
         task_id: safeTaskId,
@@ -873,8 +947,8 @@ export function buildEnterChatWelcomePayload({
 }
 
 export function buildApplicantRequestUpdatedCard(originalCard, { alreadyPending = false, taskId = '' } = {}) {
-  const baseTitle = String(originalCard?.main_title?.title || '🔒 访问权限申请已提交').slice(0, 34);
-  const baseDesc = String(originalCard?.main_title?.desc || '等待机器人管理员审批').slice(0, 42);
+  const baseTitle = sliceCodePoints(String(originalCard?.main_title?.title || '🔒 访问权限申请已提交'), 34);
+  const baseDesc = sliceCodePoints(String(originalCard?.main_title?.desc || '等待机器人管理员审批'), 42);
   const safeTaskId = String(taskId || originalCard?.task_id || newFrameReqId('pair_req')).replace(/[^0-9A-Za-z_-]/g, '_').slice(0, 96);
   return {
     card_type: 'button_interaction',
@@ -902,15 +976,21 @@ export function buildOwnerPairingApprovalCard({
   const uid = String(applicantId ?? '').trim();
   const cleanAlias = sanitizeUserAlias(note || applicantName || '');
   const safeTaskId = String(taskId || newFrameReqId('pair_adm')).replace(/[^0-9A-Za-z_-]/g, '_').slice(0, 96);
-  const encodedUid = encodeURIComponent(uid).slice(0, 88);
+  let encodedUid = encodeURIComponent(uid);
+  if (encodedUid.length > 88) {
+    let cut = 88;
+    if (encodedUid[cut - 1] === '%') cut -= 1;
+    else if (encodedUid[cut - 2] === '%') cut -= 2;
+    encodedUid = encodedUid.slice(0, cut);
+  }
   const fields = [
-    { keyname: '申请人', value: uid.slice(0, 30) || '未知' },
+    { keyname: '申请人', value: sliceCodePoints(uid, 30) || '未知' },
   ];
   if (cleanAlias && cleanAlias !== uid) {
-    fields.push({ keyname: '备注', value: cleanAlias.slice(0, 30) });
+    fields.push({ keyname: '备注', value: sliceCodePoints(cleanAlias, 30) });
   }
   fields.push(
-    { keyname: '机器人', value: String(channelName || botName || 'Orca').slice(0, 30) },
+    { keyname: '机器人', value: sliceCodePoints(String(channelName || botName || 'Orca'), 30) },
     { keyname: '时间', value: formatTimeHMS(nowTs) },
   );
   return {
@@ -918,7 +998,7 @@ export function buildOwnerPairingApprovalCard({
     source: { desc: 'WeCom Bot · 白名单审批' },
     main_title: {
       title: '🔑 收到新的机器人访问申请',
-      desc: `绑定 Orca Bot：${String(botName || channelName || 'Orca')}`.slice(0, 42),
+      desc: sliceCodePoints(`绑定 Orca Bot：${String(botName || channelName || 'Orca')}`, 42),
     },
     sub_title_text: '批准后将自动把该成员加入当前机器人的独立白名单并通知对方：',
     horizontal_content_list: fields,
@@ -955,13 +1035,13 @@ export function buildResolvedOwnerPairingCard(originalCard, {
   const safeTaskId = String(taskId || originalCard?.task_id || newFrameReqId('pair_done')).replace(/[^0-9A-Za-z_-]/g, '_').slice(0, 96);
   const fields = Array.isArray(originalCard?.horizontal_content_list)
     ? clonePlain(originalCard.horizontal_content_list)
-    : [{ keyname: '申请人', value: uid.slice(0, 30) || '未知' }];
+    : [{ keyname: '申请人', value: sliceCodePoints(uid, 30) || '未知' }];
   return {
     card_type: 'button_interaction',
     source: { desc: 'WeCom Bot · 白名单审批' },
     main_title: {
       title: approved ? '✅ 已批准加入白名单' : '🚫 已忽略该访问申请',
-      desc: `${display} · ${formatTimeHMS(nowTs)}`.slice(0, 42),
+      desc: sliceCodePoints(`${display} · ${formatTimeHMS(nowTs)}`, 42),
     },
     sub_title_text: approved
       ? '该成员现已获得当前机器人的对话权限，如需撤回可在桌面端 WeCom Bot 面板移除。'

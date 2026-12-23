@@ -13,7 +13,7 @@ import {
   RingLogger, clonePlain, composeStreamWithThinkBlock, describeError,
   maskToken, newFrameReqId, normalizeChatTarget, parseUserList,
   sanitizeEnvelopeToken, sanitizeUserAlias, scrubSecrets,
-  splitStreamAndContinuation, stripWeComThinkBlocks,
+  sliceCodePoints, splitStreamAndContinuation, stripWeComThinkBlocks,
 } from './sanitize.mjs';
 import {
   enrichInboundMediaQuote, extractOutboundMediaDirectives,
@@ -48,6 +48,14 @@ import {
   renameBotChatSession, resolveTargetChatSession, setOrcaAutomationEnabled,
   triggerOrcaAutomation,
 } from './orca-control.mjs';
+import {
+  ORCHESTRATION_CARD_KEYS, buildDecisionGateCard, buildGatesHelpMarkdown,
+  buildResolvedDecisionGateCard, buildWorkersControlCard, buildWorkersHelpMarkdown,
+  classifyWorkerAgentWait, inspectOrcaWorker, listOrcaDecisionGates,
+  listOrcaWorkers, parseGateCardEventKey, parseGatesCommandArg,
+  parseWorkersCommandArg, readOrcaWorkerOutput, releaseOrcaWorker,
+  resolveOrcaDecisionGate, stopOrcaWorker,
+} from './orca-orchestration.mjs';
 import { InboundCoalescer } from './inbound-coalescer.mjs';
 import {
   BUILTIN_CARD_KEYS, FOLLOWUP_INTERVAL_MS, FOLLOWUP_STABLE_MS,
@@ -60,7 +68,8 @@ import {
   STREAM_SAFE_WINDOW_MS, UNSUPPORTED_MSG_HINT, bareChatId,
   buildApplicantRequestUpdatedCard, buildCardCallbackPrompt,
   buildChannelSnapshotView, buildChannelTestMarkdown,
-  buildClickedTemplateCardUpdate, buildEnterChatWelcomePayload,
+  buildClickedTemplateCardUpdate, buildConsoleCardAckUpdate,
+  buildEnterChatWelcomePayload,
   buildHelpMarkdown, buildOwnerPairingApprovalCard,
   buildResolvedOwnerPairingCard, buildStatusSummary,
   canUseOwnerPersonalTools, chatKindOf, computeFollowUpPollDelayMs,
@@ -76,21 +85,22 @@ export {
   FOLLOWUP_WATCH_WINDOW_MS, INBOUND_MEDIA_COALESCE_MS,
   INBOUND_PAIR_SETTLE_MS, INBOUND_TEXT_COALESCE_MS,
   INBOX_PRUNE_INTERVAL_MS, InboundCoalescer, MAX_SESSION_SLOTS,
-  PAIRING_REQUEST_COOLDOWN_MS, PERSIST_DEBOUNCE_MS, PERSIST_WARN_COOLDOWN_MS,
-  PLUGIN_VERSION, QR_CREDENTIAL_HOLD_MS, RUNTIME_DEFAULTS,
+  ORCHESTRATION_CARD_KEYS, PAIRING_REQUEST_COOLDOWN_MS, PERSIST_DEBOUNCE_MS,
+  PERSIST_WARN_COOLDOWN_MS, PLUGIN_VERSION, QR_CREDENTIAL_HOLD_MS, RUNTIME_DEFAULTS,
   SESSION_IDLE_TTL_MS, SESSION_MODES, STATELESS_SLOT, STORE_KEYS,
   STREAM_CLOSE_HINT_MAX_MS, STREAM_SAFE_WINDOW_MS, UNSUPPORTED_MSG_HINT,
   bareChatId, buildApplicantRequestUpdatedCard, buildCardCallbackPrompt,
   buildChannelSnapshotView, buildChannelTestMarkdown,
-  buildClickedTemplateCardUpdate, buildEnterChatWelcomePayload,
+  buildClickedTemplateCardUpdate, buildConsoleCardAckUpdate,
+  buildEnterChatWelcomePayload,
   buildHelpMarkdown, buildOwnerPairingApprovalCard,
   buildResolvedOwnerPairingCard, buildStatusSummary,
-  canUseOwnerPersonalTools, chatKindOf, computeFollowUpPollDelayMs,
-  evaluateSenderPermission, extractChatTarget, formatQueueReceipt,
-  mergeCoalescedInboundItems, normalizeChannelConfig, normalizeRuntimeSettings,
-  normalizeSessionMode, parseBuiltinPairingAdminKey, parseInboundSlash,
-  parseTemplateCardEvent, pruneSessionSlotsMap, resolveEffectiveOwnerId,
-  validateGatewayUrl, verifyGroupTargetBot,
+  canUseOwnerPersonalTools, chatKindOf, classifyWorkerAgentWait,
+  computeFollowUpPollDelayMs, evaluateSenderPermission, extractChatTarget,
+  formatQueueReceipt, mergeCoalescedInboundItems, normalizeChannelConfig,
+  normalizeRuntimeSettings, normalizeSessionMode, parseBuiltinPairingAdminKey,
+  parseInboundSlash, parseTemplateCardEvent, pruneSessionSlotsMap,
+  resolveEffectiveOwnerId, validateGatewayUrl, verifyGroupTargetBot,
 };
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -126,6 +136,10 @@ export class WeComBotService {
     this.followUpWatchWindowMs = deps.followUpWatchWindowMs ?? FOLLOWUP_WATCH_WINDOW_MS;
     this.followUpStableMs = deps.followUpStableMs ?? FOLLOWUP_STABLE_MS;
     this.followUpConcurrency = Math.max(1, Number(deps.followUpConcurrency) || 3);
+    this.gateProbeIntervalMs = Math.max(
+      0,
+      Number(deps.gateProbeIntervalMs ?? (this.followUpIntervalMs > 0 ? 15_000 : 0)) || 0,
+    );
     this.inboxPruneIntervalMs = deps.inboxPruneIntervalMs ?? INBOX_PRUNE_INTERVAL_MS;
     this.persistDebounceMs = deps.persistDebounceMs ?? PERSIST_DEBOUNCE_MS;
     this.persistWarnCooldownMs = deps.persistWarnCooldownMs ?? PERSIST_WARN_COOLDOWN_MS;
@@ -164,6 +178,8 @@ export class WeComBotService {
     this.followUpTimer = null;
     this.housekeepTimer = null;
     this.lastInboxPruneAt = 0;
+    this.gateProbeBusy = false;
+    this.lastGateProbeAt = 0;
     this.started = false;
     this.stopped = false;
   }
@@ -225,6 +241,10 @@ export class WeComBotService {
       try { ch.queue?.abortInFlight('plugin_stop'); } catch { /* ignore */ }
       try { ch.gateway?.stop(); } catch { /* ignore */ }
       ch.gateway = null;
+      ch.notifiedGateIds?.clear();
+      ch.sentCards?.clear();
+      ch.pairingRequests?.clear();
+      ch.lastWorkersList = [];
     }
 
     await this.#notifyRebindChain.catch(() => {});
@@ -468,6 +488,8 @@ export class WeComBotService {
       rebootInterruptedChats: [],
       sentCards: new Map(),
       pairingRequests: new Map(),
+      notifiedGateIds: new Set(),
+      lastWorkersList: [],
       sessions: new Map(),
       sessionEpoch: 0,
       slotEpochs: new Map(),
@@ -751,6 +773,7 @@ export class WeComBotService {
   async #executeChatsCommand(ch, chatTarget, senderId, rawArg = '', { excludeTicketId = '' } = {}) {
     if (!this.#canUseOwnerTools(ch, chatTarget, senderId)) {
       return {
+        ok: false,
         markdown: '🔒 `/chats` 仅在「个人分身」模式下对已点亮 👑 的创建者本人私聊开放；如需重置当前对话请发送 `/new`。',
         card: null,
       };
@@ -775,7 +798,7 @@ export class WeComBotService {
           activeBareId: listed.activeBareId,
         })
         : null;
-      return { markdown: listed.markdown, card };
+      return { ok: listed.ok, markdown: listed.markdown, card };
     }
 
     if (cmd.action === 'new') {
@@ -795,12 +818,14 @@ export class WeComBotService {
       });
       if (!alloc.ok) {
         return {
+          ok: false,
           markdown: `❌ 新建会话标签页失败：${scrubSecrets(alloc.error || '未知错误', knownSecrets)}`,
           card: null,
         };
       }
       await this.#bindChatSlotToSession(ch, chatTarget, alloc.sessionId, { excludeTicketId });
       return {
+        ok: true,
         markdown: `➕ 已在 Bot「${ch.config.botName}」新建并切换到会话 **${customTitle}**（\`${bareSessionId(alloc.sessionId)}\`）。`,
         card: null,
       };
@@ -819,6 +844,7 @@ export class WeComBotService {
         ...cliOpt,
       });
       return {
+        ok: ren.ok,
         markdown: ren.ok
           ? `✏️ 已将当前会话（\`${ren.bareId}\`）重命名为 **${ren.title}**。`
           : `⚠️ ${ren.error}`,
@@ -832,12 +858,12 @@ export class WeComBotService {
       knownSecrets,
       ...cliOpt,
     });
-    if (!listed.ok) return { markdown: listed.markdown, card: null };
+    if (!listed.ok) return { ok: false, markdown: listed.markdown, card: null };
 
     const selector = cmd.action === 'home' ? 'home' : cmd.target;
     const resolved = resolveTargetChatSession(listed.sessions, selector);
     if (!resolved.ok) {
-      return { markdown: `⚠️ ${resolved.error}`, card: null };
+      return { ok: false, markdown: `⚠️ ${resolved.error}`, card: null };
     }
 
     const targetSess = resolved.session;
@@ -849,6 +875,7 @@ export class WeComBotService {
     });
     const headIcon = targetSess.isHome ? '🏠 已切回主聊天' : '🔄 已切换到会话';
     return {
+      ok: true,
       markdown: `${headIcon} **#${targetSess.index} ${targetSess.title}**（\`${targetSess.bareId}\`）。${preview ? `\n> ${preview}` : ''}`,
       card: null,
     };
@@ -857,6 +884,7 @@ export class WeComBotService {
   async #executeCronCommand(ch, chatTarget, senderId, rawArg = '') {
     if (!this.#canUseOwnerTools(ch, chatTarget, senderId)) {
       return {
+        ok: false,
         markdown: '🔒 `/cron` 仅在「个人分身」模式下对已点亮 👑 的创建者本人私聊开放。',
         card: null,
       };
@@ -870,24 +898,24 @@ export class WeComBotService {
       const card = (listed.ok && listed.automations.length > 0)
         ? buildAutomationsControlCard({ automations: listed.automations })
         : null;
-      return { markdown: listed.markdown, card };
+      return { ok: listed.ok, markdown: listed.markdown, card };
     }
     if (cmd.action === 'run') {
       const res = await triggerOrcaAutomation({ target: cmd.target, knownSecrets, ...cliOpt });
-      return { markdown: res.markdown, card: null };
+      return { ok: res.ok, markdown: res.markdown, card: null };
     }
     if (cmd.action === 'pause' || cmd.action === 'resume' || cmd.action === 'toggle') {
       const enabled = cmd.action === 'pause' ? false : (cmd.action === 'resume' ? true : null);
       const res = await setOrcaAutomationEnabled({ target: cmd.target, enabled, knownSecrets, ...cliOpt });
-      return { markdown: res.markdown, card: null };
+      return { ok: res.ok, markdown: res.markdown, card: null };
     }
     if (cmd.action === 'runs') {
       const res = await inspectOrcaAutomationRuns({ target: cmd.target, knownSecrets, ...cliOpt });
-      return { markdown: res.markdown, card: null };
+      return { ok: res.ok, markdown: res.markdown, card: null };
     }
     if (cmd.action === 'remove') {
       const res = await removeOrcaAutomation({ target: cmd.target, knownSecrets, ...cliOpt });
-      return { markdown: res.markdown, card: null };
+      return { ok: res.ok, markdown: res.markdown, card: null };
     }
     if (cmd.action === 'add') {
       const botWsPath = await this.#resolveChannelBotWorktreePath(ch);
@@ -897,9 +925,188 @@ export class WeComBotService {
         knownSecrets,
         ...cliOpt,
       });
-      return { markdown: res.markdown, card: null };
+      return { ok: res.ok, markdown: res.markdown, card: null };
     }
-    return { markdown: buildCronHelpMarkdown(), card: null };
+    if (cmd.action === 'missing_target') {
+      return {
+        ok: false,
+        markdown: `⚠️ 请指定要操作的定时任务序号或 ID（例如 \`/cron ${cmd.verb} 1\`）。`,
+        card: null,
+      };
+    }
+    return { ok: cmd.action === 'help', markdown: buildCronHelpMarkdown(), card: null };
+  }
+
+  #rememberNotifiedGate(ch, gateId) {
+    const id = String(gateId ?? '').trim();
+    if (!id || !ch?.notifiedGateIds) return;
+    ch.notifiedGateIds.add(id);
+    if (ch.notifiedGateIds.size > 200) {
+      const oldest = ch.notifiedGateIds.values().next().value;
+      if (oldest) ch.notifiedGateIds.delete(oldest);
+    }
+  }
+
+  #markGateNotifiedForOwner(ownerUserId, gateId) {
+    const uid = String(ownerUserId ?? '').trim();
+    const gid = String(gateId ?? '').trim();
+    if (!uid || !gid) return;
+    for (const c of this.channels.values()) {
+      if (c.config.sessionMode === SESSION_MODES.PERSONAL && resolveEffectiveOwnerId(c.config) === uid) {
+        this.#rememberNotifiedGate(c, gid);
+      }
+    }
+  }
+
+  async #executeGatesCommand(ch, chatTarget, senderId, rawArg = '') {
+    if (!this.#canUseOwnerTools(ch, chatTarget, senderId)) {
+      return {
+        ok: false,
+        markdown: '🔒 `/gates` 仅在「个人分身」模式下对已点亮 👑 的创建者本人私聊开放。',
+        cards: [],
+      };
+    }
+    const cliOpt = this.runCli ? { runCli: this.runCli } : {};
+    const knownSecrets = [...this.#secrets.values()];
+    const cmd = parseGatesCommandArg(rawArg);
+
+    if (cmd.action === 'list') {
+      const listed = await listOrcaDecisionGates({
+        includeResolved: Boolean(cmd.includeResolved),
+        allowLegacyProbe: true,
+        knownSecrets,
+        ...cliOpt,
+      });
+      const cards = [];
+      let markdown = listed.markdown;
+      if (listed.ok && Array.isArray(listed.pendingGates)) {
+        const nowTs = this.now();
+        for (const gate of listed.pendingGates.slice(0, 3)) {
+          const built = buildDecisionGateCard(gate, {
+            botName: ch.config.botName,
+            nowTs,
+          });
+          if (built) cards.push(built);
+        }
+        if (listed.pendingGates.length > 3) {
+          markdown = `${markdown}\n\nℹ️ 当前共有 ${listed.pendingGates.length} 个待审批门禁，已推送前 3 张审批卡片；其余 ${listed.pendingGates.length - 3} 个可直接发 \`/gates approve|reject|resolve <序号>\` 处理。`;
+        }
+      }
+      return { ok: listed.ok, markdown, cards };
+    }
+
+    if (cmd.action === 'missing_resolution') {
+      return {
+        ok: false,
+        markdown: `⚠️ 请补充裁决意见（用法：\`/gates resolve ${cmd.target} <裁决文本或候选序号如 #1>\`）。`,
+        cards: [],
+      };
+    }
+    if (cmd.action === 'missing_target') {
+      return {
+        ok: false,
+        markdown: `⚠️ 请指定要操作的决策门禁序号或 ID（例如 \`/gates ${cmd.verb} 1\`）。`,
+        cards: [],
+      };
+    }
+
+    if (cmd.action === 'approve' || cmd.action === 'reject' || cmd.action === 'resolve') {
+      const res = await resolveOrcaDecisionGate({
+        target: cmd.target,
+        resolution: cmd.resolution,
+        knownSecrets,
+        ...cliOpt,
+      });
+      if (res.ok && res.gateId) {
+        this.#markGateNotifiedForOwner(senderId, res.gateId);
+      }
+      return { ok: res.ok, markdown: res.markdown, cards: [] };
+    }
+
+    return { ok: cmd.action === 'help', markdown: buildGatesHelpMarkdown(), cards: [] };
+  }
+
+  async #executeWorkersCommand(ch, chatTarget, senderId, rawArg = '') {
+    if (!this.#canUseOwnerTools(ch, chatTarget, senderId)) {
+      return {
+        ok: false,
+        markdown: '🔒 `/workers` 仅在「个人分身」模式下对已点亮 👑 的创建者本人私聊开放。',
+        card: null,
+      };
+    }
+    const cliOpt = this.runCli ? { runCli: this.runCli } : {};
+    const knownSecrets = [...this.#secrets.values()];
+    const cmd = parseWorkersCommandArg(rawArg);
+
+    if (cmd.action === 'list') {
+      const listed = await listOrcaWorkers({
+        terminalState: cmd.terminalState,
+        knownSecrets,
+        ...cliOpt,
+      });
+      if (listed.ok) {
+        ch.lastWorkersList = listed.workers;
+      }
+      const card = (listed.ok && listed.workers.length > 0)
+        ? buildWorkersControlCard({ workers: listed.workers })
+        : null;
+      return { ok: listed.ok, markdown: listed.markdown, card };
+    }
+    if (cmd.action === 'invalid_state') {
+      return {
+        ok: false,
+        markdown: `⚠️ 无效的终端状态参数「${cmd.state}」，支持 \`active\`、\`reclaimable\`、\`retained\`、\`release_pending\`、\`release_unknown\`、\`released\` 或 \`all\`。`,
+        card: null,
+      };
+    }
+    if (cmd.action === 'missing_target') {
+      return {
+        ok: false,
+        markdown: `⚠️ 请指定子 Worker 序号或 Dispatch ID（例如 \`/workers ${cmd.verb} 1\`）。`,
+        card: null,
+      };
+    }
+    const preferredWorkers = Array.isArray(ch.lastWorkersList) && ch.lastWorkersList.length > 0
+      ? ch.lastWorkersList
+      : null;
+    if (cmd.action === 'show') {
+      const res = await inspectOrcaWorker({
+        target: cmd.target,
+        preferredWorkers,
+        knownSecrets,
+        ...cliOpt,
+      });
+      return { ok: res.ok, markdown: res.markdown, card: null };
+    }
+    if (cmd.action === 'read') {
+      const res = await readOrcaWorkerOutput({
+        target: cmd.target,
+        preferredWorkers,
+        limit: cmd.limit,
+        knownSecrets,
+        ...cliOpt,
+      });
+      return { ok: res.ok, markdown: res.markdown, card: null };
+    }
+    if (cmd.action === 'stop') {
+      const res = await stopOrcaWorker({
+        target: cmd.target,
+        preferredWorkers,
+        knownSecrets,
+        ...cliOpt,
+      });
+      return { ok: res.ok, markdown: res.markdown, card: null };
+    }
+    if (cmd.action === 'release') {
+      const res = await releaseOrcaWorker({
+        target: cmd.target,
+        preferredWorkers,
+        knownSecrets,
+        ...cliOpt,
+      });
+      return { ok: res.ok, markdown: res.markdown, card: null };
+    }
+    return { ok: cmd.action === 'help', markdown: buildWorkersHelpMarkdown(), card: null };
   }
 
   async #recordLastTarget(ch, chatTarget) {
@@ -1014,7 +1221,7 @@ export class WeComBotService {
     return { ok: false, error: res.error || '发送失败' };
   }
 
-  async #pushCardToTarget(ch, chatTarget, card, summaryText = '', { taskTag = '' } = {}) {
+  async #pushCardToTarget(ch, chatTarget, card, summaryText = '', { taskTag = '', meta = null } = {}) {
     if (!ch?.gateway?.isOnline) return { ok: false, error: '企业微信通道未连接' };
     const chatId = bareChatId(chatTarget);
     if (!chatId) return { ok: false, error: '目标会话无效' };
@@ -1043,6 +1250,7 @@ export class WeComBotService {
           chatTarget,
           taskTag: String(taskTag ?? '').trim(),
           summaryText: refText,
+          meta: meta ? clonePlain(meta) : null,
           sentAt: this.now(),
         });
         if (ch.sentCards.size > 120) {
@@ -1553,11 +1761,6 @@ export class WeComBotService {
         ).catch(() => {});
         return;
       }
-      if (callbackReqId) {
-        const { card: ackCard } = buildClickedTemplateCardUpdate(cached?.card, { ...parsed, aheadCount: 0 });
-        const upRes = await ch.gateway?.updateTemplateCard(callbackReqId, ackCard);
-        if (upRes?.ok && parsed.taskId && cached) cached.card = ackCard;
-      }
       const resolvePickedOption = (qKey) => (
         parsed.selectedItems.find((s) => s.questionKey === qKey)?.optionIds?.[0]
         || parsed.selectedItems[0]?.optionIds?.[0]
@@ -1565,6 +1768,8 @@ export class WeComBotService {
       );
 
       let out;
+      const isChatsCard = parsed.eventKey === CONTROL_CARD_KEYS.CHATS_NEW
+        || parsed.eventKey === CONTROL_CARD_KEYS.CHATS_SWITCH;
       if (parsed.eventKey === CONTROL_CARD_KEYS.CHATS_NEW) {
         out = await this.#executeChatsCommand(ch, chatTarget, senderId, 'new');
       } else if (parsed.eventKey === CONTROL_CARD_KEYS.CHATS_SWITCH) {
@@ -1580,8 +1785,150 @@ export class WeComBotService {
         const pickedAutoId = resolvePickedOption(CONTROL_CARD_KEYS.CRON_QUESTION_KEY);
         out = await this.#executeCronCommand(ch, chatTarget, senderId, pickedAutoId ? `runs ${pickedAutoId}` : 'runs');
       }
+
+      if (callbackReqId) {
+        const { card: ackCard } = buildConsoleCardAckUpdate(cached?.card, {
+          ...parsed,
+          succeeded: out?.ok !== false,
+        });
+        if (ackCard) {
+          const upRes = await ch.gateway?.updateTemplateCard(callbackReqId, ackCard);
+          if (upRes?.ok && parsed.taskId && cached) cached.card = ackCard;
+        }
+      }
       if (out?.markdown) {
         await this.#pushMarkdownToTarget(ch, chatTarget, out.markdown).catch(() => {});
+      }
+      if (out?.card) {
+        await this.#pushCardToTarget(ch, chatTarget, out.card, '', {
+          taskTag: isChatsCard ? '会话切换' : '定时自动化',
+        }).catch(() => {});
+      }
+      return;
+    }
+
+    // Phase 3a：手机端编排决策门禁审批卡片 (__wecom_gate:submit|approve|reject:<gateId>)
+    const gateDecision = parseGateCardEventKey(parsed.eventKey);
+    if (gateDecision) {
+      await ch.coalescer.flushTarget(chatTarget);
+      if (!this.#canUseOwnerTools(ch, chatTarget, senderId)) {
+        this.logger.warn(`[${ch.config.name}] 拒绝非创建者操作编排决策门禁卡片 (${maskToken(senderId)})`);
+        await this.#pushMarkdownToTarget(
+          ch,
+          chatTarget,
+          '🔒 编排决策门禁仅在「个人分身」模式下对已点亮 👑 的创建者本人私聊开放。',
+        ).catch(() => {});
+        return;
+      }
+
+      let resolution = 'Approved';
+      let expandedFromCache = false;
+      if (gateDecision.mode === 'reject') {
+        resolution = 'Rejected';
+      } else if (gateDecision.mode === 'submit') {
+        const pickedOptId = parsed.selectedItems.find(
+          (s) => s.questionKey === ORCHESTRATION_CARD_KEYS.GATE_QUESTION_KEY,
+        )?.optionIds?.[0]
+          || parsed.selectedItems[0]?.optionIds?.[0]
+          || String(cached?.card?.button_selection?.selected_id ?? '').trim();
+        const optMatch = /^opt_(\d+)$/i.exec(pickedOptId);
+        const cachedOpts = Array.isArray(cached?.meta?.options) ? cached.meta.options : [];
+        if (optMatch && Number(optMatch[1]) < cachedOpts.length) {
+          resolution = cachedOpts[Number(optMatch[1])];
+          expandedFromCache = true;
+        } else {
+          resolution = pickedOptId;
+        }
+      }
+
+      const targetGate = String(
+        cached?.meta?.gateId
+        || (gateDecision.gateDigest ? `digest:${gateDecision.gateDigest}` : gateDecision.gateId)
+        || '',
+      ).trim();
+      const cliOpt = this.runCli ? { runCli: this.runCli } : {};
+      const res = await resolveOrcaDecisionGate({
+        target: targetGate,
+        resolution,
+        fromHandleHint: String(cached?.meta?.fromHandle || ''),
+        runIdHint: String(cached?.meta?.runId || ''),
+        requireOptionExpansion: gateDecision.mode === 'submit' && !expandedFromCache,
+        knownSecrets: [...this.#secrets.values()],
+        ...cliOpt,
+      });
+
+      if (res.ok) {
+        const resolvedGateId = String(res.gateId || cached?.meta?.gateId || gateDecision.gateId || '').trim();
+        if (resolvedGateId) {
+          this.#markGateNotifiedForOwner(senderId, resolvedGateId);
+        }
+        if (callbackReqId) {
+          const resolvedCard = buildResolvedDecisionGateCard(cached?.card, {
+            gateId: resolvedGateId,
+            resolution: res.resolution,
+            alreadyResolved: Boolean(res.alreadyResolved),
+            nowTs: this.now(),
+            taskId: parsed.taskId,
+          });
+          const upRes = await ch.gateway?.updateTemplateCard(callbackReqId, resolvedCard);
+          if (upRes?.ok && parsed.taskId && cached) cached.card = resolvedCard;
+        }
+      }
+      if (res.markdown) {
+        await this.#pushMarkdownToTarget(ch, chatTarget, res.markdown, {
+          taskTag: '决策门禁已裁决',
+        }).catch(() => {});
+      }
+      return;
+    }
+
+    // Phase 3b：手机端子 Worker 快捷控制卡片 (__wecom_worker:read|show|stop|release)
+    if (
+      parsed.eventKey === ORCHESTRATION_CARD_KEYS.WORKER_READ
+      || parsed.eventKey === ORCHESTRATION_CARD_KEYS.WORKER_SHOW
+      || parsed.eventKey === ORCHESTRATION_CARD_KEYS.WORKER_STOP
+      || parsed.eventKey === ORCHESTRATION_CARD_KEYS.WORKER_RELEASE
+    ) {
+      await ch.coalescer.flushTarget(chatTarget);
+      if (!this.#canUseOwnerTools(ch, chatTarget, senderId)) {
+        await this.#pushMarkdownToTarget(
+          ch,
+          chatTarget,
+          '🔒 子 Worker 编排管控仅在「个人分身」模式下对已点亮 👑 的创建者本人私聊开放。',
+        ).catch(() => {});
+        return;
+      }
+      const pickedDispatchId = parsed.selectedItems.find(
+        (s) => s.questionKey === ORCHESTRATION_CARD_KEYS.WORKER_QUESTION_KEY,
+      )?.optionIds?.[0]
+        || parsed.selectedItems[0]?.optionIds?.[0]
+        || String(cached?.card?.button_selection?.selected_id ?? '').trim();
+
+      let verb = 'list';
+      if (pickedDispatchId) {
+        if (parsed.eventKey === ORCHESTRATION_CARD_KEYS.WORKER_READ) verb = `read ${pickedDispatchId}`;
+        else if (parsed.eventKey === ORCHESTRATION_CARD_KEYS.WORKER_SHOW) verb = `show ${pickedDispatchId}`;
+        else if (parsed.eventKey === ORCHESTRATION_CARD_KEYS.WORKER_STOP) verb = `stop ${pickedDispatchId}`;
+        else verb = `release ${pickedDispatchId}`;
+      }
+      const out = await this.#executeWorkersCommand(ch, chatTarget, senderId, verb);
+      if (callbackReqId) {
+        const { card: ackCard } = buildConsoleCardAckUpdate(cached?.card, {
+          ...parsed,
+          succeeded: out?.ok !== false,
+        });
+        if (ackCard) {
+          const upRes = await ch.gateway?.updateTemplateCard(callbackReqId, ackCard);
+          if (upRes?.ok && parsed.taskId && cached) cached.card = ackCard;
+        }
+      }
+      if (out?.markdown) {
+        await this.#pushMarkdownToTarget(ch, chatTarget, out.markdown).catch(() => {});
+      }
+      if (out?.card) {
+        await this.#pushCardToTarget(ch, chatTarget, out.card, '', {
+          taskTag: '子 Worker 管控',
+        }).catch(() => {});
       }
       return;
     }
@@ -1880,10 +2227,15 @@ export class WeComBotService {
           return;
         }
 
-        if (slash?.kind === 'chats' || slash?.kind === 'cron') {
+        if (
+          slash?.kind === 'chats'
+          || slash?.kind === 'cron'
+          || slash?.kind === 'gates'
+          || slash?.kind === 'workers'
+        ) {
           await ch.coalescer.flushTarget(chatTarget);
           if (!this.#canUseOwnerTools(ch, chatTarget, senderId)) {
-            const cmdName = slash.kind === 'chats' ? '/chats' : '/cron';
+            const cmdName = `/${slash.kind}`;
             const extra = slash.kind === 'chats' ? '；如需重置当前对话请发送 `/new`' : '';
             await replyFast(`🔒 \`${cmdName}\` 仅在「个人分身」模式下对已点亮 👑 的创建者本人私聊开放${extra}。`);
             return;
@@ -1891,14 +2243,26 @@ export class WeComBotService {
           const streamId = preStreamId || `${slash.kind}_${callbackReqId}`;
           if (callbackReqId) {
             ticket.streamClosed = true;
-            const waitHint = slash.kind === 'chats'
-              ? '⏳ 正在同步本机 Orca 会话标签页…'
-              : '⏳ 正在执行 Orca 定时自动化操作…';
-            await ch.gateway?.replyStream(callbackReqId, waitHint, { streamId, finish: false });
+            const waitHintMap = {
+              chats: '⏳ 正在同步本机 Orca 会话标签页…',
+              cron: '⏳ 正在执行 Orca 定时自动化操作…',
+              gates: '⏳ 正在查询 Orca 编排决策门禁…',
+              workers: '⏳ 正在读取 Orca 编排子 Worker 状态…',
+            };
+            await ch.gateway?.replyStream(callbackReqId, waitHintMap[slash.kind], { streamId, finish: false });
           }
-          const res = slash.kind === 'chats'
-            ? await this.#executeChatsCommand(ch, chatTarget, senderId, slash.arg, { excludeTicketId: ticket.id })
-            : await this.#executeCronCommand(ch, chatTarget, senderId, slash.arg);
+
+          let res;
+          if (slash.kind === 'chats') {
+            res = await this.#executeChatsCommand(ch, chatTarget, senderId, slash.arg, { excludeTicketId: ticket.id });
+          } else if (slash.kind === 'cron') {
+            res = await this.#executeCronCommand(ch, chatTarget, senderId, slash.arg);
+          } else if (slash.kind === 'gates') {
+            res = await this.#executeGatesCommand(ch, chatTarget, senderId, slash.arg);
+          } else {
+            res = await this.#executeWorkersCommand(ch, chatTarget, senderId, slash.arg);
+          }
+
           const done = callbackReqId
             ? await ch.gateway?.replyStream(callbackReqId, res.markdown, { streamId, finish: true })
             : null;
@@ -1906,9 +2270,24 @@ export class WeComBotService {
             await this.#pushMarkdownToTarget(ch, chatTarget, res.markdown);
           }
           if (res.card) {
+            const tagMap = { chats: '会话切换', cron: '定时自动化', workers: '子 Worker 管控' };
             await this.#pushCardToTarget(ch, chatTarget, res.card, '', {
-              taskTag: slash.kind === 'chats' ? '会话切换' : '定时自动化',
+              taskTag: tagMap[slash.kind] || '',
             }).catch(() => {});
+          }
+          if (Array.isArray(res.cards) && res.cards.length > 0) {
+            for (const item of res.cards) {
+              const sent = await this.#pushCardToTarget(
+                ch,
+                chatTarget,
+                item.card,
+                `[待决门禁 ${item.gateMeta?.gateId || ''}] ${item.gateMeta?.question || ''}`,
+                { taskTag: '编排决策门禁', meta: item.gateMeta },
+              ).catch(() => null);
+              if (sent?.ok && item.gateMeta?.gateId) {
+                this.#markGateNotifiedForOwner(senderId, item.gateMeta.gateId);
+              }
+            }
           }
           return;
         }
@@ -2400,6 +2779,11 @@ export class WeComBotService {
 
   async pollAsyncFollowUps({ respectBackoff = false } = {}) {
     if (this.stopped) return;
+    if (this.gateProbeIntervalMs > 0) {
+      await this.pollPendingDecisionGates({ respectInterval: respectBackoff }).catch((err) => {
+        this.logger.warn(`编排决策门禁后台探测异常：${describeError(err)}`);
+      });
+    }
     const candidates = [...this.channels.values()].filter(
       (ch) => ch.gateway?.isOnline && !ch.followUpBusy,
     );
@@ -2415,6 +2799,87 @@ export class WeComBotService {
       }
     });
     await Promise.all(workers);
+  }
+
+  /**
+   * 后台主动探测阻塞式编排决策门禁（Decision Gate）并推送审批卡片至创建者手机企微：
+   *   - 严格限定：通道在线 + `personal` 个人分身模式 + 已显式点亮 👑 的创建者本人（`single:${effectiveOwnerId}`）
+   *   - 按 `gate.id` 幂等去重（同一门禁仅主动推送一次），且在多通道共用同一创建者时避免重复刷屏
+   */
+  async pollPendingDecisionGates({ respectInterval = false } = {}) {
+    if (this.stopped || this.gateProbeBusy) return { checked: false, pushed: 0 };
+    const eligible = [];
+    for (const ch of this.channels.values()) {
+      if (ch.removed || !ch.gateway?.isOnline) continue;
+      if (ch.config.sessionMode !== SESSION_MODES.PERSONAL) continue;
+      const ownerId = resolveEffectiveOwnerId(ch.config);
+      if (ownerId) eligible.push({ ch, ownerId });
+    }
+    if (eligible.length === 0) return { checked: false, pushed: 0 };
+
+    const nowTs = this.now();
+    if (
+      respectInterval
+      && this.gateProbeIntervalMs > 0
+      && this.lastGateProbeAt > 0
+      && (nowTs - this.lastGateProbeAt) < this.gateProbeIntervalMs
+    ) {
+      return { checked: false, pushed: 0 };
+    }
+
+    this.gateProbeBusy = true;
+    this.lastGateProbeAt = nowTs;
+    let pushedCount = 0;
+    try {
+      const cliOpt = this.runCli ? { runCli: this.runCli } : {};
+      const listed = await listOrcaDecisionGates({
+        includeResolved: false,
+        allowLegacyProbe: false,
+        knownSecrets: [...this.#secrets.values()],
+        ...cliOpt,
+      });
+      if (!listed.ok || !Array.isArray(listed.pendingGates) || listed.pendingGates.length === 0) {
+        return { checked: true, pushed: 0 };
+      }
+
+      for (const gate of listed.pendingGates) {
+        if (this.stopped) break;
+        const notifiedOwnersThisRound = new Set();
+        for (const { ch, ownerId } of eligible) {
+          if (ch.removed || !ch.gateway?.isOnline) continue;
+          if (ch.notifiedGateIds.has(gate.id) || notifiedOwnersThisRound.has(ownerId)) continue;
+
+          const built = buildDecisionGateCard(gate, {
+            botName: ch.config.botName,
+            nowTs: this.now(),
+          });
+          if (!built) continue;
+
+          const sent = await this.#pushCardToTarget(
+            ch,
+            `single:${ownerId}`,
+            built.card,
+            `[待决门禁 ${gate.id}] ${gate.question}`,
+            { taskTag: '编排决策门禁', meta: built.gateMeta },
+          ).catch((err) => ({ ok: false, error: describeError(err) }));
+          if (sent?.ok) {
+            pushedCount += 1;
+            notifiedOwnersThisRound.add(ownerId);
+            this.#markGateNotifiedForOwner(ownerId, gate.id);
+            this.logger.info(
+              `[${ch.config.name}] 已自动向创建者推送编排决策门禁卡片（${gate.id}${gate.taskId ? ` · ${gate.taskId}` : ''}）`,
+            );
+          } else {
+            this.logger.warn(
+              `[${ch.config.name}] 自动推送编排决策门禁卡片失败（${gate.id}）：${scrubSecrets(sent?.error || '未知错误')}`,
+            );
+          }
+        }
+      }
+      return { checked: true, pushed: pushedCount };
+    } finally {
+      this.gateProbeBusy = false;
+    }
   }
 
   #resolveOwnerDesktopSyncSlotKey(ch) {
@@ -3059,6 +3524,10 @@ export class WeComBotService {
     let sessionsMutated = false;
     if (botChanged || modeChanged || ownerChanged) {
       ch.sessionEpoch += 1;
+      ch.notifiedGateIds.clear();
+      ch.sentCards.clear();
+      ch.pairingRequests.clear();
+      ch.lastWorkersList = [];
       const affectedTargets = new Set();
       if (botChanged || modeChanged) {
         for (const t of ch.queue.tasks) {
@@ -3221,7 +3690,7 @@ export class WeComBotService {
       const bound = ch.sessions.get(`single:${uid}`);
       if (!isHomeBoundOwner && bound?.sessionId) {
         const cli = this.runCli ?? defaultOrcaCliExecutor;
-        const tabTitle = `企微 · ${(alias || uid).slice(0, 32)}`;
+        const tabTitle = `企微 · ${sliceCodePoints(alias || uid, 32)}`;
         Promise.resolve(
           cli(['chat', 'rename', '--session', bareSessionId(bound.sessionId), '--name', tabTitle, '--json']),
         ).catch(() => {});
@@ -3276,6 +3745,10 @@ export class WeComBotService {
     if (!ch) return { ok: false, errors: ['通道不存在'] };
     ch.removed = true;
     ch.sessionEpoch += 1;
+    ch.notifiedGateIds.clear();
+    ch.sentCards.clear();
+    ch.pairingRequests.clear();
+    ch.lastWorkersList = [];
     ch.coalescer?.dropAll();
     try { ch.queue?.abortInFlight('plugin_stop'); } catch { /* ignore */ }
     try { ch.gateway?.stop(); } catch { /* ignore */ }

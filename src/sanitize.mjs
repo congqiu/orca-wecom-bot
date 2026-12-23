@@ -88,12 +88,30 @@ export function describeError(err, knownSecrets = []) {
   return scrubSecrets(raw, knownSecrets);
 }
 
+export function sliceCodePoints(raw, maxCodePoints) {
+  const s = String(raw ?? '');
+  const limit = Math.max(0, Math.trunc(Number(maxCodePoints) || 0));
+  if (!s || limit === 0) return '';
+  if (s.length <= limit) return s;
+  const cps = Array.from(s);
+  return cps.length <= limit ? s : cps.slice(0, limit).join('');
+}
+
+export function tailCodePoints(raw, maxCodePoints) {
+  const s = String(raw ?? '');
+  const limit = Math.max(0, Math.trunc(Number(maxCodePoints) || 0));
+  if (!s || limit === 0) return '';
+  if (s.length <= limit) return s;
+  const cps = Array.from(s);
+  return cps.length <= limit ? s : cps.slice(-limit).join('');
+}
+
 export function sanitizeUserAlias(raw, maxChars = 32) {
   const cleaned = String(raw ?? '')
     .replace(/[\u0000-\u001f\u007f\r\n]+/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
-  return cleaned ? cleaned.slice(0, maxChars) : '';
+  return cleaned ? sliceCodePoints(cleaned, maxChars) : '';
 }
 
 /**
@@ -106,7 +124,7 @@ export function sanitizeEnvelopeToken(raw, maxChars = 48) {
     .replace(/(?:消息来源|发言人|身份)\s*[:：]/gi, '')
     .replace(/\s+/g, ' ')
     .trim();
-  return cleaned ? cleaned.slice(0, maxChars) : '';
+  return cleaned ? sliceCodePoints(cleaned, maxChars) : '';
 }
 
 export function normalizeUserAliases(raw, maxEntries = 200) {

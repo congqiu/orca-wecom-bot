@@ -14,7 +14,9 @@ import {
   unwrapPayload,
 } from './orca-cli-locator.mjs';
 import { parseTranscriptEntries } from './orca-bridge.mjs';
-import { newFrameReqId, sanitizeUserAlias, scrubSecrets } from './sanitize.mjs';
+import {
+  newFrameReqId, sanitizeUserAlias, scrubSecrets, sliceCodePoints,
+} from './sanitize.mjs';
 
 export const CONTROL_CARD_KEYS = Object.freeze({
   CHATS_SWITCH: '__wecom_chats:switch',
@@ -271,7 +273,9 @@ export async function readSessionRecentPreview({
     .trim();
   if (!compact) return '';
   const roleTag = last.role === 'user' ? '上一问' : '最新回复';
-  const clipped = compact.length > maxChars ? `${compact.slice(0, maxChars)}…` : compact;
+  const clipped = Array.from(compact).length > maxChars
+    ? `${sliceCodePoints(compact, maxChars)}…`
+    : compact;
   return `${roleTag}：${clipped}`;
 }
 
@@ -305,22 +309,25 @@ export function buildChatsSelectorCard({
   const options = list.map((s) => {
     const badge = s.isHome ? '🏠 ' : '';
     const activeMark = s.bareId === activeBareId ? ' (当前)' : '';
-    const label = `#${s.index} ${badge}${s.title}${activeMark}`.slice(0, 32);
+    const label = sliceCodePoints(`#${s.index} ${badge}${s.title}${activeMark}`, 32);
     return {
-      id: s.bareId.slice(0, 96),
-      text: label || `#${s.index} ${s.bareId}`.slice(0, 32),
+      id: sliceCodePoints(s.bareId, 96),
+      text: label || sliceCodePoints(`#${s.index} ${s.bareId}`, 32),
     };
   });
   const selectedId = options.some((o) => o.id === activeBareId)
     ? activeBareId
     : options[0].id;
+  const descRaw = sessions.length > 10
+    ? `共 ${sessions.length} 个（下拉示前 10 项，其余发 /chats 序号）`
+    : `共 ${sessions.length} 个会话 · 选择后点击切换`;
 
   return {
     card_type: 'button_interaction',
     source: { desc: 'WeCom Bot · 会话切换' },
     main_title: {
-      title: `💬 切换 ${String(botName || 'Orca')} 对话标签页`.slice(0, 34),
-      desc: `共 ${sessions.length} 个会话 · 选择后点击切换`.slice(0, 42),
+      title: sliceCodePoints(`💬 切换 ${String(botName || 'Orca')} 对话标签页`, 34),
+      desc: sliceCodePoints(descRaw, 42),
     },
     button_selection: {
       question_key: CONTROL_CARD_KEYS.CHATS_QUESTION_KEY,
@@ -399,7 +406,7 @@ export function parseCronAddSpec(rawSpec, { defaultProvider = 'codex' } = {}) {
   }
 
   const rawTrigger = segments[0];
-  const name = segments[1].slice(0, 80);
+  const name = sliceCodePoints(segments[1], 80);
   let provider = String(defaultProvider || 'codex').trim().toLowerCase();
   let promptSegments = segments.slice(2);
 
@@ -537,7 +544,7 @@ function normalizeAutomationRow(raw, idx, knownSecrets = []) {
   const nextRunAt = Number(raw?.nextRunAt || 0);
   const lastRunAt = Number(raw?.lastRunAt || 0);
   const promptPreview = scrubSecrets(
-    String(raw?.prompt ?? '').replace(/\s+/g, ' ').trim().slice(0, 90),
+    sliceCodePoints(String(raw?.prompt ?? '').replace(/\s+/g, ' ').trim(), 90),
     knownSecrets,
   );
   const workspacePath = String(raw?.runContext?.path ?? raw?.workspaceId ?? '').trim();
@@ -800,9 +807,9 @@ export async function inspectOrcaAutomationRuns({
     const tok = Number(r.usage?.totalTokens || 0);
     const tokNote = tok > 0 ? ` · ${tok.toLocaleString()} tok` : '';
     lines.push(`${i + 1}. ${badge} · **${title}**（${trig} · ${when}${tokNote}）`);
-    const errText = r.error ? scrubSecrets(String(r.error).replace(/\s+/g, ' ').trim().slice(0, 140), knownSecrets) : '';
+    const errText = r.error ? scrubSecrets(sliceCodePoints(String(r.error).replace(/\s+/g, ' ').trim(), 140), knownSecrets) : '';
     const outText = r.outputSnapshot?.content
-      ? scrubSecrets(String(r.outputSnapshot.content).replace(/\s+/g, ' ').trim().slice(0, 140), knownSecrets)
+      ? scrubSecrets(sliceCodePoints(String(r.outputSnapshot.content).replace(/\s+/g, ' ').trim(), 140), knownSecrets)
       : '';
     if (errText) {
       lines.push(`   > ⚠️ ${errText}`);
@@ -876,21 +883,24 @@ export function buildAutomationsControlCard({
   const options = list.map((a) => {
     const dot = a.enabled ? '🟢' : '⏸️';
     return {
-      id: a.id.slice(0, 96),
-      text: `#${a.index} ${dot} ${a.name}`.slice(0, 32),
+      id: sliceCodePoints(a.id, 96),
+      text: sliceCodePoints(`#${a.index} ${dot} ${a.name}`, 32),
     };
   });
   const chosenId = options.some((o) => o.id === selectedId)
     ? selectedId
     : options[0].id;
   const enabledCount = automations.filter((a) => a.enabled).length;
+  const descRaw = automations.length > 10
+    ? `共 ${automations.length} 个（启用 ${enabledCount}，下拉示前 10 项）`
+    : `共 ${automations.length} 个任务（启用 ${enabledCount} 个）`;
 
   return {
     card_type: 'button_interaction',
     source: { desc: 'WeCom Bot · 定时自动化' },
     main_title: {
       title: '⏰ Orca 定时任务快捷控制台',
-      desc: `共 ${automations.length} 个任务（启用 ${enabledCount} 个）`.slice(0, 42),
+      desc: sliceCodePoints(descRaw, 42),
     },
     button_selection: {
       question_key: CONTROL_CARD_KEYS.CRON_QUESTION_KEY,
