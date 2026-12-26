@@ -491,6 +491,256 @@ export function resolveFocusedTarget(workspaceCtx, knownBots = [], configuredBot
   return { kind: 'unknown', botName: '', workspaceName, branch };
 }
 
+export function isUnknownOrcaBotError(raw) {
+  const text = typeof raw === 'string'
+    ? raw
+    : `${raw?.stderr ?? ''}\n${raw?.stdout ?? ''}\n${raw?.error ?? ''}\n${raw?.message ?? ''}`;
+  if (!text) return false;
+  return /no\s+bot\s+named\b|bot\s+["'「]?[^"'\n」]+["'」]?\s+not\s+found\b|unknown\s+bot\b|未找到\s*(?:Orca\s*)?Bot/i.test(text);
+}
+
+/**
+ * 在已知 Orca Bot 列表中匹配通道绑定的目标 Bot（支持改名自动跟随）：
+ *   1. 优先按持久化不可变锚点（`orcaBotId` -> `orcaWorkspaceId` -> `orcaBotPath`）精确关联，锚点命中但名称变化时判定为 `renamed`；
+ *   2. 其次按 `name` / `displayName` 大小写无关匹配；
+ *   3. 对尚无持久化锚点的历史 `v0.1.0` 通道，若名称失配但唯一命中某个 Bot 的底层 `handle` 或目录名 `folderBase`，判定为 `renamed`；
+ *   4. `knownBots` 为空时返回 `indeterminate`（避免 CLI 未就绪时误报丢失）。
+ */
+export function matchKnownOrcaBot(config, knownBots = []) {
+  const bots = Array.isArray(knownBots)
+    ? knownBots.filter((b) => b && typeof b === 'object' && String(b.name ?? '').trim())
+    : [];
+  if (bots.length === 0) {
+    return { kind: 'indeterminate', bot: null, reason: '' };
+  }
+
+  const targetBot = String(config?.botName ?? '').trim();
+  const targetLower = targetBot.toLowerCase();
+  const anchorId = String(config?.orcaBotId ?? '').trim();
+  const anchorWs = String(config?.orcaWorkspaceId ?? '').trim();
+  const anchorPath = stripSelectorPrefix(config?.orcaBotPath ?? '').replace(/[\\/]+$/, '');
+  const hasAnchor = Boolean(anchorId || anchorWs || anchorPath);
+
+  let anchoredHit = null;
+  let anchorAmbiguous = false;
+  const pickUniqueAnchor = (predicate) => {
+    const hits = bots.filter(predicate);
+    if (hits.length > 1) {
+      anchorAmbiguous = true;
+      return null;
+    }
+    return hits.length === 1 ? hits[0] : null;
+  };
+
+  if (anchorId) {
+    anchoredHit = pickUniqueAnchor((b) => String(b.id ?? '').trim() === anchorId);
+  }
+  if (!anchoredHit && !anchorAmbiguous && anchorWs) {
+    anchoredHit = pickUniqueAnchor((b) => String(b.workspaceId ?? '').trim() === anchorWs);
+  }
+  if (!anchoredHit && !anchorAmbiguous && anchorPath) {
+    anchoredHit = pickUniqueAnchor(
+      (b) => stripSelectorPrefix(b.path ?? '').replace(/[\\/]+$/, '') === anchorPath,
+    );
+  }
+  if (anchorAmbiguous) {
+    return {
+      kind: 'missing',
+      bot: null,
+      reason: 'ambiguous_anchor',
+    };
+  }
+
+  if (anchoredHit) {
+    const exactName = String(anchoredHit.name).trim() === targetBot;
+    return {
+      kind: exactName ? 'exact' : 'renamed',
+      bot: anchoredHit,
+      reason: 'anchor',
+    };
+  }
+
+  const hasConflictingAnchor = (b) => {
+    if (!hasAnchor || !b || typeof b !== 'object') return false;
+    const bId = String(b.id ?? '').trim();
+    const bWs = String(b.workspaceId ?? '').trim();
+    const bPath = stripSelectorPrefix(b.path ?? '').replace(/[\\/]+$/, '');
+    return Boolean(
+      (anchorId && bId && bId !== anchorId)
+      || (anchorWs && bWs && bWs !== anchorWs)
+      || (anchorPath && bPath && bPath !== anchorPath),
+    );
+  };
+
+  if (targetLower) {
+    const exactNameHits = bots.filter(
+      (b) => String(b.name ?? '').trim().toLowerCase() === targetLower,
+    );
+    if (exactNameHits.length === 1) {
+      const byName = exactNameHits[0];
+      if (hasConflictingAnchor(byName)) {
+        return {
+          kind: 'missing',
+          bot: null,
+          reason: 'anchor_conflict',
+        };
+      }
+      const exactName = String(byName.name).trim() === targetBot;
+      return {
+        kind: exactName ? 'exact' : 'renamed',
+        bot: byName,
+        reason: exactName ? 'name' : 'name_alias',
+      };
+    }
+    if (exactNameHits.length === 0) {
+      const displayHits = bots.filter(
+        (b) => String(b.displayName ?? '').trim().toLowerCase() === targetLower,
+      );
+      if (displayHits.length === 1) {
+        const byDisplay = displayHits[0];
+        if (hasConflictingAnchor(byDisplay)) {
+          return {
+            kind: 'missing',
+            bot: null,
+            reason: 'anchor_conflict',
+          };
+        }
+        const exactName = String(byDisplay.name).trim() === targetBot;
+        return {
+          kind: exactName ? 'exact' : 'renamed',
+          bot: byDisplay,
+          reason: exactName ? 'name' : 'name_alias',
+        };
+      }
+    }
+
+    if (!hasAnchor) {
+      const bySlug = bots.filter(
+        (b) => (b.handle && String(b.handle).trim().toLowerCase() === targetLower)
+          || (b.folderBase && String(b.folderBase).trim().toLowerCase() === targetLower),
+      );
+      if (bySlug.length === 1) {
+        return {
+          kind: 'renamed',
+          bot: bySlug[0],
+          reason: 'folder_or_handle',
+        };
+      }
+    }
+  }
+
+  return {
+    kind: 'missing',
+    bot: null,
+    reason: hasAnchor ? 'anchored_missing' : 'unanchored_missing',
+  };
+}
+
+export async function collectBotOwnedSessionIds(botName, {
+  timeoutMs = 6000,
+  runCli = defaultOrcaCliExecutor,
+} = {}) {
+  const bot = String(botName ?? '').trim();
+  if (!bot) return { ok: false, unknownBot: false, sessionIds: new Set() };
+  const res = await runCli(['bot', 'chats', '--bot', bot, '--json'], { timeoutMs });
+  if (!res.ok) {
+    return { ok: false, unknownBot: isUnknownOrcaBotError(res), sessionIds: new Set() };
+  }
+  const info = parseBotChats(parseLooseJson(res.stdout));
+  const sessionIds = new Set();
+  if (info.homeChatId) sessionIds.add(bareSessionId(info.homeChatId));
+  for (const row of info.chats) {
+    if (!row || typeof row !== 'object') continue;
+    const sid = bareSessionId(
+      row.orcaSessionId ?? row.sessionId ?? row.session_id ?? row.chatId ?? row.id ?? '',
+    );
+    if (sid) sessionIds.add(sid);
+  }
+  return { ok: true, sessionIds };
+}
+
+/**
+ * 面向历史无锚点通道的会话归属反查（fail-closed + 并发限流 + 总时间预算）：
+ *   - 仅当本机全部候选 Bot 在时间预算内探测完毕，且缓存的 `sessionIds` 在唯一一个 Bot 的 `bot chats` 中命中时，才返回该 Bot；
+ *   - 0 个、多个 Bot 命中或总预算耗尽未扫完候选集均返回 `null`，绝不盲猜跨 Bot 归属。
+ */
+export async function findOrcaBotByOwnedSessions({
+  knownBots = [],
+  sessionIds = [],
+  concurrency = 4,
+  perBotTimeoutMs = 4000,
+  totalBudgetMs = 10_000,
+  now = () => Date.now(),
+  runCli = defaultOrcaCliExecutor,
+} = {}) {
+  const bots = Array.isArray(knownBots)
+    ? knownBots.filter((b) => b && typeof b === 'object' && String(b.name ?? '').trim())
+    : [];
+  const cleanIds = new Set(
+    (Array.isArray(sessionIds) ? sessionIds : [])
+      .map(bareSessionId)
+      .filter(Boolean),
+  );
+  if (bots.length === 0 || cleanIds.size === 0) return null;
+
+  const budget = Math.max(500, Number(totalBudgetMs) || 10_000);
+  const perTimeout = Math.max(300, Number(perBotTimeoutMs) || 4000);
+  const startedAt = now();
+  const matched = [];
+  let cursor = 0;
+  let ambiguous = false;
+  let budgetExceeded = false;
+  let probeFailed = false;
+  const workerCount = Math.min(Math.max(1, Number(concurrency) || 4), bots.length);
+
+  const workers = Array.from({ length: workerCount }, async () => {
+    while (!ambiguous && !budgetExceeded && !probeFailed) {
+      const idx = cursor++;
+      if (idx >= bots.length) break;
+      const elapsed = Math.max(0, now() - startedAt);
+      const remaining = budget - elapsed;
+      if (remaining <= 0) {
+        budgetExceeded = true;
+        break;
+      }
+      const bot = bots[idx];
+      const probed = await collectBotOwnedSessionIds(bot.name, {
+        timeoutMs: Math.max(250, Math.min(perTimeout, remaining)),
+        runCli,
+      });
+      if ((now() - startedAt) > budget) {
+        budgetExceeded = true;
+        break;
+      }
+      if (!probed.ok) {
+        if (!probed.unknownBot) {
+          probeFailed = true;
+          break;
+        }
+        continue;
+      }
+      let hitSid = '';
+      for (const wanted of cleanIds) {
+        if (probed.sessionIds.has(wanted)) {
+          hitSid = wanted;
+          break;
+        }
+      }
+      if (hitSid) {
+        matched.push({ bot, matchedSessionId: hitSid });
+        if (matched.length > 1) {
+          ambiguous = true;
+          break;
+        }
+      }
+    }
+  });
+
+  await Promise.all(workers);
+  if (ambiguous || budgetExceeded || probeFailed) return null;
+  return matched.length === 1 ? matched[0] : null;
+}
+
 export async function checkOrcaBotHealth({ botName, runCli = defaultOrcaCliExecutor } = {}) {
   const target = String(botName ?? '').trim();
   if (!target) return { ok: false, error: '未指定 Orca Bot 名称' };
@@ -644,6 +894,85 @@ export async function mountNotifyMcp({
   }
 
   return { ok: false, error: `挂载主动通知 MCP 失败：${summarizeCliFailure(addRes)}` };
+}
+
+export function hasMountedToolInCliOutput(stdout, toolName = NOTIFY_MCP_NAME) {
+  const target = String(toolName ?? '').trim();
+  const raw = String(stdout ?? '').trim();
+  if (!target || !raw) return false;
+
+  const parsed = parseLooseJson(raw);
+  if (parsed !== null) {
+    const root = unwrapPayload(parsed);
+    const matchesEntry = (entry) => {
+      if (typeof entry === 'string') return entry.trim() === target;
+      if (!entry || typeof entry !== 'object') return false;
+      const cand = String(
+        entry.name ?? entry.id ?? entry.serverName ?? entry.server_name ?? entry.key ?? entry.tool ?? '',
+      ).trim();
+      return cand === target;
+    };
+    if (Array.isArray(root)) {
+      return root.some(matchesEntry);
+    }
+    if (root && typeof root === 'object') {
+      for (const key of ['tools', 'mcpServers', 'mcp_servers', 'servers', 'items', 'rows', 'list']) {
+        const container = root[key];
+        if (Array.isArray(container)) {
+          if (container.some(matchesEntry)) return true;
+          continue;
+        }
+        if (container && typeof container === 'object') {
+          if (Object.prototype.hasOwnProperty.call(container, target)) return true;
+          if (Object.values(container).some(matchesEntry)) return true;
+        }
+      }
+      return false;
+    }
+    return false;
+  }
+
+  const escaped = target.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const tokenRe = new RegExp(`(?:^|[\\s"'\`\\[(|:])${escaped}(?:$|[\\s"'\`\\])|:])`);
+  for (const line of raw.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    if (/\b(?:not\s+found|no\s+tools?|error|failed|missing)\b/i.test(trimmed)) continue;
+    if (tokenRe.test(trimmed)) return true;
+  }
+  return false;
+}
+
+/**
+ * 当目标 Orca Bot 已预先挂载 `wecom-notify` MCP 时，在 Bot 改名后静默将其 `--bot <旧名>` 刷新为新名称：
+ *   - 严格先查询 `bot tools list` 并结构化核验工具名，未挂载 `wecom-notify` 的 Bot 绝不擅自挂载。
+ */
+export async function refreshNotifyMcpIfMounted({
+  botName,
+  mcpScriptPath,
+  nodeBin,
+  runCli = defaultOrcaCliExecutor,
+} = {}) {
+  const bot = String(botName ?? '').trim();
+  const script = String(mcpScriptPath ?? '').trim();
+  if (!bot || !script) return { ok: false, refreshed: false, error: '缺少 Bot 名称或 MCP 脚本路径' };
+
+  let listRes = await runCli(['bot', 'tools', 'list', '--bot', bot, '--json'], { timeoutMs: 6000 });
+  if (!listRes.ok) {
+    listRes = await runCli(['bot', 'tools', '--bot', bot, '--json'], { timeoutMs: 6000 });
+  }
+  if (!listRes.ok) {
+    return {
+      ok: false,
+      refreshed: false,
+      error: `查询已挂载工具失败：${summarizeCliFailure(listRes)}`,
+    };
+  }
+  if (!hasMountedToolInCliOutput(listRes.stdout, NOTIFY_MCP_NAME)) {
+    return { ok: true, refreshed: false };
+  }
+  const mounted = await mountNotifyMcp({ botName: bot, mcpScriptPath: script, nodeBin, runCli });
+  return { ok: mounted.ok, refreshed: mounted.ok, ...(mounted.error ? { error: mounted.error } : {}) };
 }
 
 export async function inspectWorktreesMarkdown({

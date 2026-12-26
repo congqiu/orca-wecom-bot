@@ -24,6 +24,54 @@ after(() => {
 });
 
 describe('worker.mjs 全链路端到端流程与安全边界', () => {
+  it('首次对话验证跨重载保留，排除测试推送、执行失败和未送达的消息', async () => {
+    const host = createFakeOrcaHost();
+    const options = {
+      orca: host, WebSocketImpl: FakeWebSocket, followUpIntervalMs: 0,
+      runCli: async () => ({ ok: true, code: 0, stdout: '{"bots":[]}', stderr: '' }),
+    };
+    let svc = new WeComBotService(options);
+    await svc.start();
+    try {
+      const { id } = await svc.createChannel({
+        botName: 'Demo', botId: 'demo_test', secret: 'demo_secret', allowedUsers: ['alex'],
+      });
+      await flushAsync();
+      const test = await svc.sendChannelTestMessage(id);
+      assert.equal(test.ok, true);
+      const rows = await host.storage.get(STORE_KEYS.CHANNELS);
+      assert.equal(rows[0].awaitingFirstReply, true);
+      const legacy = { ...rows[0], id: 'legacy', botId: 'legacy_test' };
+      delete legacy.awaitingFirstReply;
+      await svc.stop();
+      await host.storage.set(STORE_KEYS.CHANNELS, [...rows, legacy]);
+      svc = new WeComBotService(options);
+      await svc.start();
+      await flushAsync();
+      const snap = await svc.dispatchPanelRpc('wecom-bot.snapshot', {});
+      assert.equal(snap.channels.find((c) => c.id === 'legacy').awaitingFirstReply, false);
+      assert.equal(snap.channels.find((c) => c.id === id).awaitingFirstReply, true);
+      const ch = svc.channels.get(id);
+      const finish = async (turnSucceeded) => {
+        const { task } = ch.queue.enqueue({ text: '测试', senderId: 'alex', chatTarget: 'single:alex' });
+        ch.queue.markRunning(task.id);
+        await svc.finalizeTask(ch, task.id, '返回内容', { turnSucceeded });
+      };
+      await finish(false);
+      assert.equal(ch.awaitingFirstReply, true);
+      const push = ch.gateway.pushMarkdown;
+      ch.gateway.pushMarkdown = async () => ({ ok: false, error: '推送失败' });
+      await finish(true);
+      assert.equal(ch.awaitingFirstReply, true);
+      ch.gateway.pushMarkdown = push;
+      await finish(true);
+      assert.equal(ch.awaitingFirstReply, false);
+      assert.equal((await host.storage.get(STORE_KEYS.CHANNELS)).find((c) => c.id === id).awaitingFirstReply, false);
+    } finally {
+      await svc.stop();
+    }
+  });
+
   it('零表单扫码即连 + 通道级胶囊白名单隔离 + 持久多轮/流式气泡/多人隔离 + /once + /ps + 子 Worker 自动续推', async () => {
     FakeWebSocket.instances = [];
     FakeWebSocket.autoAuthReject = false;
@@ -223,6 +271,7 @@ describe('worker.mjs 全链路端到端流程与安全边界', () => {
 
       snap = await svc.dispatchPanelRpc('wecom-bot.snapshot', {});
       assert.deepEqual(snap.channels[0].blockedSenders, ['alex']);
+      assert.equal(snap.channels[0].awaitingFirstReply, true, '拦截与欢迎提示不算首次回复');
       assert.ok(sock1.sentFrames.some((f) => f.cmd === 'aibot_respond_msg' && f.body?.stream?.content?.includes('白名单')));
 
       const allowRes = await svc.dispatchPanelRpc('wecom-bot.channel.allowUser', { id: chId, userId: 'alex' });
@@ -262,6 +311,9 @@ describe('worker.mjs 全链路端到端流程与安全边界', () => {
       assert.equal(sessionsDb.get('sess_home').messages.length, 1);
       assert.ok(sock1.sentFrames.some((f) => f.cmd === 'aibot_respond_msg' && f.headers?.req_id === 'req_alex_shared_1' && f.body?.stream?.finish === false));
       assert.ok(sock1.sentFrames.some((f) => f.cmd === 'aibot_respond_msg' && f.headers?.req_id === 'req_alex_shared_1' && f.body?.stream?.finish === true && f.body?.stream?.content?.includes('回复(sess_tab_1)：')));
+      snap = await svc.dispatchPanelRpc('wecom-bot.snapshot', {});
+      assert.equal(snap.channels.find((c) => c.id === chId).awaitingFirstReply, false, '流式回复成功完成验证');
+      assert.equal(snap.channels.find((c) => c.id === ch2Res.id).awaitingFirstReply, true, '只更新当前通道');
       const tab1FirstUserMsg = sessionsDb.get('sess_tab_1').messages.find((m) => m.role === 'user').content;
       assert.ok(tab1FirstUserMsg.includes('[消息来源: 企业微信单聊 | 发言人: Alex (userid: alex) | 身份: 外部协作成员]'));
 

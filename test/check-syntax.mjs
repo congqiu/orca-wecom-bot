@@ -44,4 +44,8 @@ assert.ok(
   'ui/panel.html 首字节必须保留 UTF-8 BOM (0xEF 0xBB 0xBF)',
 );
 
+const panelScript = panelBuf.toString('utf8').match(/<script>([\s\S]*?)<\/script>/);
+assert.ok(panelScript, '面板应包含内联脚本');
+execFileSync(process.execPath, ['--check'], { input: panelScript[1], stdio: ['pipe', 'inherit', 'inherit'] });
+
 console.log(`Syntax & manifest check passed (${files.length} ESM files verified, zero dependencies).`);

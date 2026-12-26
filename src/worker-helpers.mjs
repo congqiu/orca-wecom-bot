@@ -7,6 +7,7 @@ import {
   normalizeChatTarget, normalizeUserAliases, parseUserList, sanitizeUserAlias,
   sliceCodePoints,
 } from './sanitize.mjs';
+import { matchKnownOrcaBot, stripSelectorPrefix } from './orca-cli-locator.mjs';
 import { GATEWAY_STATE, gatewayStateLabel } from './wecom-ws.mjs';
 
 export const PLUGIN_VERSION = '0.1.0';
@@ -138,7 +139,7 @@ export function evaluateSenderPermission(config, senderId) {
     return {
       allowed: false,
       reason: 'unconfigured',
-      reply: `🔒 当前机器人启用了白名单保护，尚未添加允许访问的成员。若你是本人，请在桌面端 Orca 打开 Bot「${botName}」右上角的 **WeCom Bot** 面板，点击「+ 放行 ${uid || '你的userid'}」即可（你的企微 userid：\`${uid || '未知'}\`）。`,
+      reply: `🔒 当前机器人启用了白名单保护，尚未添加允许访问的成员。若你是本人，请在桌面端 Orca 打开 Bot「${botName}」右上角的 **WeCom Bot** 面板，核对账号后点击「放行」或「这是我」，授权后请重新发送消息（你的企微 userid：\`${uid || '未知'}\`）。`,
     };
   }
   if (uid && allow.includes(uid)) return { allowed: true };
@@ -481,14 +482,60 @@ export function formatQueueReceipt(aheadCount) {
     : '已收到，正在处理…';
 }
 
+export function normalizePrevBotNames(raw, currentBotName = '') {
+  const curLower = String(currentBotName ?? '').trim().toLowerCase();
+  const list = Array.isArray(raw) ? raw : [];
+  const seen = new Set();
+  const out = [];
+  for (const item of list) {
+    const clean = sliceCodePoints(String(item ?? '').trim(), 80);
+    if (!clean) continue;
+    const low = clean.toLowerCase();
+    if (low === curLower || seen.has(low)) continue;
+    seen.add(low);
+    out.push(clean);
+    if (out.length >= 6) break;
+  }
+  return out;
+}
+
+export function formatMissingOrcaBotHint(botName, knownBotNames = []) {
+  const clean = String(botName ?? '').trim() || '未知';
+  const available = (Array.isArray(knownBotNames) ? knownBotNames : [])
+    .map((x) => String(x ?? '').trim())
+    .filter(Boolean)
+    .slice(0, 6);
+  const availHint = available.length > 0 ? `（当前本机可用 Bot：${available.join('、')}）` : '';
+  return `❌ 未在本机 Orca 中找到绑定的 Bot「${clean}」${availHint}。若该 Bot 已被重命名或重建，请在桌面端 Orca 打开目标 Bot 右上角的 **WeCom Bot** 面板，点击卡片上的「🔗 重新关联」或在「连接管理 → 绑定 Orca Bot」中一键切换即可恢复（企微密钥、白名单及归属该 Bot 的历史会话均保留）。`;
+}
+
 export function normalizeChannelConfig(input, { isNew = false, existing = null } = {}) {
   const src = input && typeof input === 'object' ? input : {};
   const errors = [];
 
   const botId = String(src.botId ?? existing?.botId ?? '').trim();
-  const botName = String(src.botName ?? existing?.botName ?? '').trim().slice(0, 80);
+  const botName = sliceCodePoints(String(src.botName ?? existing?.botName ?? '').trim(), 80);
+  const prevExistingBotName = String(existing?.botName ?? '').trim();
+  const botNameChanged = Boolean(
+    existing
+    && prevExistingBotName
+    && botName.toLowerCase() !== prevExistingBotName.toLowerCase(),
+  );
   const rawName = typeof src.name === 'string' ? src.name.trim() : '';
-  const name = (rawName || String(existing?.name ?? '').trim() || botName).slice(0, 60);
+  const name = sliceCodePoints(rawName || String(existing?.name ?? '').trim() || botName, 60);
+
+  const orcaBotId = src.orcaBotId !== undefined
+    ? sliceCodePoints(String(src.orcaBotId ?? '').trim(), 120)
+    : (botNameChanged ? '' : sliceCodePoints(String(existing?.orcaBotId ?? '').trim(), 120));
+  const orcaWorkspaceId = src.orcaWorkspaceId !== undefined
+    ? sliceCodePoints(String(src.orcaWorkspaceId ?? '').trim(), 160)
+    : (botNameChanged ? '' : sliceCodePoints(String(existing?.orcaWorkspaceId ?? '').trim(), 160));
+  const orcaBotPath = src.orcaBotPath !== undefined
+    ? sliceCodePoints(stripSelectorPrefix(src.orcaBotPath), 512)
+    : (botNameChanged ? '' : sliceCodePoints(stripSelectorPrefix(existing?.orcaBotPath ?? ''), 512));
+  const prevBotNames = src.prevBotNames !== undefined
+    ? normalizePrevBotNames(src.prevBotNames, botName)
+    : (botNameChanged ? [] : normalizePrevBotNames(existing?.prevBotNames ?? [], botName));
 
   const fallbackMode = existing
     ? normalizeSessionMode(existing.sessionMode, SESSION_MODES.SHARED)
@@ -534,6 +581,10 @@ export function normalizeChannelConfig(input, { isNew = false, existing = null }
     id: src.id || existing?.id || newChannelId(),
     name,
     botName,
+    orcaBotId,
+    orcaWorkspaceId,
+    orcaBotPath,
+    prevBotNames,
     botId,
     sessionMode,
     strictAllowlist,
@@ -703,7 +754,7 @@ export function buildStatusSummary(channelsIter, { showStatusBar = true } = {}) 
   return { online, total, statusPayload };
 }
 
-export function buildChannelSnapshotView(ch) {
+export function buildChannelSnapshotView(ch, { knownBots = null } = {}) {
   const gw = ch.gateway?.snapshot() ?? {
     state: GATEWAY_STATE.OFFLINE,
     stateLabel: gatewayStateLabel(GATEWAY_STATE.OFFLINE),
@@ -717,11 +768,17 @@ export function buildChannelSnapshotView(ch) {
   const allowSet = new Set(ch.config.allowedUsers);
   const pendingBlocked = ch.blockedSenders.filter((u) => !allowSet.has(u));
   const effectiveOwner = resolveEffectiveOwnerId(ch.config);
+  const botMatch = Array.isArray(knownBots) && knownBots.length > 0
+    ? matchKnownOrcaBot(ch.config, knownBots)
+    : { kind: 'indeterminate' };
 
   return {
     id: ch.config.id,
     name: ch.config.name,
     botName: ch.config.botName,
+    orcaBotId: ch.config.orcaBotId || '',
+    orcaWorkspaceId: ch.config.orcaWorkspaceId || '',
+    botMissing: botMatch.kind === 'missing',
     botIdMasked: maskToken(ch.config.botId),
     sessionMode: ch.config.sessionMode,
     sessionCount: persistentSessions,
@@ -739,6 +796,7 @@ export function buildChannelSnapshotView(ch) {
       ...(effectiveOwner ? [`single:${effectiveOwner}`] : []),
     ].filter(Boolean))].slice(0, 6),
     blockedSenders: pendingBlocked,
+    awaitingFirstReply: Boolean(ch.awaitingFirstReply),
     state: gw.state,
     stateLabel: gw.stateLabel,
     detail: gw.detail,

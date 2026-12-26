@@ -13,15 +13,20 @@ import {
   buildMcpShellCommand,
   candidateResourcesDirs,
   checkOrcaBotHealth,
+  collectBotOwnedSessionIds,
   createOrcaCliExecutor,
   defaultOrcaCliExecutor,
+  findOrcaBotByOwnedSessions,
   formatSessionSelector,
+  hasMountedToolInCliOutput,
   inspectWorktreesMarkdown,
   isAppImageMainBinary,
   isAppImageRootPath,
+  isUnknownOrcaBotError,
   listOrcaBots,
   locateNodeRuntime,
   locateOrcaCli,
+  matchKnownOrcaBot,
   mountNotifyMcp,
   normalizeWorktreeSelector,
   openPluginPanel,
@@ -29,6 +34,7 @@ import {
   parseBotsArray,
   parseLooseJson,
   parsePluginKeyFromList,
+  refreshNotifyMcpIfMounted,
   resolveFocusedTarget,
   stripSelectorPrefix,
   summarizeCliFailure,
@@ -42,15 +48,20 @@ export {
   buildMcpShellCommand,
   candidateResourcesDirs,
   checkOrcaBotHealth,
+  collectBotOwnedSessionIds,
   createOrcaCliExecutor,
   defaultOrcaCliExecutor,
+  findOrcaBotByOwnedSessions,
   formatSessionSelector,
+  hasMountedToolInCliOutput,
   inspectWorktreesMarkdown,
   isAppImageMainBinary,
   isAppImageRootPath,
+  isUnknownOrcaBotError,
   listOrcaBots,
   locateNodeRuntime,
   locateOrcaCli,
+  matchKnownOrcaBot,
   mountNotifyMcp,
   normalizeWorktreeSelector,
   openPluginPanel,
@@ -58,6 +69,7 @@ export {
   parseBotsArray,
   parseLooseJson,
   parsePluginKeyFromList,
+  refreshNotifyMcpIfMounted,
   resolveFocusedTarget,
   stripSelectorPrefix,
   summarizeCliFailure,
@@ -1023,13 +1035,17 @@ export async function runBotTurn({
   );
   let composedPrompt = composePromptForSession(beforeEntries, stateless ? null : knownWatermarks);
 
+  let recoveryFailureDetail = '';
   let sendRes = await sendPromptToSession(runCli, selector, composedPrompt);
   if (!sendRes.ok && isClosedSessionError(sendRes)) {
     const bareId = bareSessionId(selector);
+    let reopenErr = '';
     if (bareId && botName) {
       const reopen = await runCli(['bot', 'chats', 'open', bareId, '--bot', String(botName).trim(), '--json']);
       if (reopen.ok) {
         sendRes = await sendPromptToSession(runCli, selector, composedPrompt);
+      } else if (isUnknownOrcaBotError(reopen)) {
+        reopenErr = summarizeCliFailure(reopen);
       }
     }
     if (!sendRes.ok) {
@@ -1049,15 +1065,21 @@ export async function runBotTurn({
         lastBeforeRowSig = freshSnap.lastRowSig;
         composedPrompt = composePromptForSession(beforeEntries, null);
         sendRes = await sendPromptToSession(runCli, selector, composedPrompt);
+      } else {
+        recoveryFailureDetail = reborn.error || reopenErr;
       }
     }
   }
 
   if (!sendRes.ok) {
+    const baseFailure = summarizeCliFailure(sendRes);
+    const fullDetail = recoveryFailureDetail
+      ? `${baseFailure}（自动恢复会话失败：${recoveryFailureDetail}）`
+      : baseFailure;
     return {
       ok: false,
       sessionId: selector,
-      error: `向 Orca 会话发送消息失败：${summarizeCliFailure(sendRes)}`,
+      error: `向 Orca 会话发送消息失败：${fullDetail}`,
     };
   }
 
