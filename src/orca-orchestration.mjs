@@ -1,11 +1,15 @@
 // 手机端编排决策门禁审批 (/gates + 后台主动推送) 与子 Worker 观测管控 (/workers) 模块（零外部依赖）：
 //   - 对接本机 `orca orchestration run-list|run-current|gate-list|gate-resolve` 实现阻塞式 Decision Gate 发现、主动推卡与手机端一键裁决
 //   - 对接本机 `orca orchestration worker-list|worker-show|worker-read|worker-stop|worker-release` 实现子 Worker 状态/等待探测、输出读取与生命周期管控
-//   - 严格适配后台插件进程（无 ORCA_TERMINAL_HANDLE）：分页枚举 Run 携带 `--run <id>`，裁决门禁仅使用 Run 绑定或经 `run-current` 验真的协调者句柄
+//   - 严格执行 `channel -> botName -> 工作区终端/会话 -> Run -> Gate/Worker` 归属隔离边界，fail-closed 阻断跨 Bot / 跨 Owner 越权访问
 
 import {
   defaultOrcaCliExecutor,
+  listOrcaBots,
+  normalizeWorktreeSelector,
+  parseBotChats,
   parseLooseJson,
+  stripSelectorPrefix,
   summarizeCliFailure,
   unwrapPayload,
 } from './orca-cli-locator.mjs';
@@ -42,7 +46,7 @@ export const WORKER_TERMINAL_STATES = new Set([
 ]);
 
 // ===========================================================================
-// 1. 协调者终端句柄验真与卡片键安全编码（兼容后台无 ORCA_TERMINAL_HANDLE 进程）
+// 1. Bot 工作区归属隔离（channel -> botName -> Run/Worker）、协调者句柄验真与卡片键编码
 // ===========================================================================
 
 function extractHandleFromObject(obj, keys = []) {
@@ -86,31 +90,393 @@ function extractGateFromHandle(gate, run = null) {
   ]) || extractRunFromHandle(run);
 }
 
+function normalizeComparablePath(raw) {
+  let s = stripSelectorPrefix(raw);
+  const sepIdx = s.indexOf('::');
+  if (sepIdx >= 0) s = s.slice(sepIdx + 2);
+  s = s.replace(/\\/g, '/').replace(/\/+$/, '').trim();
+  if (!s) return '';
+  return /^[A-Za-z]:/.test(s) ? `${s[0].toLowerCase()}${s.slice(1)}` : s;
+}
+
+function isFilesystemPathLike(normPath) {
+  return Boolean(normPath && (normPath.startsWith('/') || /^[a-z]:\//i.test(normPath)));
+}
+
+function normalizeComparableWorkspaceId(raw) {
+  const s = String(raw ?? '').trim();
+  if (!s || s.includes('::')) return '';
+  return s.replace(/^(?:id|folder|worktree|workspace):/i, '').trim().toLowerCase();
+}
+
+function matchesBotWorkspaceMeta({ botName = '', worktreePath = '', worktreeId = '' } = {}, scope = null) {
+  if (!scope || !scope.scoped) return true;
+  const candBot = String(botName ?? '').trim().toLowerCase();
+  if (candBot && candBot === scope.botNameLower) return true;
+
+  const pathCandidates = [
+    normalizeComparablePath(worktreePath),
+    String(worktreeId ?? '').includes('::') ? normalizeComparablePath(worktreeId) : '',
+  ].filter(Boolean);
+  for (const cp of pathCandidates) {
+    for (const bp of scope.botPaths) {
+      if (cp === bp || cp.startsWith(`${bp}/`)) return true;
+    }
+  }
+
+  const candWsId = normalizeComparableWorkspaceId(worktreeId);
+  if (candWsId && scope.botWorkspaceIds.has(candWsId)) return true;
+
+  return false;
+}
+
+/**
+ * 解析指定 `botName` 对应的权威工作区边界（路径、Workspace ID、活跃终端句柄、PaneKey 与会话标签页）：
+ *   - `botName` 为空时返回 `{ scoped: false, ok: true }`（供无通道绑定的纯 CLI 单元测试直接调用）；
+ *   - `botName` 非空时严格执行 fail-closed：若无法在本机 Orca 确认该 Bot 的工作区身份，绝不回退枚举全局终端或全局 Run。
+ */
+export async function resolveBotOrchestrationScope({
+  botName = '',
+  botWorktreePath = '',
+  knownBots = null,
+  knownSecrets = [],
+  runCli = defaultOrcaCliExecutor,
+} = {}) {
+  const cleanBot = String(botName ?? '').trim();
+  if (!cleanBot) {
+    return { scoped: false, ok: true };
+  }
+
+  const botNameLower = cleanBot.toLowerCase();
+  const botPaths = new Set();
+  const botWorkspaceIds = new Set();
+  const worktreeSelectors = [];
+  const terminalHandles = new Set();
+  const paneKeys = new Set();
+  const tabIds = new Set();
+
+  const registerWorkspaceHint = (rawVal) => {
+    const raw = String(rawVal ?? '').trim();
+    if (!raw) return;
+    const sel = normalizeWorktreeSelector(raw);
+    if (sel && !worktreeSelectors.includes(sel)) worktreeSelectors.push(sel);
+    const normPath = normalizeComparablePath(raw);
+    if (isFilesystemPathLike(normPath)) {
+      botPaths.add(normPath);
+    } else {
+      const wsId = normalizeComparableWorkspaceId(raw);
+      if (wsId) botWorkspaceIds.add(wsId);
+    }
+  };
+
+  let hasPositiveBotEvidence = false;
+  if (String(botWorktreePath ?? '').trim()) {
+    registerWorkspaceHint(botWorktreePath);
+    hasPositiveBotEvidence = botPaths.size > 0 || botWorkspaceIds.size > 0;
+  }
+
+  const chatsRes = await runCli(['bot', 'chats', '--bot', cleanBot, '--json'], { timeoutMs: 5000 });
+  if (chatsRes.notFound) {
+    return {
+      scoped: true,
+      ok: false,
+      notFound: true,
+      botName: cleanBot,
+      botNameLower,
+      botPaths,
+      botWorkspaceIds,
+      terminalHandles,
+      paneKeys,
+      tabIds,
+      authorizedRunIds: new Set(),
+      liveRunToHandle: new Map(),
+      markdown: '⚠️ 未找到本机 `orca` / `orca-ide` CLI，请确认 Orca 正在运行。',
+    };
+  }
+
+  if (chatsRes.ok) {
+    const rawChatsRoot = unwrapPayload(parseLooseJson(chatsRes.stdout)) || {};
+    const info = parseBotChats(rawChatsRoot);
+    if (info.worktreeSelector) {
+      registerWorkspaceHint(info.worktreeSelector);
+      hasPositiveBotEvidence = true;
+    }
+    for (const candidate of [
+      rawChatsRoot.workspaceId,
+      rawChatsRoot.folderId,
+      rawChatsRoot.workspaceSelector,
+      rawChatsRoot.folderSelector,
+      rawChatsRoot.worktree,
+      rawChatsRoot.bot?.workspaceId,
+      rawChatsRoot.bot?.path,
+    ]) {
+      if (typeof candidate === 'string' && candidate.trim()) {
+        registerWorkspaceHint(candidate);
+        hasPositiveBotEvidence = true;
+      }
+    }
+    if (info.homeChatId || info.chats.length > 0) {
+      hasPositiveBotEvidence = true;
+    }
+    for (const row of info.chats) {
+      if (!row || typeof row !== 'object') continue;
+      for (const tid of [row.tabId, row.tab_id, row.orcaSessionId, row.sessionId, row.chatId, row.id]) {
+        const cleanTid = String(tid ?? '').trim().replace(/^orca_session_id:/, '');
+        if (cleanTid) tabIds.add(cleanTid);
+      }
+      for (const pk of [row.paneKey, row.pane_key]) {
+        if (typeof pk === 'string' && pk.trim()) paneKeys.add(pk.trim());
+      }
+      const rowHandle = extractHandleFromObject(row, ['terminalHandle', 'terminal_handle', 'handle']);
+      if (rowHandle) terminalHandles.add(rowHandle);
+    }
+  }
+
+  const findMatchingBot = (list) => (Array.isArray(list) ? list : []).find((b) => (
+    b && typeof b === 'object' && [b.name, b.displayName, b.handle, b.id]
+      .some((v) => String(v ?? '').trim().toLowerCase() === botNameLower)
+  ));
+
+  let matchedBot = findMatchingBot(knownBots);
+  if (!matchedBot || (botPaths.size === 0 && botWorkspaceIds.size === 0)) {
+    const botsRes = await listOrcaBots({ runCli });
+    if (botsRes.ok) {
+      matchedBot = findMatchingBot(botsRes.bots) || matchedBot;
+    }
+  }
+
+  if (matchedBot) {
+    hasPositiveBotEvidence = true;
+    if (matchedBot.path) registerWorkspaceHint(matchedBot.path);
+    if (matchedBot.workspaceId) registerWorkspaceHint(matchedBot.workspaceId);
+    if (matchedBot.id) {
+      const cleanId = normalizeComparableWorkspaceId(matchedBot.id);
+      if (cleanId) botWorkspaceIds.add(cleanId);
+    }
+  }
+
+  const scope = {
+    scoped: true,
+    ok: hasPositiveBotEvidence,
+    botName: cleanBot,
+    botNameLower,
+    worktreeSelector: worktreeSelectors[0] || '',
+    botPaths,
+    botWorkspaceIds,
+    terminalHandles,
+    paneKeys,
+    tabIds,
+    authorizedRunIds: new Set(),
+    liveRunToHandle: new Map(),
+    runCurrentProbed: false,
+    markdown: hasPositiveBotEvidence
+      ? ''
+      : `⚠️ 未在本机 Orca 中识别到当前通道绑定的 Bot「${scrubSecrets(cleanBot, knownSecrets)}」工作区，为防止跨 Bot 越权已中止操作。`,
+  };
+
+  if (!scope.ok) {
+    return scope;
+  }
+
+  const primarySelector = scope.worktreeSelector;
+  let usedWorktreeFlag = false;
+  let termRes = null;
+  if (primarySelector) {
+    termRes = await runCli(
+      ['terminal', 'list', '--worktree', primarySelector, '--limit', '100', '--json'],
+      { timeoutMs: 4000 },
+    );
+    usedWorktreeFlag = true;
+    if (
+      !termRes.ok
+      && /unknown option.*--worktree|unexpected argument.*--worktree/i.test(`${termRes.stderr || ''}\n${termRes.stdout || ''}`)
+    ) {
+      termRes = await runCli(['terminal', 'list', '--limit', '100', '--json'], { timeoutMs: 4000 });
+      usedWorktreeFlag = false;
+    }
+  } else if (tabIds.size > 0 || paneKeys.size > 0) {
+    termRes = await runCli(['terminal', 'list', '--limit', '100', '--json'], { timeoutMs: 4000 });
+    usedWorktreeFlag = false;
+  }
+
+  if (termRes?.ok) {
+    const termRoot = unwrapPayload(parseLooseJson(termRes.stdout)) || {};
+    const terms = Array.isArray(termRoot.terminals)
+      ? termRoot.terminals
+      : (Array.isArray(termRoot.items) ? termRoot.items : (Array.isArray(termRoot) ? termRoot : []));
+
+    for (const t of terms) {
+      if (!t || typeof t !== 'object') continue;
+      const handle = extractHandleFromObject(t, ['handle', 'terminalHandle', 'terminal_handle', 'id']);
+      const tBot = String(t.botName ?? t.bot_name ?? '').trim();
+      const tPath = String(t.worktreePath ?? t.worktree_path ?? t.cwd ?? t.path ?? '').trim();
+      const tWsId = String(t.worktreeId ?? t.worktree_id ?? t.workspaceId ?? t.workspace_id ?? '').trim();
+      const tTabId = String(t.tabId ?? t.tab_id ?? '').trim();
+      const tLeafId = String(t.leafId ?? t.leaf_id ?? '').trim();
+      const tPaneKey = String(
+        t.paneKey ?? t.pane_key ?? (tTabId && tLeafId ? `${tTabId}:${tLeafId}` : ''),
+      ).trim();
+
+      const hasExplicitWs = Boolean(tBot || tPath || tWsId);
+      let belongs = false;
+      if (hasExplicitWs) {
+        belongs = matchesBotWorkspaceMeta({ botName: tBot, worktreePath: tPath, worktreeId: tWsId }, scope);
+      } else if ((tTabId && tabIds.has(tTabId)) || (tPaneKey && paneKeys.has(tPaneKey))) {
+        belongs = true;
+      } else if (usedWorktreeFlag && primarySelector) {
+        belongs = true;
+      }
+
+      if (!belongs) continue;
+      if (handle) terminalHandles.add(handle);
+      if (tTabId) tabIds.add(tTabId);
+      if (tPaneKey) paneKeys.add(tPaneKey);
+    }
+  }
+
+  return scope;
+}
+
+async function ensureScopeLiveRunBindings(scope, runCli = defaultOrcaCliExecutor) {
+  if (!scope?.scoped || !scope.ok || scope.runCurrentProbed) return;
+  scope.runCurrentProbed = true;
+  for (const handle of scope.terminalHandles) {
+    const curRes = await runCli(['orchestration', 'run-current', '--from', handle, '--json'], { timeoutMs: 4000 });
+    if (!curRes.ok) continue;
+    const curRoot = unwrapPayload(parseLooseJson(curRes.stdout)) || {};
+    const boundRunId = String(curRoot?.run?.id ?? '').trim();
+    if (boundRunId) {
+      if (!scope.liveRunToHandle.has(boundRunId)) {
+        scope.liveRunToHandle.set(boundRunId, handle);
+      }
+      scope.authorizedRunIds.add(boundRunId);
+    }
+  }
+}
+
+async function filterRunsForBotScope(rawRuns = [], scope = null, runCli = defaultOrcaCliExecutor) {
+  if (!scope || !scope.scoped) return rawRuns;
+  if (!scope.ok) return [];
+
+  const directMatchedIds = new Set();
+  const pendingProbeIds = new Set();
+
+  for (const run of rawRuns) {
+    if (!run || typeof run !== 'object') continue;
+    const rid = String(run.id ?? '').trim();
+    if (!rid) continue;
+
+    const rBot = String(run.botName ?? run.bot_name ?? '').trim();
+    const rPath = String(
+      run.worktreePath ?? run.worktree_path ?? run.workspacePath ?? run.workspace_path ?? '',
+    ).trim();
+    const rWsId = String(
+      run.worktreeId ?? run.worktree_id ?? run.workspaceId ?? run.workspace_id ?? '',
+    ).trim();
+
+    if (rBot || rPath || rWsId) {
+      if (matchesBotWorkspaceMeta({ botName: rBot, worktreePath: rPath, worktreeId: rWsId }, scope)) {
+        directMatchedIds.add(rid);
+        scope.authorizedRunIds.add(rid);
+      }
+      continue;
+    }
+
+    const rHandle = extractRunFromHandle(run);
+    const rPaneKey = String(run.coordinator_pane_key ?? run.coordinatorPaneKey ?? '').trim();
+    const rTabId = rPaneKey.includes(':') ? rPaneKey.split(':')[0].trim() : '';
+
+    if (
+      (rHandle && scope.terminalHandles.has(rHandle))
+      || (rPaneKey && scope.paneKeys.has(rPaneKey))
+      || (rTabId && scope.tabIds.has(rTabId))
+    ) {
+      directMatchedIds.add(rid);
+      scope.authorizedRunIds.add(rid);
+    } else {
+      pendingProbeIds.add(rid);
+    }
+  }
+
+  if (pendingProbeIds.size > 0 && scope.terminalHandles.size > 0) {
+    await ensureScopeLiveRunBindings(scope, runCli);
+  }
+
+  return rawRuns.filter((run) => {
+    const rid = String(run?.id ?? '').trim();
+    return Boolean(rid && (directMatchedIds.has(rid) || scope.liveRunToHandle.has(rid)));
+  });
+}
+
+function workerBelongsToBotScope(rawWorker, scope) {
+  if (!scope || !scope.scoped) return true;
+  if (!scope.ok || !rawWorker || typeof rawWorker !== 'object') return false;
+
+  const wRunId = String(rawWorker.runId ?? rawWorker.run_id ?? '').trim();
+  if (wRunId) {
+    return scope.authorizedRunIds.has(wRunId);
+  }
+
+  const wBot = String(rawWorker.botName ?? rawWorker.bot_name ?? '').trim();
+  const wPath = String(
+    rawWorker.worktreePath ?? rawWorker.worktree_path ?? rawWorker.resource?.worktreePath ?? '',
+  ).trim();
+  const wWsId = String(
+    rawWorker.worktreeId ?? rawWorker.worktree_id ?? rawWorker.resource?.worktreeId ?? rawWorker.resource?.worktree_id ?? '',
+  ).trim();
+  if (wBot || wPath || wWsId) {
+    return matchesBotWorkspaceMeta({ botName: wBot, worktreePath: wPath, worktreeId: wWsId }, scope);
+  }
+
+  const wHandle = String(rawWorker.agentTerminalHandle ?? rawWorker.agent_terminal_handle ?? '').trim();
+  return Boolean(wHandle && scope.terminalHandles.has(wHandle));
+}
+
 /**
  * 在 `run.coordinator_handle` 缺失或因宿主重启重铸（`terminal_handle_stale`）失效时，
  * 枚举活跃终端并通过 `orca orchestration run-current --from <handle> --json` 严格验真：
- *   - 绝不盲目抓取 `inbox` 消息句柄或 `terminal list` 首个终端（防止误拿子 Worker 终端或跨 Run 越权）；
+ *   - 若指定 `botScope` / `botName`，严格限制在当前 Bot 工作区拥有的终端集合内反查，绝不跨 Bot 借用协调者句柄；
  *   - 指定 `runId` 时，仅当终端的 `run-current` 返回 `run.id === runId` 才予以采信。
  */
 export async function resolveCoordinatorTerminalHandleForRun({
   runId = '',
   excludeHandle = '',
+  botName = '',
+  botWorktreePath = '',
+  knownBots = null,
+  botScope = null,
   runCli = defaultOrcaCliExecutor,
 } = {}) {
   const targetRunId = String(runId ?? '').trim();
   const skipHandle = String(excludeHandle ?? '').trim();
 
-  const termRes = await runCli(['terminal', 'list', '--limit', '30', '--json'], { timeoutMs: 4000 });
-  if (!termRes.ok) return '';
+  const scope = botScope || (String(botName ?? '').trim()
+    ? await resolveBotOrchestrationScope({ botName, botWorktreePath, knownBots, runCli })
+    : null);
 
-  const termRoot = unwrapPayload(parseLooseJson(termRes.stdout)) || {};
-  const terms = Array.isArray(termRoot.terminals)
-    ? termRoot.terminals
-    : (Array.isArray(termRoot.items) ? termRoot.items : (Array.isArray(termRoot) ? termRoot : []));
+  let candidateHandles = [];
+  if (scope?.scoped) {
+    if (!scope.ok) return '';
+    if (targetRunId && scope.liveRunToHandle.has(targetRunId)) {
+      const cachedHandle = scope.liveRunToHandle.get(targetRunId);
+      if (cachedHandle && cachedHandle !== skipHandle) return cachedHandle;
+    }
+    candidateHandles = [...scope.terminalHandles];
+  } else {
+    const termRes = await runCli(['terminal', 'list', '--limit', '30', '--json'], { timeoutMs: 4000 });
+    if (!termRes.ok) return '';
+    const termRoot = unwrapPayload(parseLooseJson(termRes.stdout)) || {};
+    const terms = Array.isArray(termRoot.terminals)
+      ? termRoot.terminals
+      : (Array.isArray(termRoot.items) ? termRoot.items : (Array.isArray(termRoot) ? termRoot : []));
+    for (const t of terms) {
+      const handle = extractHandleFromObject(t, ['handle', 'terminalHandle', 'terminal_handle', 'id']);
+      if (handle) candidateHandles.push(handle);
+    }
+  }
 
   const seen = new Set();
-  for (const t of terms) {
-    const handle = extractHandleFromObject(t, ['handle', 'terminalHandle', 'terminal_handle', 'id']);
+  for (const handle of candidateHandles) {
     if (!handle || handle === skipHandle || seen.has(handle)) continue;
     seen.add(handle);
 
@@ -118,6 +484,10 @@ export async function resolveCoordinatorTerminalHandleForRun({
     if (!curRes.ok) continue;
     const curRoot = unwrapPayload(parseLooseJson(curRes.stdout)) || {};
     const boundRunId = String(curRoot?.run?.id ?? '').trim();
+    if (boundRunId && scope?.scoped) {
+      scope.liveRunToHandle.set(boundRunId, handle);
+      scope.authorizedRunIds.add(boundRunId);
+    }
     if (targetRunId) {
       if (boundRunId === targetRunId) return handle;
     } else if (boundRunId) {
@@ -249,9 +619,7 @@ function parseGatesPayload(parsed) {
   return [];
 }
 
-export async function listOrcaDecisionGates({
-  includeResolved = false,
-  allowLegacyProbe = true,
+async function fetchOrcaRunRows({
   maxRuns = 100,
   knownSecrets = [],
   runCli = defaultOrcaCliExecutor,
@@ -280,11 +648,10 @@ export async function listOrcaDecisionGates({
     if (runRes.notFound) {
       return {
         ok: false,
-        runs: [],
-        gates: [],
-        pendingGates: [],
-        failedRuns: [],
+        notFound: true,
+        rawRuns: [],
         truncatedRuns: false,
+        runPageWarn: '',
         markdown: '⚠️ 未找到本机 `orca` / `orca-ide` CLI，请确认 Orca 正在运行。',
       };
     }
@@ -293,11 +660,10 @@ export async function listOrcaDecisionGates({
       if (rawRuns.length === 0) {
         return {
           ok: false,
-          runs: [],
-          gates: [],
-          pendingGates: [],
-          failedRuns: [],
+          notFound: false,
+          rawRuns: [],
           truncatedRuns: false,
+          runPageWarn: '',
           markdown: `⚠️ 读取 Orca 编排 Run 列表失败：${err}`,
         };
       }
@@ -341,11 +707,73 @@ export async function listOrcaDecisionGates({
     truncatedRuns = true;
   }
 
+  return {
+    ok: true,
+    rawRuns,
+    truncatedRuns,
+    runPageWarn,
+    markdown: '',
+  };
+}
+
+export async function listOrcaDecisionGates({
+  includeResolved = false,
+  allowLegacyProbe = true,
+  maxRuns = 100,
+  botName = '',
+  botWorktreePath = '',
+  knownBots = null,
+  botScope = null,
+  knownSecrets = [],
+  runCli = defaultOrcaCliExecutor,
+} = {}) {
+  const scope = botScope || (String(botName ?? '').trim()
+    ? await resolveBotOrchestrationScope({
+      botName,
+      botWorktreePath,
+      knownBots,
+      knownSecrets,
+      runCli,
+    })
+    : { scoped: false, ok: true });
+
+  if (scope.scoped && !scope.ok) {
+    return {
+      ok: false,
+      botScope: scope,
+      runs: [],
+      gates: [],
+      pendingGates: [],
+      failedRuns: [],
+      truncatedRuns: false,
+      markdown: scope.markdown,
+    };
+  }
+
+  const fetched = await fetchOrcaRunRows({ maxRuns, knownSecrets, runCli });
+  if (!fetched.ok) {
+    return {
+      ok: false,
+      botScope: scope,
+      runs: [],
+      gates: [],
+      pendingGates: [],
+      failedRuns: [],
+      truncatedRuns: false,
+      markdown: fetched.markdown,
+    };
+  }
+
+  const { truncatedRuns, runPageWarn } = fetched;
+  const scopedRuns = scope.scoped
+    ? await filterRunsForBotScope(fetched.rawRuns, scope, runCli)
+    : fetched.rawRuns;
+
   const collected = [];
   const seenGateIds = new Set();
   const failedRuns = [];
 
-  for (const run of rawRuns) {
+  for (const run of scopedRuns) {
     const runId = String(run.id).trim();
     const args = [
       'orchestration',
@@ -373,10 +801,11 @@ export async function listOrcaDecisionGates({
     }
   }
 
-  if (rawRuns.length > 0 && failedRuns.length === rawRuns.length) {
+  if (scopedRuns.length > 0 && failedRuns.length === scopedRuns.length) {
     return {
       ok: false,
-      runs: rawRuns,
+      botScope: scope,
+      runs: scopedRuns,
       gates: [],
       pendingGates: [],
       failedRuns,
@@ -385,9 +814,12 @@ export async function listOrcaDecisionGates({
     };
   }
 
-  // 若当前没有命名 Run 且允许兜底探测（用户主动输入 `/gates` 时），仅在存在已绑定 Run 的协调者终端时读取门禁
-  if (rawRuns.length === 0 && allowLegacyProbe) {
-    const verifiedHandle = await resolveCoordinatorTerminalHandleForRun({ runCli });
+  // 若当前没有归属 Run 且允许兜底探测（用户主动输入 `/gates` 时），仅在当前 Bot 工作区存在已绑定 Run 的协调者终端时读取门禁
+  if (scopedRuns.length === 0 && allowLegacyProbe) {
+    const verifiedHandle = await resolveCoordinatorTerminalHandleForRun({
+      botScope: scope,
+      runCli,
+    });
     if (verifiedHandle) {
       const args = [
         'orchestration',
@@ -403,7 +835,9 @@ export async function listOrcaDecisionGates({
           const gid = String(row?.id ?? '').trim();
           if (!gid || seenGateIds.has(gid)) continue;
           seenGateIds.add(gid);
-          collected.push({ raw: row, run: { id: String(row?.run_id ?? ''), coordinator_handle: verifiedHandle } });
+          const legacyRunId = String(row?.run_id ?? '').trim();
+          if (legacyRunId && scope.scoped) scope.authorizedRunIds.add(legacyRunId);
+          collected.push({ raw: row, run: { id: legacyRunId, coordinator_handle: verifiedHandle } });
         }
       }
     }
@@ -454,7 +888,8 @@ export async function listOrcaDecisionGates({
   const headerSuffix = includeResolved
     ? `共 ${gates.length} 个 · 待审批 ${pendingCount} 个`
     : `待审批 ${pendingCount} 个`;
-  const lines = [`### 🚦 Orca 编排决策门禁（${headerSuffix}）`];
+  const botTitlePrefix = scope.scoped ? `Bot「${scrubSecrets(scope.botName, knownSecrets)}」` : 'Orca ';
+  const lines = [`### 🚦 ${botTitlePrefix}编排决策门禁（${headerSuffix}）`];
 
   if (gates.length === 0) {
     lines.push(
@@ -497,16 +932,17 @@ export async function listOrcaDecisionGates({
   }
   if (truncatedRuns) {
     lines.push(
-      `ℹ️ 提示：已达到单次扫描上限，当前仅展示最近 ${rawRuns.length} 个编排 Run 的门禁${runPageWarn ? `（后续分页读取异常：${runPageWarn}）` : ''}。`,
+      `ℹ️ 提示：已达到单次扫描上限，当前仅展示最近 ${scopedRuns.length} 个编排 Run 的门禁${runPageWarn ? `（后续分页读取异常：${runPageWarn}）` : ''}。`,
     );
   }
 
   return {
     ok: true,
+    botScope: scope,
     partialFailure: failedRuns.length > 0,
     failedRuns,
     truncatedRuns,
-    runs: rawRuns,
+    runs: scopedRuns,
     gates,
     pendingGates: gates.filter((g) => g.isPending),
     markdown: lines.join('\n'),
@@ -575,12 +1011,17 @@ export async function resolveOrcaDecisionGate({
   resolution,
   fromHandleHint = '',
   runIdHint = '',
+  botName = '',
+  botWorktreePath = '',
+  knownBots = null,
+  botScope = null,
   requireOptionExpansion = false,
   knownSecrets = [],
   runCli = defaultOrcaCliExecutor,
 } = {}) {
   const cleanTarget = String(target ?? '').trim();
   const cleanResolution = String(resolution ?? '').trim();
+  const cleanBot = String(botName ?? '').trim();
   if (!cleanTarget) {
     return { ok: false, markdown: '⚠️ 请指定要裁决的门禁序号或 ID（例如 `/gates resolve 1 同意合并`）。' };
   }
@@ -591,14 +1032,54 @@ export async function resolveOrcaDecisionGate({
   const listed = await listOrcaDecisionGates({
     includeResolved: true,
     allowLegacyProbe: true,
+    botName: cleanBot,
+    botWorktreePath,
+    knownBots,
+    botScope,
     knownSecrets,
     runCli,
   });
+  const activeScope = listed.botScope || botScope || { scoped: false, ok: true };
 
   let gateObj = null;
   let gateId = '';
 
-  if (listed.ok && listed.gates.length > 0) {
+  if (activeScope.scoped) {
+    if (!listed.ok) {
+      return { ok: false, markdown: listed.markdown };
+    }
+    if (listed.gates.length === 0) {
+      const denyCrossBot = /^gate_[A-Za-z0-9_-]+$/i.test(cleanTarget) || cleanTarget.startsWith('digest:');
+      return {
+        ok: false,
+        ...(denyCrossBot ? { denied: true } : {}),
+        markdown: denyCrossBot
+          ? `🔒 未在当前 Bot「${scrubSecrets(activeScope.botName, knownSecrets)}」的编排任务中找到决策门禁 \`${cleanTarget}\`（或无权跨 Bot 裁决）。`
+          : 'ℹ️ 当前没有待审批的编排决策门禁。',
+      };
+    }
+
+    const pendingList = listed.gates.filter((g) => g.isPending).map((g, idx) => ({ ...g, index: idx + 1 }));
+    const pendingHit = /^\d+$/.test(cleanTarget.replace(/^#/, ''))
+      ? resolveTargetDecisionGate(pendingList, cleanTarget)
+      : { ok: false };
+    const resolved = pendingHit.ok
+      ? pendingHit
+      : resolveTargetDecisionGate(listed.gates, cleanTarget);
+
+    if (!resolved.ok) {
+      const isGateIdLike = /^gate_[A-Za-z0-9_-]+$/i.test(cleanTarget) || cleanTarget.startsWith('digest:');
+      return {
+        ok: false,
+        ...(isGateIdLike && !resolved.ambiguous ? { denied: true } : {}),
+        markdown: isGateIdLike && !resolved.ambiguous
+          ? `🔒 未在当前 Bot「${scrubSecrets(activeScope.botName, knownSecrets)}」的编排任务中找到决策门禁 \`${cleanTarget}\`（或无权跨 Bot 裁决）。`
+          : `⚠️ ${resolved.error}`,
+      };
+    }
+    gateObj = resolved.gate;
+    gateId = gateObj.id;
+  } else if (listed.ok && listed.gates.length > 0) {
     const pendingList = listed.gates.filter((g) => g.isPending).map((g, idx) => ({ ...g, index: idx + 1 }));
     const pendingHit = /^\d+$/.test(cleanTarget.replace(/^#/, ''))
       ? resolveTargetDecisionGate(pendingList, cleanTarget)
@@ -664,11 +1145,21 @@ export async function resolveOrcaDecisionGate({
     };
   }
 
-  const effectiveRunId = String(gateObj?.runId || runIdHint || '').trim();
-  let fromHandle = String(fromHandleHint || gateObj?.fromHandle || '').trim();
-  // 仅在明确知晓门禁所属 Run ID 时才枚举终端反查协调者句柄，严禁在 Run 未知时跨 Run 借用其他协调者终端
+  const effectiveRunId = String(gateObj?.runId || (!activeScope.scoped ? runIdHint : '') || '').trim();
+  const safeHintHandle = activeScope.scoped
+    ? ((fromHandleHint && (fromHandleHint === gateObj?.fromHandle || activeScope.terminalHandles.has(fromHandleHint)))
+      ? fromHandleHint
+      : '')
+    : fromHandleHint;
+  let fromHandle = String(safeHintHandle || gateObj?.fromHandle || '').trim();
+
+  // 仅在明确知晓门禁所属 Run ID 时才在归属终端集合内反查协调者句柄，严禁跨 Run / 跨 Bot 借用终端
   if (!fromHandle && effectiveRunId) {
-    fromHandle = await resolveCoordinatorTerminalHandleForRun({ runId: effectiveRunId, runCli });
+    fromHandle = await resolveCoordinatorTerminalHandleForRun({
+      runId: effectiveRunId,
+      botScope: activeScope.scoped ? activeScope : null,
+      runCli,
+    });
   }
   if (!fromHandle) {
     const runNote = effectiveRunId
@@ -701,6 +1192,7 @@ export async function resolveOrcaDecisionGate({
       const reminted = await resolveCoordinatorTerminalHandleForRun({
         runId: effectiveRunId,
         excludeHandle: fromHandle,
+        botScope: activeScope.scoped ? activeScope : null,
         runCli,
       });
       if (reminted && reminted !== fromHandle) {
@@ -817,6 +1309,7 @@ export function buildDecisionGateCard(gate, {
   }
 
   const gateMeta = {
+    botName: String(botName || ''),
     gateId: String(gate.id),
     taskId: String(gate.taskId || ''),
     runId: String(gate.runId || ''),
@@ -832,16 +1325,21 @@ export function parseGateCardEventKey(eventKey) {
   const key = String(eventKey ?? '').trim();
   const parseSuffix = (mode, rawSuffix) => {
     const trimmed = String(rawSuffix ?? '').trim();
-    if (!trimmed || trimmed === 'done') return null;
+    if (!trimmed) return null;
+    if (trimmed === 'done') {
+      return { mode, gateId: 'done', gateDigest: '', truncated: false, done: true };
+    }
     if (trimmed.startsWith('~')) {
       const gateDigest = trimmed.slice(1).trim();
       return gateDigest ? { mode, gateId: '', gateDigest, truncated: true } : null;
     }
     try {
       const decoded = decodeURIComponent(trimmed).trim();
-      return (!decoded || decoded === 'done')
-        ? null
-        : { mode, gateId: decoded, gateDigest: '', truncated: false };
+      if (!decoded) return null;
+      if (decoded === 'done') {
+        return { mode, gateId: 'done', gateDigest: '', truncated: false, done: true };
+      }
+      return { mode, gateId: decoded, gateDigest: '', truncated: false };
     } catch {
       return null;
     }
@@ -907,8 +1405,8 @@ export function buildResolvedDecisionGateCard(originalCard, {
 export function buildGatesHelpMarkdown() {
   return [
     '### 🚦 `/gates` 编排决策门禁指令用法（仅本人单聊）',
-    '- `/gates`：查看当前所有 Run 下待审批（`pending`）的阻塞决策门禁并获取审批卡片',
-    '- `/gates all`：查看包含历史已裁决记录在内的全部决策门禁',
+    '- `/gates`：查看当前绑定 Bot 所有编排 Run 下待审批（`pending`）的阻塞决策门禁并获取审批卡片',
+    '- `/gates all`：查看当前绑定 Bot 包含历史已裁决记录在内的全部决策门禁',
     '- `/gates approve <序号或ID> [附加说明]`：快速批准指定门禁继续推进',
     '- `/gates reject <序号或ID> [拒绝原因]`：拒绝并退回指定门禁',
     '- `/gates resolve <序号或ID> <自定义裁决文本>`：向协调者提交任意自定义裁决意见或候选序号（如 `#2`）',
@@ -1043,6 +1541,11 @@ function parseWorkersPayload(parsed) {
 export async function listOrcaWorkers({
   runId = '',
   terminalState = '',
+  botName = '',
+  botWorktreePath = '',
+  knownBots = null,
+  botScope = null,
+  maxRuns = 100,
   knownSecrets = [],
   runCli = defaultOrcaCliExecutor,
 } = {}) {
@@ -1056,6 +1559,68 @@ export async function listOrcaWorkers({
     };
   }
 
+  const scope = botScope || (String(botName ?? '').trim()
+    ? await resolveBotOrchestrationScope({
+      botName,
+      botWorktreePath,
+      knownBots,
+      knownSecrets,
+      runCli,
+    })
+    : { scoped: false, ok: true });
+
+  if (scope.scoped) {
+    if (!scope.ok) {
+      return {
+        ok: false,
+        botScope: scope,
+        workers: [],
+        counts: {},
+        excludedDispatchIds: new Set(),
+        markdown: scope.markdown,
+      };
+    }
+    const fetchedRuns = await fetchOrcaRunRows({ maxRuns, knownSecrets, runCli });
+    if (!fetchedRuns.ok) {
+      return {
+        ok: false,
+        botScope: scope,
+        workers: [],
+        counts: {},
+        excludedDispatchIds: new Set(),
+        markdown: fetchedRuns.markdown,
+      };
+    }
+    await filterRunsForBotScope(fetchedRuns.rawRuns, scope, runCli);
+    if (fetchedRuns.rawRuns.length === 0 && scope.terminalHandles.size > 0) {
+      await ensureScopeLiveRunBindings(scope, runCli);
+    }
+
+    const cleanRunId = String(runId ?? '').trim();
+    const botLabel = scrubSecrets(scope.botName, knownSecrets);
+    if (cleanRunId && !scope.authorizedRunIds.has(cleanRunId)) {
+      return {
+        ok: true,
+        botScope: scope,
+        workers: [],
+        counts: {},
+        excludedDispatchIds: new Set(),
+        markdown: `### 👷 Bot「${botLabel}」编排子 Worker 列表（共 0 个）\n- 指定 Run 不属于当前 Bot 工作区。`,
+      };
+    }
+    if (scope.authorizedRunIds.size === 0 && scope.terminalHandles.size === 0) {
+      const filterNote = cleanState ? ` · 筛选 ${cleanState}` : '';
+      return {
+        ok: true,
+        botScope: scope,
+        workers: [],
+        counts: {},
+        excludedDispatchIds: new Set(),
+        markdown: `### 👷 Bot「${botLabel}」编排子 Worker 列表（共 0 个${filterNote}）\n- 当前没有匹配的子 Worker 派发记录。`,
+      };
+    }
+  }
+
   const args = [
     'orchestration',
     'worker-list',
@@ -1067,51 +1632,78 @@ export async function listOrcaWorkers({
   if (res.notFound) {
     return {
       ok: false,
+      botScope: scope,
       workers: [],
       counts: {},
+      excludedDispatchIds: new Set(),
       markdown: '⚠️ 未找到本机 `orca` / `orca-ide` CLI，请确认 Orca 正在运行。',
     };
   }
   if (!res.ok) {
     return {
       ok: false,
+      botScope: scope,
       workers: [],
       counts: {},
+      excludedDispatchIds: new Set(),
       markdown: `⚠️ 读取 Orca 子 Worker 列表失败：${summarizeCliFailure(res, knownSecrets)}`,
     };
   }
 
-  const { workers: rawWorkers, counts } = parseWorkersPayload(parseLooseJson(res.stdout));
-  const workers = rawWorkers
-    .filter((w) => w && typeof w === 'object' && String(w.dispatchId ?? w.dispatch_id ?? w.id ?? '').trim())
-    .map((w, idx) => {
-      const dispatchId = String(w.dispatchId ?? w.dispatch_id ?? w.id).trim();
-      const taskId = scrubSecrets(String(w.taskId ?? w.task_id ?? '').trim(), knownSecrets);
-      const wRunId = String(w.runId ?? w.run_id ?? '').trim();
-      const workerState = String(w.workerState ?? w.worker_state ?? w.state ?? 'unknown').trim();
-      const dispatchStatus = String(w.dispatchStatus ?? w.dispatch_status ?? w.status ?? '').trim();
-      const terminalHandle = String(w.agentTerminalHandle ?? w.agent_terminal_handle ?? '').trim();
-      const termState = String(w.terminalState ?? w.terminal_state ?? 'none').trim();
-      return {
-        index: idx + 1,
-        dispatchId,
-        shortId: sliceCodePoints(dispatchId, 12) || `#${idx + 1}`,
-        taskId,
-        runId: wRunId,
-        workerState,
-        dispatchStatus,
-        terminalHandle,
-        terminalState: termState,
-      };
-    });
+  const { workers: rawWorkers, counts: rawCounts } = parseWorkersPayload(parseLooseJson(res.stdout));
+  const excludedDispatchIds = new Set();
+  const ownedRawWorkers = [];
 
-  const countSummary = Object.entries(counts)
+  for (const w of rawWorkers) {
+    if (!w || typeof w !== 'object') continue;
+    const rawDispId = String(w.dispatchId ?? w.dispatch_id ?? w.id ?? '').trim();
+    if (!rawDispId) continue;
+    if (scope.scoped && !workerBelongsToBotScope(w, scope)) {
+      excludedDispatchIds.add(rawDispId.toLowerCase());
+      continue;
+    }
+    ownedRawWorkers.push(w);
+  }
+
+  const workers = ownedRawWorkers.map((w, idx) => {
+    const dispatchId = String(w.dispatchId ?? w.dispatch_id ?? w.id).trim();
+    const taskId = scrubSecrets(String(w.taskId ?? w.task_id ?? '').trim(), knownSecrets);
+    const wRunId = String(w.runId ?? w.run_id ?? '').trim();
+    const workerState = String(w.workerState ?? w.worker_state ?? w.state ?? 'unknown').trim();
+    const dispatchStatus = String(w.dispatchStatus ?? w.dispatch_status ?? w.status ?? '').trim();
+    const terminalHandle = String(w.agentTerminalHandle ?? w.agent_terminal_handle ?? '').trim();
+    const termState = String(w.terminalState ?? w.terminal_state ?? 'none').trim();
+    return {
+      index: idx + 1,
+      dispatchId,
+      shortId: sliceCodePoints(dispatchId, 12) || `#${idx + 1}`,
+      taskId,
+      runId: wRunId,
+      ...(scope.scoped ? { botName: scope.botName } : {}),
+      workerState,
+      dispatchStatus,
+      terminalHandle,
+      terminalState: termState,
+    };
+  });
+
+  const effectiveCounts = scope.scoped
+    ? workers.reduce((acc, w) => {
+      if (w.terminalState && w.terminalState !== 'none') {
+        acc[w.terminalState] = (acc[w.terminalState] || 0) + 1;
+      }
+      return acc;
+    }, {})
+    : rawCounts;
+
+  const countSummary = Object.entries(effectiveCounts)
     .filter(([, v]) => Number(v) > 0)
     .map(([k, v]) => `${k}=${v}`)
     .join(' · ');
   const filterNote = cleanState ? ` · 筛选 ${cleanState}` : '';
+  const botPrefix = scope.scoped ? `Bot「${scrubSecrets(scope.botName, knownSecrets)}」` : 'Orca ';
   const lines = [
-    `### 👷 Orca 编排子 Worker 列表（共 ${workers.length} 个${filterNote}${countSummary ? ` · 终端 ${countSummary}` : ''}）`,
+    `### 👷 ${botPrefix}编排子 Worker 列表（共 ${workers.length} 个${filterNote}${countSummary ? ` · 终端 ${countSummary}` : ''}）`,
   ];
 
   if (workers.length === 0) {
@@ -1135,8 +1727,10 @@ export async function listOrcaWorkers({
 
   return {
     ok: true,
+    botScope: scope,
     workers,
-    counts,
+    counts: effectiveCounts,
+    excludedDispatchIds,
     markdown: lines.join('\n'),
   };
 }
@@ -1192,10 +1786,17 @@ export function resolveTargetWorker(workers = [], rawSelector = '') {
 async function resolveDispatchIdOrError({
   target,
   preferredWorkers = null,
+  preferredWorkersFilter = '',
+  botName = '',
+  botWorktreePath = '',
+  knownBots = null,
+  botScope = null,
   knownSecrets = [],
   runCli = defaultOrcaCliExecutor,
 }) {
   const clean = String(target ?? '').trim();
+  const cleanBot = String(botName ?? '').trim();
+  const cleanFilter = String(preferredWorkersFilter ?? '').trim().toLowerCase();
   if (!clean) {
     return { ok: false, markdown: '⚠️ 请指定子 Worker 序号或 Dispatch ID（例如 `/workers show 1`）。' };
   }
@@ -1203,20 +1804,87 @@ async function resolveDispatchIdOrError({
   const strippedNum = clean.replace(/^#/, '');
   const isNumericIndex = /^\d+$/.test(strippedNum);
 
-  // 若用户在当前通道刚查看过带过滤的 `/workers active|reclaimable` 列表，按序号操作严格绑定上次所见快照，绝不跨筛选错指其他 Worker
-  if (isNumericIndex && Array.isArray(preferredWorkers) && preferredWorkers.length > 0) {
-    const idx = Number(strippedNum);
-    const hit = preferredWorkers.find((w) => w.index === idx);
-    if (hit) {
-      return { ok: true, dispatchId: hit.dispatchId, workerRow: hit };
+  // 仅当上一轮 `/workers <state>` 使用了状态过滤时传入 preferredWorkers，按序号操作严格绑定该次过滤快照（含 0 条空快照防误触全量列表）
+  if (isNumericIndex && Array.isArray(preferredWorkers)) {
+    const scopeMatchedCache = !cleanBot || preferredWorkers.every(
+      (w) => !w?.botName || String(w.botName).toLowerCase() === cleanBot.toLowerCase(),
+    );
+    if (scopeMatchedCache) {
+      const filterCmd = cleanFilter ? `/workers ${cleanFilter}` : '/workers';
+      if (preferredWorkers.length === 0) {
+        return {
+          ok: false,
+          markdown: `⚠️ 上次 \`${filterCmd}\` 筛选结果为空（共 0 个），请发送 \`/workers\` 切回全部列表或直接指定 Dispatch ID。`,
+        };
+      }
+      const idx = Number(strippedNum);
+      const hit = preferredWorkers.find((w) => w.index === idx);
+      if (hit) {
+        return { ok: true, dispatchId: hit.dispatchId, workerRow: hit };
+      }
+      return {
+        ok: false,
+        markdown: `⚠️ 序号 \`#${idx}\` 超出上次 \`${filterCmd}\` 筛选列表范围（共 ${preferredWorkers.length} 个），请发送 \`/workers\` 切回全部列表或直接指定 Dispatch ID。`,
+      };
+    }
+  }
+
+  const listed = await listOrcaWorkers({
+    botName: cleanBot,
+    botWorktreePath,
+    knownBots,
+    botScope,
+    knownSecrets,
+    runCli,
+  });
+  const activeScope = listed.botScope || botScope || { scoped: false, ok: true };
+
+  if (activeScope.scoped) {
+    if (!listed.ok) {
+      return { ok: false, markdown: listed.markdown };
+    }
+    const safeBotLabel = scrubSecrets(activeScope.botName, knownSecrets);
+    if (listed.workers.length > 0) {
+      const resolved = resolveTargetWorker(listed.workers, clean);
+      if (resolved.ok) {
+        return { ok: true, dispatchId: resolved.worker.dispatchId, workerRow: resolved.worker };
+      }
+      if (!/^(?:ctx|disp|dispatch|wrk|worker)_[A-Za-z0-9_-]+$/i.test(clean)) {
+        return { ok: false, markdown: `⚠️ ${resolved.error}` };
+      }
+    } else if (!/^(?:ctx|disp|dispatch|wrk|worker)_[A-Za-z0-9_-]+$/i.test(clean)) {
+      return { ok: false, markdown: `ℹ️ 当前 Bot「${safeBotLabel}」下没有任何子 Worker 派发记录。` };
+    }
+
+    // 显式指定 dispatchId 但未出现在当前 Bot 的 worker-list 中：
+    //   1) 若已在全局 worker-list 中确认归属其他 Bot，直接拒绝；
+    //   2) 仅对无受管终端的 context-only 手动 dispatch，经 worker-show 校验 dispatch.run_id 归属当前 Bot Run 才放行。
+    if (listed.excludedDispatchIds?.has(clean.toLowerCase())) {
+      return {
+        ok: false,
+        denied: true,
+        markdown: `🔒 子 Worker \`${clean}\` 不属于当前 Bot「${safeBotLabel}」的编排任务，已拒绝跨 Bot 操作。`,
+      };
+    }
+    if (activeScope.authorizedRunIds?.size > 0) {
+      const probe = await runCli(['orchestration', 'worker-show', '--dispatch', clean, '--json']);
+      if (probe.ok) {
+        const probeRoot = unwrapPayload(parseLooseJson(probe.stdout)) || {};
+        const probeRunId = String(
+          probeRoot?.dispatch?.run_id ?? probeRoot?.dispatch?.runId ?? probeRoot?.runId ?? '',
+        ).trim();
+        if (probeRunId && activeScope.authorizedRunIds.has(probeRunId)) {
+          return { ok: true, dispatchId: clean, workerRow: null, prefetchedShow: probe };
+        }
+      }
     }
     return {
       ok: false,
-      markdown: `⚠️ 序号 \`#${idx}\` 超出上次 \`/workers\` 列表范围（共 ${preferredWorkers.length} 个），请重新发送 \`/workers\` 刷新列表或直接指定 Dispatch ID。`,
+      denied: true,
+      markdown: `🔒 未在当前 Bot「${safeBotLabel}」的编排任务中找到子 Worker \`${clean}\`（或无权跨 Bot 操作）。`,
     };
   }
 
-  const listed = await listOrcaWorkers({ knownSecrets, runCli });
   if (listed.ok && listed.workers.length > 0) {
     const resolved = resolveTargetWorker(listed.workers, clean);
     if (resolved.ok) {
@@ -1239,13 +1907,29 @@ async function resolveDispatchIdOrError({
 export async function inspectOrcaWorker({
   target,
   preferredWorkers = null,
+  preferredWorkersFilter = '',
+  botName = '',
+  botWorktreePath = '',
+  knownBots = null,
+  botScope = null,
   knownSecrets = [],
   runCli = defaultOrcaCliExecutor,
 } = {}) {
-  const resolved = await resolveDispatchIdOrError({ target, preferredWorkers, knownSecrets, runCli });
+  const resolved = await resolveDispatchIdOrError({
+    target,
+    preferredWorkers,
+    preferredWorkersFilter,
+    botName,
+    botWorktreePath,
+    knownBots,
+    botScope,
+    knownSecrets,
+    runCli,
+  });
   if (!resolved.ok) return resolved;
 
-  const res = await runCli(['orchestration', 'worker-show', '--dispatch', resolved.dispatchId, '--json']);
+  const res = resolved.prefetchedShow
+    || await runCli(['orchestration', 'worker-show', '--dispatch', resolved.dispatchId, '--json']);
   if (!res.ok) {
     return {
       ok: false,
@@ -1321,12 +2005,27 @@ function formatTranscriptMessages(messages = [], knownSecrets = []) {
 export async function readOrcaWorkerOutput({
   target,
   preferredWorkers = null,
+  preferredWorkersFilter = '',
+  botName = '',
+  botWorktreePath = '',
+  knownBots = null,
+  botScope = null,
   limit = 30,
   maxChars = 2400,
   knownSecrets = [],
   runCli = defaultOrcaCliExecutor,
 } = {}) {
-  const resolved = await resolveDispatchIdOrError({ target, preferredWorkers, knownSecrets, runCli });
+  const resolved = await resolveDispatchIdOrError({
+    target,
+    preferredWorkers,
+    preferredWorkersFilter,
+    botName,
+    botWorktreePath,
+    knownBots,
+    botScope,
+    knownSecrets,
+    runCli,
+  });
   if (!resolved.ok) return resolved;
 
   const safeLimit = Math.max(5, Math.min(120, Number(limit) || 30));
@@ -1397,10 +2096,25 @@ export async function readOrcaWorkerOutput({
 export async function stopOrcaWorker({
   target,
   preferredWorkers = null,
+  preferredWorkersFilter = '',
+  botName = '',
+  botWorktreePath = '',
+  knownBots = null,
+  botScope = null,
   knownSecrets = [],
   runCli = defaultOrcaCliExecutor,
 } = {}) {
-  const resolved = await resolveDispatchIdOrError({ target, preferredWorkers, knownSecrets, runCli });
+  const resolved = await resolveDispatchIdOrError({
+    target,
+    preferredWorkers,
+    preferredWorkersFilter,
+    botName,
+    botWorktreePath,
+    knownBots,
+    botScope,
+    knownSecrets,
+    runCli,
+  });
   if (!resolved.ok) return resolved;
 
   const res = await runCli(['orchestration', 'worker-stop', '--dispatch', resolved.dispatchId, '--json']);
@@ -1445,10 +2159,25 @@ export async function stopOrcaWorker({
 export async function releaseOrcaWorker({
   target,
   preferredWorkers = null,
+  preferredWorkersFilter = '',
+  botName = '',
+  botWorktreePath = '',
+  knownBots = null,
+  botScope = null,
   knownSecrets = [],
   runCli = defaultOrcaCliExecutor,
 } = {}) {
-  const resolved = await resolveDispatchIdOrError({ target, preferredWorkers, knownSecrets, runCli });
+  const resolved = await resolveDispatchIdOrError({
+    target,
+    preferredWorkers,
+    preferredWorkersFilter,
+    botName,
+    botWorktreePath,
+    knownBots,
+    botScope,
+    knownSecrets,
+    runCli,
+  });
   if (!resolved.ok) return resolved;
 
   const res = await runCli(['orchestration', 'worker-release', '--dispatch', resolved.dispatchId, '--json']);
@@ -1549,7 +2278,7 @@ export function buildWorkersControlCard({
 export function buildWorkersHelpMarkdown() {
   return [
     '### 👷 `/workers` 子 Worker 编排管控用法（仅本人单聊）',
-    '- `/workers`（或 `/workers active`、`/workers reclaimable`）：查看子 Worker 列表、终端资源计数与快捷控制卡片',
+    '- `/workers`（或 `/workers active`、`/workers reclaimable`）：查看当前绑定 Bot 的子 Worker 列表、终端资源计数与快捷控制卡片',
     '- `/workers show <序号或dispatchId>`：查看 Worker 阶段与三态人工交互等待探测（`agentWait`）',
     '- `/workers read <序号或dispatchId> [行数]`：读取子 Worker 最新对话转录或终端输出尾部（已自动脱敏）',
     '- `/workers stop <序号或dispatchId>`：安全中止指定子 Worker（不删工作区与其他终端）',

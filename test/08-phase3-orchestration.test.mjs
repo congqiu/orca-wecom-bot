@@ -1192,6 +1192,14 @@ describe('Phase 3：手机端编排决策门禁审批 (/gates + 后台主动推�
         if (args[0] === 'bot' && args[1] === 'list') {
           return { ok: true, code: 0, stdout: JSON.stringify({ bots: [{ id: 'b1', name: 'Coordinator', path: '/tmp/coord' }] }), stderr: '' };
         }
+        if (args[0] === 'terminal' && args[1] === 'list') {
+          return {
+            ok: true,
+            code: 0,
+            stdout: JSON.stringify({ result: { terminals: [{ handle: 'term_int_coord', worktreePath: '/tmp/coord' }] } }),
+            stderr: '',
+          };
+        }
         if (args[0] === 'orchestration' && args[1] === 'run-list') {
           return {
             ok: true,
@@ -1314,13 +1322,18 @@ describe('Phase 3：手机端编排决策门禁审批 (/gates + 后台主动推�
       assert.equal(intGates[0].status, 'resolved');
       assert.equal(intGates[0].resolution, '批准切换', '缓存淘汰后点击 ~digest24 卡片仍须精准反查超长 gateId 并还原选项文本');
 
-      // (c) 用户先执行 `/workers active`（展示 #1 ctx_active_second），随后执行 `/workers stop 1`：必须命中 ctx_active_second 而非全局第 1 项 ctx_reclaim_first！
+      // (c) 过滤快照与实时查询边界：
+      //     1) `/workers active`（展示 #1 ctx_active_second）记录 lastWorkersFilter='active' → `/workers stop 1` 严格命中 ctx_active_second；
+      //     2) 过滤状态下越界序号 `/workers stop 3` 显式提示超出 `/workers active` 筛选范围；
+      //     3) 空结果过滤 `/workers retained`（0 条）后 `/workers stop 1` 绝不回落误停全量列表 #1；
+      //     4) 无过滤 `/workers` 清空 lastWorkersFilter，后续后台新派发第 3 个 Worker (`ctx_late_third`) 后直接发 `/workers stop 3` 走实时查询命中。
       sock.emitServerFrame({
         cmd: 'aibot_msg_callback',
         headers: { req_id: 'cb_workers_active_only' },
         body: { msgid: 'm_reg_w_act', chattype: 'single', from: { userid: 'alex' }, msgtype: 'text', text: { content: '/workers active' } },
       });
       await flushAsync(40);
+      assert.equal(ch.lastWorkersFilter, 'active');
       sock.emitServerFrame({
         cmd: 'aibot_msg_callback',
         headers: { req_id: 'cb_workers_stop_filtered_1' },
@@ -1329,13 +1342,587 @@ describe('Phase 3：手机端编排决策门禁审批 (/gates + 后台主动推�
       await flushAsync(40);
       assert.deepEqual(stoppedDispatchIds, ['ctx_active_second'], '过滤列表后按序号 #1 操作必须严格绑定用户刚看到的 active 列表快照');
 
-      // (d) 切换通道 Owner (`alex` -> `bob`) 时必须清空 notifiedGateIds，新 Owner 可立即收到当前剩余 3 个未决门禁的主动推卡
+      sock.emitServerFrame({
+        cmd: 'aibot_msg_callback',
+        headers: { req_id: 'cb_workers_stop_filtered_oob' },
+        body: { msgid: 'm_reg_w_oob', chattype: 'single', from: { userid: 'alex' }, msgtype: 'text', text: { content: '/workers stop 3' } },
+      });
+      await flushAsync(40);
+      const oobFilteredMd = sock.sentFrames.find(
+        (f) => f.headers?.req_id === 'cb_workers_stop_filtered_oob' && f.body?.stream?.finish === true,
+      )?.body?.stream?.content || '';
+      assert.ok(oobFilteredMd.includes('/workers active') && oobFilteredMd.includes('#3'), '过滤态越界序号必须指明当前 active 过滤上下文');
+
+      sock.emitServerFrame({
+        cmd: 'aibot_msg_callback',
+        headers: { req_id: 'cb_workers_empty_filter' },
+        body: { msgid: 'm_reg_w_emp', chattype: 'single', from: { userid: 'alex' }, msgtype: 'text', text: { content: '/workers retained' } },
+      });
+      await flushAsync(40);
+      assert.equal(ch.lastWorkersFilter, 'retained');
+      assert.equal(ch.lastWorkersList.length, 0);
+      sock.emitServerFrame({
+        cmd: 'aibot_msg_callback',
+        headers: { req_id: 'cb_workers_stop_after_empty_filter' },
+        body: { msgid: 'm_reg_w_emp_s1', chattype: 'single', from: { userid: 'alex' }, msgtype: 'text', text: { content: '/workers stop 1' } },
+      });
+      await flushAsync(40);
+      assert.deepEqual(stoppedDispatchIds, ['ctx_active_second'], '0 条结果的过滤快照下发 /workers stop 1 绝不能静默误停全量列表 #1');
+
+      sock.emitServerFrame({
+        cmd: 'aibot_msg_callback',
+        headers: { req_id: 'cb_workers_unfiltered_reset' },
+        body: { msgid: 'm_reg_w_all', chattype: 'single', from: { userid: 'alex' }, msgtype: 'text', text: { content: '/workers' } },
+      });
+      await flushAsync(40);
+      assert.equal(ch.lastWorkersFilter, '');
+      assert.equal(ch.lastWorkersList.length, 0, '无状态过滤的默认 /workers 不得驻留过期快照锁死后续实时序号查询');
+
+      intWorkers.push({
+        dispatchId: 'ctx_4a8b1c2d9e0f',
+        taskId: 'task_late_3',
+        runId: 'run_int',
+        workerState: 'running',
+        terminalState: 'active',
+      });
+      sock.emitServerFrame({
+        cmd: 'aibot_msg_callback',
+        headers: { req_id: 'cb_workers_live_idx_3' },
+        body: { msgid: 'm_reg_w_live3', chattype: 'single', from: { userid: 'alex' }, msgtype: 'text', text: { content: '/workers stop 3' } },
+      });
+      await flushAsync(40);
+      assert.deepEqual(
+        stoppedDispatchIds,
+        ['ctx_active_second', 'ctx_4a8b1c2d9e0f'],
+        '默认 /workers 后新派发的 #3 Worker 无需重刷列表即可按序号实时命中',
+      );
+
+      // 补充校验 12 位 shortId 前缀（如 ctx_4a8b1c2d）可直接经 resolveDispatchIdOrError 命中完整 dispatchId
+      sock.emitServerFrame({
+        cmd: 'aibot_msg_callback',
+        headers: { req_id: 'cb_workers_shortid_12' },
+        body: { msgid: 'm_reg_w_sid12', chattype: 'single', from: { userid: 'alex' }, msgtype: 'text', text: { content: '/workers stop ctx_4a8b1c2d' } },
+      });
+      await flushAsync(40);
+      assert.deepEqual(stoppedDispatchIds, ['ctx_active_second', 'ctx_4a8b1c2d9e0f', 'ctx_4a8b1c2d9e0f']);
+
+      // 先挂回 active 过滤态再切换 Owner，验证 setOwner 同时清空 lastWorkersList 与 lastWorkersFilter
+      sock.emitServerFrame({
+        cmd: 'aibot_msg_callback',
+        headers: { req_id: 'cb_workers_rearm_filter' },
+        body: { msgid: 'm_reg_w_rearm', chattype: 'single', from: { userid: 'alex' }, msgtype: 'text', text: { content: '/workers active' } },
+      });
+      await flushAsync(40);
+      assert.equal(ch.lastWorkersFilter, 'active');
+
+      // (d) 切换通道 Owner (`alex` -> `bob`) 时必须清空 notifiedGateIds 与过滤快照，新 Owner 可立即收到当前剩余 3 个未决门禁的主动推卡
       await svc.dispatchPanelRpc('wecom-bot.channel.setOwner', { id: created.id, userId: 'bob' });
       assert.equal(ch.notifiedGateIds.size, 0);
       assert.equal(ch.lastWorkersList.length, 0);
+      assert.equal(ch.lastWorkersFilter, '');
       clock += 20_000;
       const bobPoll = await svc.pollPendingDecisionGates();
       assert.equal(bobPoll.pushed, 3, '新任 Owner 必须立即收到剩余 3 个未决门禁卡片');
+    } finally {
+      await svc.stop();
+    }
+  });
+
+  test('多 Bot / 多 Owner 编排权限隔离（channel -> botName -> Run/Worker）与门禁完成卡重复点击幂等性（零模型队列污染）', async () => {
+    // 1) 单元校验：所有门禁 `:done` 事件键均被显式识别为 `{ done: true }`，不再返回 null
+    assert.deepEqual(
+      parseGateCardEventKey(`${ORCHESTRATION_CARD_KEYS.GATE_SUBMIT_PREFIX}done`),
+      { mode: 'submit', gateId: 'done', gateDigest: '', truncated: false, done: true },
+    );
+    assert.deepEqual(
+      parseGateCardEventKey(`${ORCHESTRATION_CARD_KEYS.GATE_APPROVE_PREFIX}done`),
+      { mode: 'approve', gateId: 'done', gateDigest: '', truncated: false, done: true },
+    );
+    assert.deepEqual(
+      parseGateCardEventKey(`${ORCHESTRATION_CARD_KEYS.GATE_REJECT_PREFIX}done`),
+      { mode: 'reject', gateId: 'done', gateDigest: '', truncated: false, done: true },
+    );
+
+    FakeWebSocket.instances = [];
+    FakeWebSocket.autoAuthReject = false;
+    let clock = 1_840_000_000_000;
+    const host = createFakeOrcaHost({ initialWorkspace: { displayName: 'bot-a', branch: '' } });
+
+    const botsDb = [
+      { id: 'bot_a', name: 'BotA', workspaceId: 'folder:fw_a', path: '/ws/bot-a' },
+      { id: 'bot_b', name: 'BotB', workspaceId: 'folder:fw_b', path: '/ws/bot-b' },
+    ];
+    const terminalsDb = [
+      { handle: 'term_coord_a', worktreeId: 'folder:fw_a', worktreePath: '/ws/bot-a', tabId: 'tab_a', leafId: 'leaf_a' },
+      { handle: 'term_coord_b', worktreeId: 'folder:fw_b', worktreePath: '/ws/bot-b', tabId: 'tab_b', leafId: 'leaf_b' },
+      { handle: 'term_proj_x', worktreeId: 'repo_x::/ws/proj-x', worktreePath: '/ws/proj-x', tabId: 'tab_x', leafId: 'leaf_x' },
+    ];
+    const runsDb = [
+      { id: 'run_a', objective: 'BotA 专属支付核心编排', coordinator_handle: 'term_coord_a', coordinator_pane_key: 'tab_a:leaf_a' },
+      { id: 'run_b', objective: 'BotB 专属数据仓库编排', coordinator_handle: 'term_coord_b', coordinator_pane_key: 'tab_b:leaf_b' },
+      { id: 'run_x', objective: '未绑定桌面项目编排', coordinator_handle: 'term_proj_x', coordinator_pane_key: 'tab_x:leaf_x' },
+    ];
+    const gatesDb = [
+      {
+        id: 'gate_only_a',
+        run_id: 'run_a',
+        task_id: 'task_pay_a',
+        question: 'BotA：是否执行支付账本切换？',
+        options: JSON.stringify(['确认切换账本', '回滚保持观察']),
+        status: 'pending',
+        resolution: '',
+      },
+      {
+        id: 'gate_only_x',
+        run_id: 'run_x',
+        task_id: 'task_proj_x',
+        question: 'ProjX：无关项目的待审批门禁',
+        status: 'pending',
+        resolution: '',
+      },
+    ];
+    const workersDb = [
+      {
+        dispatchId: 'ctx_worker_a1',
+        taskId: 'task_a_mig',
+        runId: 'run_a',
+        workerState: 'ready',
+        dispatchStatus: 'dispatched',
+        agentTerminalHandle: 'term_sub_a1',
+        terminalState: 'active',
+        transcript: 'BotA 机密迁移日志 payload_a',
+      },
+      {
+        dispatchId: 'ctx_worker_b1',
+        taskId: 'task_b_etl',
+        runId: 'run_b',
+        workerState: 'settled',
+        dispatchStatus: 'completed',
+        agentTerminalHandle: 'term_sub_b1',
+        terminalState: 'reclaimable',
+        transcript: 'BotB 数仓同步日志 payload_b',
+      },
+      {
+        dispatchId: 'ctx_worker_x1',
+        taskId: 'task_x_ci',
+        runId: 'run_x',
+        workerState: 'ready',
+        dispatchStatus: 'dispatched',
+        agentTerminalHandle: 'term_sub_x1',
+        terminalState: 'active',
+        transcript: 'ProjX 无关日志 payload_x',
+      },
+    ];
+    const manualContextOnlyDispatch = {
+      id: 'ctx_manual_a2',
+      run_id: 'run_a',
+      task_id: 'task_a_manual',
+      status: 'dispatched',
+    };
+
+    let agentSendCount = 0;
+    let gateResolveCalls = 0;
+    const stoppedDispatches = [];
+    const releasedDispatches = [];
+
+    const svc = new WeComBotService({
+      orca: host,
+      WebSocketImpl: FakeWebSocket,
+      now: () => clock,
+      followUpIntervalMs: 0,
+      gateProbeIntervalMs: 15_000,
+      streamPollMs: 0,
+      runCli: async (args) => {
+        if (args[0] === 'bot' && args[1] === 'list') {
+          return { ok: true, code: 0, stdout: JSON.stringify({ bots: botsDb }), stderr: '' };
+        }
+        if (args[0] === 'bot' && args[1] === 'chats') {
+          const bIdx = args.indexOf('--bot');
+          const bName = bIdx >= 0 ? args[bIdx + 1] : '';
+          const bot = botsDb.find((b) => b.name.toLowerCase() === String(bName).toLowerCase());
+          if (!bot) return { ok: false, code: 1, stdout: '', stderr: 'bot not found' };
+          return {
+            ok: true,
+            code: 0,
+            stdout: JSON.stringify({
+              homeChatId: `home_${bot.id}`,
+              workspaceSelector: `path:${bot.path}`,
+              chats: [{ id: `home_${bot.id}`, title: 'Home Chat', isHome: true }],
+            }),
+            stderr: '',
+          };
+        }
+        if (args[0] === 'terminal' && args[1] === 'list') {
+          // 故意返回全量终端列表以同时验证客户端侧 worktreePath/worktreeId 归属强校验
+          return { ok: true, code: 0, stdout: JSON.stringify({ result: { terminals: terminalsDb } }), stderr: '' };
+        }
+        if (args[0] === 'orchestration' && args[1] === 'run-list') {
+          return { ok: true, code: 0, stdout: JSON.stringify({ result: { runs: runsDb, nextCursor: null } }), stderr: '' };
+        }
+        if (args[0] === 'orchestration' && args[1] === 'run-current') {
+          const h = args[args.indexOf('--from') + 1];
+          const hit = runsDb.find((r) => r.coordinator_handle === h) || null;
+          return { ok: true, code: 0, stdout: JSON.stringify({ result: { run: hit } }), stderr: '' };
+        }
+        if (args[0] === 'orchestration' && args[1] === 'gate-list') {
+          const runId = args[args.indexOf('--run') + 1];
+          const pendingOnly = args.includes('pending');
+          const rows = gatesDb.filter((g) => g.run_id === runId && (!pendingOnly || g.status === 'pending'));
+          return { ok: true, code: 0, stdout: JSON.stringify({ result: { gates: rows } }), stderr: '' };
+        }
+        if (args[0] === 'orchestration' && args[1] === 'gate-resolve') {
+          gateResolveCalls += 1;
+          const gid = args[args.indexOf('--id') + 1];
+          const from = args[args.indexOf('--from') + 1];
+          const resText = args[args.indexOf('--resolution') + 1];
+          const gate = gatesDb.find((g) => g.id === gid);
+          const ownerRun = runsDb.find((r) => r.id === gate?.run_id);
+          if (!gate || !ownerRun || ownerRun.coordinator_handle !== from) {
+            return { ok: false, code: 1, stdout: '', stderr: 'unauthorized_or_not_found' };
+          }
+          gate.status = 'resolved';
+          gate.resolution = resText;
+          return { ok: true, code: 0, stdout: JSON.stringify({ result: { gate } }), stderr: '' };
+        }
+        if (args[0] === 'orchestration' && args[1] === 'worker-list') {
+          const tsIdx = args.indexOf('--terminal-state');
+          const filterTs = tsIdx >= 0 ? args[tsIdx + 1] : '';
+          const rows = filterTs ? workersDb.filter((w) => w.terminalState === filterTs) : workersDb;
+          return {
+            ok: true,
+            code: 0,
+            stdout: JSON.stringify({ result: { workers: rows, counts: { active: 2, reclaimable: 1 } } }),
+            stderr: '',
+          };
+        }
+        if (args[0] === 'orchestration' && args[1] === 'worker-show') {
+          const dispId = args[args.indexOf('--dispatch') + 1];
+          if (dispId === manualContextOnlyDispatch.id) {
+            return {
+              ok: true,
+              code: 0,
+              stdout: JSON.stringify({
+                result: {
+                  dispatch: manualContextOnlyDispatch,
+                  worker: { state: 'unsupervised', stage: 'dispatched', agent_terminal_handle: 'term_manual_a' },
+                  observation: { agentWait: null },
+                },
+              }),
+              stderr: '',
+            };
+          }
+          const hit = workersDb.find((w) => w.dispatchId === dispId);
+          if (!hit) return { ok: false, code: 1, stdout: '', stderr: 'not found' };
+          return {
+            ok: true,
+            code: 0,
+            stdout: JSON.stringify({
+              result: {
+                dispatch: { id: hit.dispatchId, run_id: hit.runId, task_id: hit.taskId, status: hit.dispatchStatus },
+                worker: { state: hit.workerState, stage: 'running', agent_terminal_handle: hit.agentTerminalHandle },
+                observation: { agentWait: null },
+              },
+            }),
+            stderr: '',
+          };
+        }
+        if (args[0] === 'orchestration' && args[1] === 'worker-read') {
+          const dispId = args[args.indexOf('--dispatch') + 1];
+          const hit = workersDb.find((w) => w.dispatchId === dispId);
+          if (!hit) return { ok: false, code: 1, stdout: '', stderr: 'not found' };
+          return {
+            ok: true,
+            code: 0,
+            stdout: JSON.stringify({
+              result: { dispatchId: dispId, source: 'terminal', terminal: { tail: [hit.transcript], status: 'running' } },
+            }),
+            stderr: '',
+          };
+        }
+        if (args[0] === 'orchestration' && args[1] === 'worker-stop') {
+          const dispId = args[args.indexOf('--dispatch') + 1];
+          stoppedDispatches.push(dispId);
+          return { ok: true, code: 0, stdout: JSON.stringify({ result: { dispatchId: dispId, state: 'stopped', processAction: 'closed' } }), stderr: '' };
+        }
+        if (args[0] === 'orchestration' && args[1] === 'worker-release') {
+          const dispId = args[args.indexOf('--dispatch') + 1];
+          releasedDispatches.push(dispId);
+          return { ok: true, code: 0, stdout: JSON.stringify({ result: { dispatchId: dispId, state: 'released', processAction: 'closed' } }), stderr: '' };
+        }
+        if (args[0] === 'agent' && args[1] === 'send') {
+          agentSendCount += 1;
+        }
+        return { ok: true, code: 0, stdout: '{}', stderr: '' };
+      },
+    });
+    await svc.start();
+
+    try {
+      const chARes = await svc.dispatchPanelRpc('wecom-bot.channel.create', {
+        botName: 'BotA',
+        botId: 'aib_iso_a',
+        secret: 'sec_iso_a',
+        sessionMode: 'personal',
+        allowedUsers: 'alice',
+      });
+      await svc.dispatchPanelRpc('wecom-bot.channel.setOwner', { id: chARes.id, userId: 'alice' });
+
+      const chBRes = await svc.dispatchPanelRpc('wecom-bot.channel.create', {
+        botName: 'BotB',
+        botId: 'aib_iso_b',
+        secret: 'sec_iso_b',
+        sessionMode: 'personal',
+        allowedUsers: 'bob',
+      });
+      await svc.dispatchPanelRpc('wecom-bot.channel.setOwner', { id: chBRes.id, userId: 'bob' });
+      await flushAsync(30);
+
+      const sockA = FakeWebSocket.instances[0];
+      const sockB = FakeWebSocket.instances[1];
+      const chA = svc.channels.get(chARes.id);
+      const chB = svc.channels.get(chBRes.id);
+
+      // 2) 后台门禁主动推送隔离：BotA 的门禁 gate_only_a 仅推给 alice (sockA)，bob (sockB) 零误收，且未绑定项目 gate_only_x 不外泄
+      const pollOut = await svc.pollPendingDecisionGates();
+      assert.equal(pollOut.pushed, 1);
+
+      const aliceGateCards = sockA.sentFrames.filter(
+        (f) => f.cmd === 'aibot_send_msg' && f.body?.template_card?.source?.desc === 'WeCom Bot · 编排决策门禁',
+      );
+      const bobGateCards = sockB.sentFrames.filter(
+        (f) => f.cmd === 'aibot_send_msg' && f.body?.template_card?.source?.desc === 'WeCom Bot · 编排决策门禁',
+      );
+      assert.equal(aliceGateCards.length, 1, 'BotA Owner alice 应且仅应收到 BotA 的 1 张待审批门禁卡');
+      assert.equal(bobGateCards.length, 0, 'BotB Owner bob 绝不能收到 BotA 或无关项目的门禁卡');
+
+      // 3) bob 在 BotB 通道尝试枚举 /gates、跨 Bot 裁决 gate_only_a、伪造门禁卡片点击：全部严格拦截且零状态篡改
+      sockB.emitServerFrame({
+        cmd: 'aibot_msg_callback',
+        headers: { req_id: 'cb_bob_gates' },
+        body: { msgid: 'm_iso_b1', chattype: 'single', from: { userid: 'bob' }, msgtype: 'text', text: { content: '/gates all' } },
+      });
+      sockB.emitServerFrame({
+        cmd: 'aibot_msg_callback',
+        headers: { req_id: 'cb_bob_hijack_gate' },
+        body: { msgid: 'm_iso_b2', chattype: 'single', from: { userid: 'bob' }, msgtype: 'text', text: { content: '/gates approve gate_only_a' } },
+      });
+      sockB.emitServerFrame({
+        cmd: 'aibot_event_callback',
+        headers: { req_id: 'ev_bob_forged_gate_card' },
+        body: {
+          msgid: 'm_iso_b3',
+          aibotid: 'aib_iso_b',
+          chattype: 'single',
+          from: { userid: 'bob' },
+          msgtype: 'event',
+          event: {
+            eventtype: 'template_card_event',
+            template_card_event: {
+              card_type: 'button_interaction',
+              event_key: `${ORCHESTRATION_CARD_KEYS.GATE_APPROVE_PREFIX}gate_only_a`,
+              task_id: 'forged_gate_tid',
+            },
+          },
+        },
+      });
+      await flushAsync(60);
+
+      const bobGatesText = sockB.sentFrames.find(
+        (f) => f.headers?.req_id === 'cb_bob_gates' && f.body?.stream?.finish === true,
+      )?.body?.stream?.content || '';
+      assert.ok(
+        bobGatesText.includes('共 0 个') && !bobGatesText.includes('gate_only_a') && !bobGatesText.includes('gate_only_x'),
+        'BotB /gates all 不得暴露其他 Bot 门禁',
+      );
+      const bobHijackGateText = sockB.sentFrames.find(
+        (f) => f.headers?.req_id === 'cb_bob_hijack_gate' && f.body?.stream?.finish === true,
+      )?.body?.stream?.content || '';
+      assert.ok(bobHijackGateText.includes('🔒'), '跨 Bot 命令行裁决门禁必须显式拒绝');
+      assert.equal(gatesDb[0].status, 'pending', 'BotB Owner 跨 Bot 攻击绝不能修改 BotA 门禁状态');
+      assert.equal(gateResolveCalls, 0);
+
+      // 4) bob 在 BotB 通道执行 `/workers` 及跨 Bot 操作 BotA 的 Worker（show/read/stop/release + 卡片回调）：严格隔离
+      sockB.emitServerFrame({
+        cmd: 'aibot_msg_callback',
+        headers: { req_id: 'cb_bob_workers_list' },
+        body: { msgid: 'm_iso_bw1', chattype: 'single', from: { userid: 'bob' }, msgtype: 'text', text: { content: '/workers' } },
+      });
+      for (const [reqId, mid, cmdTxt] of [
+        ['cb_bob_w_show_a', 'm_iso_bw2', '/workers show ctx_worker_a1'],
+        ['cb_bob_w_read_a', 'm_iso_bw3', '/workers read ctx_worker_a1'],
+        ['cb_bob_w_stop_a', 'm_iso_bw4', '/workers stop ctx_worker_a1'],
+        ['cb_bob_w_rel_a', 'm_iso_bw5', '/workers release ctx_worker_a1'],
+        ['cb_bob_w_manual_a', 'm_iso_bw6', '/workers show ctx_manual_a2'],
+      ]) {
+        sockB.emitServerFrame({
+          cmd: 'aibot_msg_callback',
+          headers: { req_id: reqId },
+          body: { msgid: mid, chattype: 'single', from: { userid: 'bob' }, msgtype: 'text', text: { content: cmdTxt } },
+        });
+      }
+      sockB.emitServerFrame({
+        cmd: 'aibot_event_callback',
+        headers: { req_id: 'ev_bob_forged_worker_stop' },
+        body: {
+          msgid: 'm_iso_bw7',
+          aibotid: 'aib_iso_b',
+          chattype: 'single',
+          from: { userid: 'bob' },
+          msgtype: 'event',
+          event: {
+            eventtype: 'template_card_event',
+            template_card_event: {
+              card_type: 'button_interaction',
+              event_key: ORCHESTRATION_CARD_KEYS.WORKER_STOP,
+              task_id: 'forged_wrk_tid',
+              selected_items: {
+                selected_item: [
+                  { question_key: ORCHESTRATION_CARD_KEYS.WORKER_QUESTION_KEY, option_ids: { option_id: ['ctx_worker_a1'] } },
+                ],
+              },
+            },
+          },
+        },
+      });
+      await flushAsync(80);
+
+      const bobWorkersListMd = sockB.sentFrames.find(
+        (f) => f.headers?.req_id === 'cb_bob_workers_list' && f.body?.stream?.finish === true,
+      )?.body?.stream?.content || '';
+      assert.ok(
+        bobWorkersListMd.includes('ctx_worker_b1')
+        && bobWorkersListMd.includes('reclaimable=1')
+        && !bobWorkersListMd.includes('active=')
+        && !bobWorkersListMd.includes('ctx_worker_a1')
+        && !bobWorkersListMd.includes('ctx_worker_x1'),
+        'BotB /workers 仅列出归属 BotB 的 Worker 与终端计数，绝不混入全局或其他 Bot 数据',
+      );
+      for (const reqId of ['cb_bob_w_show_a', 'cb_bob_w_read_a', 'cb_bob_w_stop_a', 'cb_bob_w_rel_a', 'cb_bob_w_manual_a']) {
+        const txt = sockB.sentFrames.find((f) => f.headers?.req_id === reqId && f.body?.stream?.finish === true)?.body?.stream?.content || '';
+        assert.ok(txt.includes('🔒') && !txt.includes('payload_a') && !txt.includes('task_a_manual'), `${reqId} 必须严格拦截跨 Bot 访问`);
+      }
+      assert.deepEqual(stoppedDispatches, [], '跨 Bot stop 指令与伪造卡片均不得触发 worker-stop');
+      assert.deepEqual(releasedDispatches, [], '跨 Bot release 指令不得触发 worker-release');
+      assert.equal(chB.queue.tasks.length, 0);
+
+      // BotA Owner alice 在本通道可正常查询同属 run_a 的 context-only 手动派发实例 ctx_manual_a2
+      sockA.emitServerFrame({
+        cmd: 'aibot_msg_callback',
+        headers: { req_id: 'cb_alice_manual_show' },
+        body: { msgid: 'm_iso_a_m1', chattype: 'single', from: { userid: 'alice' }, msgtype: 'text', text: { content: '/workers show ctx_manual_a2' } },
+      });
+      await flushAsync(40);
+      const aliceManualShowMd = sockA.sentFrames.find(
+        (f) => f.headers?.req_id === 'cb_alice_manual_show' && f.body?.stream?.finish === true,
+      )?.body?.stream?.content || '';
+      assert.ok(aliceManualShowMd.includes('task_a_manual'), '同 Bot 归属的 context-only dispatch 允许本人正常查看');
+
+      // 5) Issue #2 回归：alice 首次点击门禁卡完成裁决 → 卡片按钮变为 `__wecom_gate:submit:done`；
+      //    随后连续重复点击完成卡（含缓存命中 + 缓存淘汰后 + approve:done + 残缺内置键），均静默/回执忽略，绝不向 chA.queue 排入模型回调任务！
+      const pushedGateCard = aliceGateCards[0].body.template_card;
+      sockA.emitServerFrame({
+        cmd: 'aibot_event_callback',
+        headers: { req_id: 'ev_alice_resolve_1' },
+        body: {
+          msgid: 'm_iso_a_ev1',
+          aibotid: 'aib_iso_a',
+          chattype: 'single',
+          from: { userid: 'alice' },
+          msgtype: 'event',
+          event: {
+            eventtype: 'template_card_event',
+            template_card_event: {
+              card_type: 'button_interaction',
+              event_key: pushedGateCard.button_list[0].key,
+              task_id: pushedGateCard.task_id,
+              selected_items: {
+                selected_item: [
+                  { question_key: ORCHESTRATION_CARD_KEYS.GATE_QUESTION_KEY, option_ids: { option_id: ['opt_0'] } },
+                ],
+              },
+            },
+          },
+        },
+      });
+      await flushAsync(50);
+
+      assert.equal(gatesDb[0].status, 'resolved');
+      assert.equal(gatesDb[0].resolution, '确认切换账本');
+      assert.equal(gateResolveCalls, 1);
+
+      const resolvedUpdateFrame = sockA.sentFrames.find(
+        (f) => f.cmd === 'aibot_respond_update_msg' && f.headers?.req_id === 'ev_alice_resolve_1',
+      );
+      assert.ok(Boolean(resolvedUpdateFrame));
+      const doneKey = resolvedUpdateFrame.body.template_card.button_list[0].key;
+      assert.equal(doneKey, `${ORCHESTRATION_CARD_KEYS.GATE_SUBMIT_PREFIX}done`);
+
+      const msgFramesBeforeRepeat = sockA.sentFrames.filter((f) => f.cmd === 'aibot_send_msg').length;
+
+      // 重复点击 #1：sentCards 缓存仍在
+      sockA.emitServerFrame({
+        cmd: 'aibot_event_callback',
+        headers: { req_id: 'ev_alice_done_repeat_1' },
+        body: {
+          msgid: 'm_iso_a_done_1',
+          aibotid: 'aib_iso_a',
+          chattype: 'single',
+          from: { userid: 'alice' },
+          msgtype: 'event',
+          event: {
+            eventtype: 'template_card_event',
+            template_card_event: {
+              card_type: 'button_interaction',
+              event_key: doneKey,
+              task_id: pushedGateCard.task_id,
+            },
+          },
+        },
+      });
+      await flushAsync(40);
+
+      // 重复点击 #2：sentCards 缓存已淘汰清空 + approve:done + 残缺内置前缀 `__wecom_gate:submit:`
+      chA.sentCards.clear();
+      for (const [idx, keyCandidate] of [
+        [2, doneKey],
+        [3, `${ORCHESTRATION_CARD_KEYS.GATE_APPROVE_PREFIX}done`],
+        [4, ORCHESTRATION_CARD_KEYS.GATE_SUBMIT_PREFIX],
+      ]) {
+        sockA.emitServerFrame({
+          cmd: 'aibot_event_callback',
+          headers: { req_id: `ev_alice_done_repeat_${idx}` },
+          body: {
+            msgid: `m_iso_a_done_${idx}`,
+            aibotid: 'aib_iso_a',
+            chattype: 'single',
+            from: { userid: 'alice' },
+            msgtype: 'event',
+            event: {
+              eventtype: 'template_card_event',
+              template_card_event: {
+                card_type: 'button_interaction',
+                event_key: keyCandidate,
+                task_id: pushedGateCard.task_id,
+              },
+            },
+          },
+        });
+      }
+      await flushAsync(50);
+
+      assert.equal(chA.queue.tasks.length, 0, '重复点击完成卡绝不能排入 [企业微信模板卡片交互回调] 模型任务');
+      assert.equal(agentSendCount, 0, '重复点击完成卡绝不能触发 orca agent send');
+      assert.equal(gateResolveCalls, 1, '重复点击完成卡绝不能重复调用 gate-resolve');
+      assert.equal(
+        sockA.sentFrames.filter((f) => f.cmd === 'aibot_send_msg').length,
+        msgFramesBeforeRepeat,
+        '重复点击完成卡绝不能额外刷屏推送新聊天消息',
+      );
+      assert.ok(
+        sockA.sentFrames.some((f) => f.cmd === 'aibot_respond_update_msg' && f.headers?.req_id === 'ev_alice_done_repeat_1')
+        && sockA.sentFrames.some((f) => f.cmd === 'aibot_respond_update_msg' && f.headers?.req_id === 'ev_alice_done_repeat_2'),
+        '点击门禁完成卡应直接返回原位卡片成功回执',
+      );
     } finally {
       await svc.stop();
     }

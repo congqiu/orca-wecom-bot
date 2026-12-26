@@ -245,6 +245,7 @@ export class WeComBotService {
       ch.sentCards?.clear();
       ch.pairingRequests?.clear();
       ch.lastWorkersList = [];
+      ch.lastWorkersFilter = '';
     }
 
     await this.#notifyRebindChain.catch(() => {});
@@ -490,6 +491,7 @@ export class WeComBotService {
       pairingRequests: new Map(),
       notifiedGateIds: new Set(),
       lastWorkersList: [],
+      lastWorkersFilter: '',
       sessions: new Map(),
       sessionEpoch: 0,
       slotEpochs: new Map(),
@@ -947,15 +949,27 @@ export class WeComBotService {
     }
   }
 
-  #markGateNotifiedForOwner(ownerUserId, gateId) {
+  #markGateNotifiedForOwner(ownerUserId, gateId, botName = '') {
     const uid = String(ownerUserId ?? '').trim();
     const gid = String(gateId ?? '').trim();
+    const targetBot = String(botName ?? '').trim().toLowerCase();
     if (!uid || !gid) return;
     for (const c of this.channels.values()) {
-      if (c.config.sessionMode === SESSION_MODES.PERSONAL && resolveEffectiveOwnerId(c.config) === uid) {
-        this.#rememberNotifiedGate(c, gid);
-      }
+      if (c.config.sessionMode !== SESSION_MODES.PERSONAL) continue;
+      if (resolveEffectiveOwnerId(c.config) !== uid) continue;
+      if (targetBot && String(c.config.botName ?? '').trim().toLowerCase() !== targetBot) continue;
+      this.#rememberNotifiedGate(c, gid);
     }
+  }
+
+  async #resolveChannelOrchestrationScopeOpts(ch) {
+    const botName = String(ch?.config?.botName ?? '').trim();
+    let knownBots = this.knownBotsCache.bots;
+    if (!Array.isArray(knownBots) || knownBots.length === 0) {
+      knownBots = await this.#loadKnownBots();
+    }
+    const botWorktreePath = await this.#resolveChannelBotWorktreePath(ch);
+    return { botName, botWorktreePath, knownBots };
   }
 
   async #executeGatesCommand(ch, chatTarget, senderId, rawArg = '') {
@@ -971,9 +985,11 @@ export class WeComBotService {
     const cmd = parseGatesCommandArg(rawArg);
 
     if (cmd.action === 'list') {
+      const scopeOpts = await this.#resolveChannelOrchestrationScopeOpts(ch);
       const listed = await listOrcaDecisionGates({
         includeResolved: Boolean(cmd.includeResolved),
         allowLegacyProbe: true,
+        ...scopeOpts,
         knownSecrets,
         ...cliOpt,
       });
@@ -1011,14 +1027,16 @@ export class WeComBotService {
     }
 
     if (cmd.action === 'approve' || cmd.action === 'reject' || cmd.action === 'resolve') {
+      const scopeOpts = await this.#resolveChannelOrchestrationScopeOpts(ch);
       const res = await resolveOrcaDecisionGate({
         target: cmd.target,
         resolution: cmd.resolution,
+        ...scopeOpts,
         knownSecrets,
         ...cliOpt,
       });
       if (res.ok && res.gateId) {
-        this.#markGateNotifiedForOwner(senderId, res.gateId);
+        this.#markGateNotifiedForOwner(senderId, res.gateId, ch.config.botName);
       }
       return { ok: res.ok, markdown: res.markdown, cards: [] };
     }
@@ -1039,13 +1057,21 @@ export class WeComBotService {
     const cmd = parseWorkersCommandArg(rawArg);
 
     if (cmd.action === 'list') {
+      const scopeOpts = await this.#resolveChannelOrchestrationScopeOpts(ch);
       const listed = await listOrcaWorkers({
         terminalState: cmd.terminalState,
+        ...scopeOpts,
         knownSecrets,
         ...cliOpt,
       });
       if (listed.ok) {
-        ch.lastWorkersList = listed.workers;
+        if (cmd.terminalState) {
+          ch.lastWorkersFilter = cmd.terminalState;
+          ch.lastWorkersList = listed.workers;
+        } else {
+          ch.lastWorkersFilter = '';
+          ch.lastWorkersList = [];
+        }
       }
       const card = (listed.ok && listed.workers.length > 0)
         ? buildWorkersControlCard({ workers: listed.workers })
@@ -1066,44 +1092,36 @@ export class WeComBotService {
         card: null,
       };
     }
-    const preferredWorkers = Array.isArray(ch.lastWorkersList) && ch.lastWorkersList.length > 0
+    const scopeOpts = await this.#resolveChannelOrchestrationScopeOpts(ch);
+    const activeFilter = String(ch.lastWorkersFilter ?? '').trim();
+    const preferredWorkers = activeFilter && Array.isArray(ch.lastWorkersList)
       ? ch.lastWorkersList
       : null;
+    const workerActionOpts = {
+      target: cmd.target,
+      preferredWorkers,
+      preferredWorkersFilter: activeFilter,
+      ...scopeOpts,
+      knownSecrets,
+      ...cliOpt,
+    };
     if (cmd.action === 'show') {
-      const res = await inspectOrcaWorker({
-        target: cmd.target,
-        preferredWorkers,
-        knownSecrets,
-        ...cliOpt,
-      });
+      const res = await inspectOrcaWorker(workerActionOpts);
       return { ok: res.ok, markdown: res.markdown, card: null };
     }
     if (cmd.action === 'read') {
       const res = await readOrcaWorkerOutput({
-        target: cmd.target,
-        preferredWorkers,
+        ...workerActionOpts,
         limit: cmd.limit,
-        knownSecrets,
-        ...cliOpt,
       });
       return { ok: res.ok, markdown: res.markdown, card: null };
     }
     if (cmd.action === 'stop') {
-      const res = await stopOrcaWorker({
-        target: cmd.target,
-        preferredWorkers,
-        knownSecrets,
-        ...cliOpt,
-      });
+      const res = await stopOrcaWorker(workerActionOpts);
       return { ok: res.ok, markdown: res.markdown, card: null };
     }
     if (cmd.action === 'release') {
-      const res = await releaseOrcaWorker({
-        target: cmd.target,
-        preferredWorkers,
-        knownSecrets,
-        ...cliOpt,
-      });
+      const res = await releaseOrcaWorker(workerActionOpts);
       return { ok: res.ok, markdown: res.markdown, card: null };
     }
     return { ok: cmd.action === 'help', markdown: buildWorkersHelpMarkdown(), card: null };
@@ -1807,9 +1825,21 @@ export class WeComBotService {
       return;
     }
 
-    // Phase 3a：手机端编排决策门禁审批卡片 (__wecom_gate:submit|approve|reject:<gateId>)
+    // Phase 3a：手机端编排决策门禁审批卡片 (__wecom_gate:submit|approve|reject:<gateId|done>)
     const gateDecision = parseGateCardEventKey(parsed.eventKey);
     if (gateDecision) {
+      if (gateDecision.done || gateDecision.gateId === 'done') {
+        if (callbackReqId && this.#canUseOwnerTools(ch, chatTarget, senderId)) {
+          const doneCard = cached?.card || buildResolvedDecisionGateCard(null, {
+            alreadyResolved: true,
+            nowTs: this.now(),
+            taskId: parsed.taskId,
+          });
+          await ch.gateway?.updateTemplateCard(callbackReqId, doneCard).catch(() => {});
+        }
+        return;
+      }
+
       await ch.coalescer.flushTarget(chatTarget);
       if (!this.#canUseOwnerTools(ch, chatTarget, senderId)) {
         this.logger.warn(`[${ch.config.name}] 拒绝非创建者操作编排决策门禁卡片 (${maskToken(senderId)})`);
@@ -1847,11 +1877,13 @@ export class WeComBotService {
         || '',
       ).trim();
       const cliOpt = this.runCli ? { runCli: this.runCli } : {};
+      const scopeOpts = await this.#resolveChannelOrchestrationScopeOpts(ch);
       const res = await resolveOrcaDecisionGate({
         target: targetGate,
         resolution,
         fromHandleHint: String(cached?.meta?.fromHandle || ''),
         runIdHint: String(cached?.meta?.runId || ''),
+        ...scopeOpts,
         requireOptionExpansion: gateDecision.mode === 'submit' && !expandedFromCache,
         knownSecrets: [...this.#secrets.values()],
         ...cliOpt,
@@ -1860,7 +1892,7 @@ export class WeComBotService {
       if (res.ok) {
         const resolvedGateId = String(res.gateId || cached?.meta?.gateId || gateDecision.gateId || '').trim();
         if (resolvedGateId) {
-          this.#markGateNotifiedForOwner(senderId, resolvedGateId);
+          this.#markGateNotifiedForOwner(senderId, resolvedGateId, ch.config.botName);
         }
         if (callbackReqId) {
           const resolvedCard = buildResolvedDecisionGateCard(cached?.card, {
@@ -1930,6 +1962,12 @@ export class WeComBotService {
           taskTag: '子 Worker 管控',
         }).catch(() => {});
       }
+      return;
+    }
+
+    // 兜底防线：所有内置 __wecom_* 命名空间事件键（含已完成态或残缺键）严禁回落至通用卡片回调排入模型任务队列
+    if (String(parsed.eventKey ?? '').trim().startsWith('__wecom_')) {
+      this.logger.info(`[${ch.config.name}] 已静默忽略内置卡片回调（${parsed.eventKey}）`);
       return;
     }
 
@@ -2285,7 +2323,7 @@ export class WeComBotService {
                 { taskTag: '编排决策门禁', meta: item.gateMeta },
               ).catch(() => null);
               if (sent?.ok && item.gateMeta?.gateId) {
-                this.#markGateNotifiedForOwner(senderId, item.gateMeta.gateId);
+                this.#markGateNotifiedForOwner(senderId, item.gateMeta.gateId, ch.config.botName);
               }
             }
           }
@@ -2804,18 +2842,25 @@ export class WeComBotService {
   /**
    * 后台主动探测阻塞式编排决策门禁（Decision Gate）并推送审批卡片至创建者手机企微：
    *   - 严格限定：通道在线 + `personal` 个人分身模式 + 已显式点亮 👑 的创建者本人（`single:${effectiveOwnerId}`）
-   *   - 按 `gate.id` 幂等去重（同一门禁仅主动推送一次），且在多通道共用同一创建者时避免重复刷屏
+   *   - 严格按 `channel -> botName -> 工作区终端/Run -> Gate` 归属隔离：每个 Bot 的门禁仅推送给绑定该 Bot 的创建者，绝不跨 Bot / 跨 Owner 串发
+   *   - 按 `(botName, ownerId, gate.id)` 幂等去重（同一门禁仅主动推送一次）
    */
   async pollPendingDecisionGates({ respectInterval = false } = {}) {
     if (this.stopped || this.gateProbeBusy) return { checked: false, pushed: 0 };
-    const eligible = [];
+    const eligibleByBot = new Map();
     for (const ch of this.channels.values()) {
       if (ch.removed || !ch.gateway?.isOnline) continue;
       if (ch.config.sessionMode !== SESSION_MODES.PERSONAL) continue;
+      const botName = String(ch.config.botName ?? '').trim();
       const ownerId = resolveEffectiveOwnerId(ch.config);
-      if (ownerId) eligible.push({ ch, ownerId });
+      if (!botName || !ownerId) continue;
+      const botKey = botName.toLowerCase();
+      if (!eligibleByBot.has(botKey)) {
+        eligibleByBot.set(botKey, { botName, entries: [] });
+      }
+      eligibleByBot.get(botKey).entries.push({ ch, ownerId });
     }
-    if (eligible.length === 0) return { checked: false, pushed: 0 };
+    if (eligibleByBot.size === 0) return { checked: false, pushed: 0 };
 
     const nowTs = this.now();
     if (
@@ -2832,47 +2877,60 @@ export class WeComBotService {
     let pushedCount = 0;
     try {
       const cliOpt = this.runCli ? { runCli: this.runCli } : {};
-      const listed = await listOrcaDecisionGates({
-        includeResolved: false,
-        allowLegacyProbe: false,
-        knownSecrets: [...this.#secrets.values()],
-        ...cliOpt,
-      });
-      if (!listed.ok || !Array.isArray(listed.pendingGates) || listed.pendingGates.length === 0) {
-        return { checked: true, pushed: 0 };
+      const knownSecrets = [...this.#secrets.values()];
+      let knownBots = this.knownBotsCache.bots;
+      if (!Array.isArray(knownBots) || knownBots.length === 0) {
+        knownBots = await this.#loadKnownBots();
       }
 
-      for (const gate of listed.pendingGates) {
+      for (const { botName, entries } of eligibleByBot.values()) {
         if (this.stopped) break;
-        const notifiedOwnersThisRound = new Set();
-        for (const { ch, ownerId } of eligible) {
-          if (ch.removed || !ch.gateway?.isOnline) continue;
-          if (ch.notifiedGateIds.has(gate.id) || notifiedOwnersThisRound.has(ownerId)) continue;
+        const botWorktreePath = await this.#resolveChannelBotWorktreePath(entries[0].ch);
+        const listed = await listOrcaDecisionGates({
+          includeResolved: false,
+          allowLegacyProbe: false,
+          botName,
+          botWorktreePath,
+          knownBots,
+          knownSecrets,
+          ...cliOpt,
+        });
+        if (!listed.ok || !Array.isArray(listed.pendingGates) || listed.pendingGates.length === 0) {
+          continue;
+        }
 
-          const built = buildDecisionGateCard(gate, {
-            botName: ch.config.botName,
-            nowTs: this.now(),
-          });
-          if (!built) continue;
+        for (const gate of listed.pendingGates) {
+          if (this.stopped) break;
+          const notifiedOwnersThisRound = new Set();
+          for (const { ch, ownerId } of entries) {
+            if (ch.removed || !ch.gateway?.isOnline) continue;
+            if (ch.notifiedGateIds.has(gate.id) || notifiedOwnersThisRound.has(ownerId)) continue;
 
-          const sent = await this.#pushCardToTarget(
-            ch,
-            `single:${ownerId}`,
-            built.card,
-            `[待决门禁 ${gate.id}] ${gate.question}`,
-            { taskTag: '编排决策门禁', meta: built.gateMeta },
-          ).catch((err) => ({ ok: false, error: describeError(err) }));
-          if (sent?.ok) {
-            pushedCount += 1;
-            notifiedOwnersThisRound.add(ownerId);
-            this.#markGateNotifiedForOwner(ownerId, gate.id);
-            this.logger.info(
-              `[${ch.config.name}] 已自动向创建者推送编排决策门禁卡片（${gate.id}${gate.taskId ? ` · ${gate.taskId}` : ''}）`,
-            );
-          } else {
-            this.logger.warn(
-              `[${ch.config.name}] 自动推送编排决策门禁卡片失败（${gate.id}）：${scrubSecrets(sent?.error || '未知错误')}`,
-            );
+            const built = buildDecisionGateCard(gate, {
+              botName: ch.config.botName,
+              nowTs: this.now(),
+            });
+            if (!built) continue;
+
+            const sent = await this.#pushCardToTarget(
+              ch,
+              `single:${ownerId}`,
+              built.card,
+              `[待决门禁 ${gate.id}] ${gate.question}`,
+              { taskTag: '编排决策门禁', meta: built.gateMeta },
+            ).catch((err) => ({ ok: false, error: describeError(err) }));
+            if (sent?.ok) {
+              pushedCount += 1;
+              notifiedOwnersThisRound.add(ownerId);
+              this.#markGateNotifiedForOwner(ownerId, gate.id, ch.config.botName);
+              this.logger.info(
+                `[${ch.config.name}] 已自动向创建者推送编排决策门禁卡片（${gate.id}${gate.taskId ? ` · ${gate.taskId}` : ''}）`,
+              );
+            } else {
+              this.logger.warn(
+                `[${ch.config.name}] 自动推送编排决策门禁卡片失败（${gate.id}）：${scrubSecrets(sent?.error || '未知错误')}`,
+              );
+            }
           }
         }
       }
@@ -3528,6 +3586,7 @@ export class WeComBotService {
       ch.sentCards.clear();
       ch.pairingRequests.clear();
       ch.lastWorkersList = [];
+      ch.lastWorkersFilter = '';
       const affectedTargets = new Set();
       if (botChanged || modeChanged) {
         for (const t of ch.queue.tasks) {
@@ -3749,6 +3808,7 @@ export class WeComBotService {
     ch.sentCards.clear();
     ch.pairingRequests.clear();
     ch.lastWorkersList = [];
+    ch.lastWorkersFilter = '';
     ch.coalescer?.dropAll();
     try { ch.queue?.abortInFlight('plugin_stop'); } catch { /* ignore */ }
     try { ch.gateway?.stop(); } catch { /* ignore */ }
