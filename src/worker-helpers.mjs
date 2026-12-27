@@ -7,7 +7,14 @@ import {
   normalizeChatTarget, normalizeUserAliases, parseUserList, sanitizeUserAlias,
   sliceCodePoints,
 } from './sanitize.mjs';
-import { matchKnownOrcaBot, stripSelectorPrefix } from './orca-cli-locator.mjs';
+import {
+  formatBotDisplayLabel,
+  isRemoteEnvironment,
+  matchKnownOrcaBot,
+  normalizeEnvironmentSelector,
+  sameEnvironment,
+  stripSelectorPrefix,
+} from './orca-cli-locator.mjs';
 import { GATEWAY_STATE, gatewayStateLabel } from './wecom-ws.mjs';
 
 export const PLUGIN_VERSION = '0.1.0';
@@ -132,21 +139,21 @@ export function evaluateSenderPermission(config, senderId) {
   const uid = String(senderId ?? '').trim();
   const allow = Array.isArray(config?.allowedUsers) ? config.allowedUsers : [];
   const strict = config?.strictAllowlist !== false;
-  const botName = String(config?.botName ?? '').trim();
+  const botLabel = formatBotDisplayLabel(config?.botName, config?.environment, config?.environmentName);
 
   if (allow.length === 0) {
     if (!strict) return { allowed: true };
     return {
       allowed: false,
       reason: 'unconfigured',
-      reply: `🔒 当前机器人启用了白名单保护，尚未添加允许访问的成员。若你是本人，请在桌面端 Orca 打开 Bot「${botName}」右上角的 **WeCom Bot** 面板，核对账号后点击「放行」或「这是我」，授权后请重新发送消息（你的企微 userid：\`${uid || '未知'}\`）。`,
+      reply: `🔒 当前机器人启用了白名单保护，尚未添加允许访问的成员。若你是本人，请在桌面端 Orca 打开 Bot「${botLabel}」右上角的 **WeCom Bot** 面板，核对账号后点击「放行」或「这是我」，授权后请重新发送消息（你的企微 userid：\`${uid || '未知'}\`）。`,
     };
   }
   if (uid && allow.includes(uid)) return { allowed: true };
   return {
     allowed: false,
     reason: 'denied',
-    reply: `🔒 你不在当前机器人的白名单内（userid：\`${uid || '未知'}\`），可在 Orca Bot「${botName}」的 WeCom Bot 面板中放行。`,
+    reply: `🔒 你不在当前机器人的白名单内（userid：\`${uid || '未知'}\`），可在 Orca Bot「${botLabel}」的 WeCom Bot 面板中放行。`,
   };
 }
 
@@ -202,10 +209,17 @@ export function parseInboundSlash(rawText) {
   return null;
 }
 
-export function buildHelpMarkdown({ sessionMode = SESSION_MODES.SHARED, canUseOwnerTools = false } = {}) {
+export function buildHelpMarkdown({
+  sessionMode = SESSION_MODES.SHARED,
+  canUseOwnerTools = false,
+  environment = '',
+  environmentName = '',
+} = {}) {
   const modeLabel = sessionMode === SESSION_MODES.PERSONAL
     ? '个人分身'
     : (sessionMode === SESSION_MODES.STATELESS ? '单次问答' : '对外 / 群助手');
+  const env = normalizeEnvironmentSelector(environment);
+  const orcaTargetLabel = env ? `远端 Orca（${String(environmentName || '').trim() || env}）` : '本机 Orca ';
   const lines = [
     `### 💡 企业微信对话指令速查（当前模式：${modeLabel}）`,
     '- **多轮对话 & 多模态**：直接发送文字、图片、视频、Office 文档/文件、图文混排或语音即可；长按历史消息点「引用」可带上下文追问。',
@@ -216,10 +230,10 @@ export function buildHelpMarkdown({ sessionMode = SESSION_MODES.SHARED, canUseOw
   if (canUseOwnerTools) {
     lines.push(
       '- `/chats [序号|home|new 标题|rename 标题]`：查看并切换桌面 Bot 会话标签页（仅本人单聊）。',
-      '- `/cron [run|pause|resume|runs|add|rm]`：管理与触发本机 Orca 定时自动化任务（仅本人单聊）。',
+      `- \`/cron [run|pause|resume|runs|add|rm]\`：管理与触发${orcaTargetLabel}定时自动化任务（仅本人单聊）。`,
       '- `/gates [all|approve|reject|resolve]`：查看并手机端一键审批编排阻塞决策门禁（仅本人单聊）。',
       '- `/workers [active|read|show|stop|release]`：查看子 Worker 状态/等待、读取输出与回收终端（仅本人单聊）。',
-      '- `/ps`：查看本机 Orca 活跃 Worktree、终端与排队进度（仅本人单聊）。',
+      `- \`/ps\`：查看${orcaTargetLabel}活跃 Worktree、终端与排队进度（仅本人单聊）。`,
       '- `/send <本机文件绝对路径>`：将本机图片、视频或文件分片上传并发送到当前私聊（仅本人单聊）。',
     );
   }
@@ -499,14 +513,20 @@ export function normalizePrevBotNames(raw, currentBotName = '') {
   return out;
 }
 
-export function formatMissingOrcaBotHint(botName, knownBotNames = []) {
+export function formatMissingOrcaBotHint(botName, knownBotNames = [], {
+  environment = '',
+  environmentName = '',
+} = {}) {
   const clean = String(botName ?? '').trim() || '未知';
+  const env = normalizeEnvironmentSelector(environment);
+  const envLabel = String(environmentName ?? '').trim() || env;
+  const hostLabel = env ? `远端机器「${envLabel}」的 Orca ` : '本机 Orca ';
   const available = (Array.isArray(knownBotNames) ? knownBotNames : [])
     .map((x) => String(x ?? '').trim())
     .filter(Boolean)
     .slice(0, 6);
-  const availHint = available.length > 0 ? `（当前本机可用 Bot：${available.join('、')}）` : '';
-  return `❌ 未在本机 Orca 中找到绑定的 Bot「${clean}」${availHint}。若该 Bot 已被重命名或重建，请在桌面端 Orca 打开目标 Bot 右上角的 **WeCom Bot** 面板，点击卡片上的「🔗 重新关联」或在「连接管理 → 绑定 Orca Bot」中一键切换即可恢复（企微密钥、白名单及归属该 Bot 的历史会话均保留）。`;
+  const availHint = available.length > 0 ? `（当前${env ? `「${envLabel}」` : '本机'}可用 Bot：${available.join('、')}）` : '';
+  return `❌ 未在${hostLabel}中找到绑定的 Bot「${clean}」${availHint}。若该 Bot 已被重命名或重建，请在桌面端 Orca 打开目标 Bot 右上角的 **WeCom Bot** 面板，点击卡片上的「🔗 重新关联」或在「连接管理 → 绑定 Orca Bot」中一键切换即可恢复（企微密钥、白名单及归属该 Bot 的历史会话均保留）。`;
 }
 
 export function normalizeChannelConfig(input, { isNew = false, existing = null } = {}) {
@@ -516,10 +536,25 @@ export function normalizeChannelConfig(input, { isNew = false, existing = null }
   const botId = String(src.botId ?? existing?.botId ?? '').trim();
   const botName = sliceCodePoints(String(src.botName ?? existing?.botName ?? '').trim(), 80);
   const prevExistingBotName = String(existing?.botName ?? '').trim();
+  const prevEnvironment = normalizeEnvironmentSelector(existing?.environment ?? '');
+  const environment = src.environment !== undefined
+    ? normalizeEnvironmentSelector(src.environment)
+    : prevEnvironment;
+  const envChanged = Boolean(existing && !sameEnvironment(environment, prevEnvironment));
+  const environmentName = !environment
+    ? ''
+    : (src.environmentName !== undefined
+      ? sliceCodePoints(String(src.environmentName ?? '').replace(/[\r\n\0]/g, '').trim(), 80)
+      : (envChanged
+        ? sliceCodePoints(environment, 80)
+        : sliceCodePoints(String(existing?.environmentName ?? '').replace(/[\r\n\0]/g, '').trim() || environment, 80)));
+
   const botNameChanged = Boolean(
     existing
-    && prevExistingBotName
-    && botName.toLowerCase() !== prevExistingBotName.toLowerCase(),
+    && (
+      envChanged
+      || (prevExistingBotName && botName.toLowerCase() !== prevExistingBotName.toLowerCase())
+    ),
   );
   const rawName = typeof src.name === 'string' ? src.name.trim() : '';
   const name = sliceCodePoints(rawName || String(existing?.name ?? '').trim() || botName, 60);
@@ -527,6 +562,9 @@ export function normalizeChannelConfig(input, { isNew = false, existing = null }
   const orcaBotId = src.orcaBotId !== undefined
     ? sliceCodePoints(String(src.orcaBotId ?? '').trim(), 120)
     : (botNameChanged ? '' : sliceCodePoints(String(existing?.orcaBotId ?? '').trim(), 120));
+  const orcaBotAgent = src.orcaBotAgent !== undefined
+    ? sliceCodePoints(String(src.orcaBotAgent ?? '').trim(), 80)
+    : (botNameChanged ? '' : sliceCodePoints(String(existing?.orcaBotAgent ?? '').trim(), 80));
   const orcaWorkspaceId = src.orcaWorkspaceId !== undefined
     ? sliceCodePoints(String(src.orcaWorkspaceId ?? '').trim(), 160)
     : (botNameChanged ? '' : sliceCodePoints(String(existing?.orcaWorkspaceId ?? '').trim(), 160));
@@ -581,7 +619,10 @@ export function normalizeChannelConfig(input, { isNew = false, existing = null }
     id: src.id || existing?.id || newChannelId(),
     name,
     botName,
+    environment,
+    environmentName,
     orcaBotId,
+    orcaBotAgent,
     orcaWorkspaceId,
     orcaBotPath,
     prevBotNames,
@@ -689,9 +730,14 @@ export function buildChannelTestMarkdown({ channelConfig, targetDisplay, nowTs }
     ? '个人分身'
     : (channelConfig?.sessionMode === SESSION_MODES.STATELESS ? '单次问答' : '对外 / 群助手');
   const timeStr = formatTimeHMS(nowTs);
+  const botLabel = formatBotDisplayLabel(
+    channelConfig?.botName || '',
+    channelConfig?.environment || '',
+    channelConfig?.environmentName || '',
+  );
   return [
     '🔔 **WeCom Bot 连通性测试消息**',
-    `- 机器人：\`${channelConfig?.name || ''}\` → Orca Bot「${channelConfig?.botName || ''}」（${modeLabel}）`,
+    `- 机器人：\`${channelConfig?.name || ''}\` → Orca Bot「${botLabel}」（${modeLabel}）`,
     `- 送达会话：\`${targetDisplay}\``,
     `- 发送时间：${timeStr}`,
   ].join('\n');
@@ -754,7 +800,12 @@ export function buildStatusSummary(channelsIter, { showStatusBar = true } = {}) 
   return { online, total, statusPayload };
 }
 
-export function buildChannelSnapshotView(ch, { knownBots = null } = {}) {
+export function buildChannelSnapshotView(ch, {
+  knownBots = null,
+  knownEnvironments = [],
+  failedEnvironments = [],
+  loadedEnvironments = null,
+} = {}) {
   const gw = ch.gateway?.snapshot() ?? {
     state: GATEWAY_STATE.OFFLINE,
     stateLabel: gatewayStateLabel(GATEWAY_STATE.OFFLINE),
@@ -768,17 +819,28 @@ export function buildChannelSnapshotView(ch, { knownBots = null } = {}) {
   const allowSet = new Set(ch.config.allowedUsers);
   const pendingBlocked = ch.blockedSenders.filter((u) => !allowSet.has(u));
   const effectiveOwner = resolveEffectiveOwnerId(ch.config);
-  const botMatch = Array.isArray(knownBots) && knownBots.length > 0
-    ? matchKnownOrcaBot(ch.config, knownBots)
-    : { kind: 'indeterminate' };
+  const env = normalizeEnvironmentSelector(ch.config.environment);
+  const envName = env ? (String(ch.config.environmentName || '').trim() || env) : '';
+  const botMatch = Array.isArray(knownBots) && (knownBots.length > 0 || (Array.isArray(loadedEnvironments) && loadedEnvironments.length > 0) || failedEnvironments.length > 0)
+    ? matchKnownOrcaBot(ch.config, knownBots, {
+      knownEnvironments,
+      failedEnvironments,
+      loadedEnvironments,
+    })
+    : { kind: 'indeterminate', reason: '' };
 
   return {
     id: ch.config.id,
     name: ch.config.name,
     botName: ch.config.botName,
+    environment: env,
+    environmentName: envName,
+    isRemote: isRemoteEnvironment(env),
+    botDisplayLabel: formatBotDisplayLabel(ch.config.botName, env, envName),
     orcaBotId: ch.config.orcaBotId || '',
     orcaWorkspaceId: ch.config.orcaWorkspaceId || '',
     botMissing: botMatch.kind === 'missing',
+    envUnreachable: isRemoteEnvironment(env) && botMatch.reason === 'environment_unreachable',
     botIdMasked: maskToken(ch.config.botId),
     sessionMode: ch.config.sessionMode,
     sessionCount: persistentSessions,
@@ -893,18 +955,23 @@ export function mergeCoalescedInboundItems(items = []) {
     }
   }
 
+  const isRemoteBatch = valid.some((it) => Boolean(it.isRemote));
   let combinedText = '';
   if (pureMediaBlocks.length > 0 && textBlocks.length > 0) {
-    combinedText = [
-      pureMediaBlocks.join('\n\n'),
-      textBlocks.join('\n\n'),
-      '（请直接读取并结合上述本地附件回应用户；如需向企微回传生成的本地图片或文件，可在回复末尾附上 `[[wecom:file:/绝对路径]]`。）',
-    ].join('\n\n');
+    combinedText = isRemoteBatch
+      ? [pureMediaBlocks.join('\n\n'), textBlocks.join('\n\n')].join('\n\n')
+      : [
+        pureMediaBlocks.join('\n\n'),
+        textBlocks.join('\n\n'),
+        '（请直接读取并结合上述本地附件回应用户；如需向企微回传生成的本地图片或文件，可在回复末尾附上 `[[wecom:file:/绝对路径]]`。）',
+      ].join('\n\n');
   } else if (pureMediaBlocks.length > 0) {
-    combinedText = [
-      pureMediaBlocks.join('\n\n'),
-      '请直接读取并查看上述本地附件文件后回应用户；如需向企微回传生成的本地图片或文件，可在回复末尾附上 `[[wecom:file:/绝对路径]]`。',
-    ].join('\n\n');
+    combinedText = isRemoteBatch
+      ? pureMediaBlocks.join('\n\n')
+      : [
+        pureMediaBlocks.join('\n\n'),
+        '请直接读取并查看上述本地附件文件后回应用户；如需向企微回传生成的本地图片或文件，可在回复末尾附上 `[[wecom:file:/绝对路径]]`。',
+      ].join('\n\n');
   } else {
     combinedText = textBlocks.join('\n\n');
   }
@@ -951,6 +1018,9 @@ export function buildEnterChatWelcomePayload({
     : (config?.sessionMode === SESSION_MODES.STATELESS ? '单次问答' : '对外 / 群助手');
   const safeTaskId = String(taskId || newFrameReqId('wlc')).replace(/[^0-9A-Za-z_-]/g, '_').slice(0, 96);
 
+  const env = normalizeEnvironmentSelector(config?.environment);
+  const envLabel = env ? (String(config?.environmentName || '').trim() || env) : '';
+
   if (allowed) {
     const buttons = [
       { text: '💡 指令帮助', style: 1, key: BUILTIN_CARD_KEYS.HELP },
@@ -966,7 +1036,10 @@ export function buildEnterChatWelcomePayload({
         source: { desc: 'WeCom Bot · Orca' },
         main_title: {
           title: sliceCodePoints(`👋 欢迎使用 ${botTitle}`, 34),
-          desc: sliceCodePoints(`模式：${modeLabel} · 已连接本机 Orca`, 42),
+          desc: sliceCodePoints(
+            env ? `模式：${modeLabel} · 远端 Orca (${envLabel})` : `模式：${modeLabel} · 已连接本机 Orca`,
+            42,
+          ),
         },
         sub_title_text: '直接发送文字、图片、视频、Office 文档或语音即可对话，也可点击快捷操作：',
         task_id: safeTaskId,

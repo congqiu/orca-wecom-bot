@@ -11,6 +11,101 @@ import { execFile } from 'node:child_process';
 import { scrubSecrets } from './sanitize.mjs';
 
 export const NOTIFY_MCP_NAME = 'wecom-notify';
+export const LOCAL_ENVIRONMENT = '';
+
+/**
+ * 归一化 Orca 远端环境选择器（`--environment <selector>` / `--on <selector>`）：
+ *   - 非字符串输入、空字符串、`local` / `localhost` / `this machine`、`ssh:*`（本机 runtime 管理的 SSH 目标）均归一化为本机 `''`；
+ *   - 自动剥离 `--environment`、`--on` 与 `workspace.list` 的 `runtime:` 前缀；
+ *   - 剔除控制字符并拒绝以 `-` 开头的值以防止 CLI 参数注入。
+ */
+export function normalizeEnvironmentSelector(raw) {
+  if (typeof raw !== 'string') return LOCAL_ENVIRONMENT;
+  let s = raw.replace(/[\r\n\0]/g, '').trim();
+  if (!s) return LOCAL_ENVIRONMENT;
+  s = s.replace(/^--(?:environment|on)(?:=|\s+)/i, '').trim();
+  if (!s) return LOCAL_ENVIRONMENT;
+  if (/^ssh:/i.test(s)) return LOCAL_ENVIRONMENT;
+  s = s.replace(/^runtime:/i, '').trim();
+  if (!s) return LOCAL_ENVIRONMENT;
+  if (/^(?:local|localhost|this\s+machine)$/i.test(s)) return LOCAL_ENVIRONMENT;
+  if (s.startsWith('-')) return LOCAL_ENVIRONMENT;
+  return s.slice(0, 120);
+}
+
+export function isRemoteEnvironment(raw) {
+  return Boolean(normalizeEnvironmentSelector(raw));
+}
+
+export function sameEnvironment(a, b, knownEnvironments = []) {
+  const na = normalizeEnvironmentSelector(a);
+  const nb = normalizeEnvironmentSelector(b);
+  if (!na && !nb) return true;
+  if (!na || !nb) return false;
+  const la = na.toLowerCase();
+  const lb = nb.toLowerCase();
+  if (la === lb) return true;
+  if (Array.isArray(knownEnvironments)) {
+    for (const env of knownEnvironments) {
+      if (!env || typeof env !== 'object') continue;
+      const aliases = Array.isArray(env.aliases)
+        ? env.aliases
+        : [env.id, env.selector, env.name, env.displayName]
+          .map((x) => normalizeEnvironmentSelector(x).toLowerCase())
+          .filter(Boolean);
+      if (aliases.includes(la) && aliases.includes(lb)) return true;
+    }
+  }
+  return false;
+}
+
+export function resolveCanonicalEnvironment(rawEnv, knownEnvironments = [], fallbackName = '') {
+  const norm = normalizeEnvironmentSelector(rawEnv);
+  if (!norm) return { selector: LOCAL_ENVIRONMENT, name: '' };
+  const lower = norm.toLowerCase();
+  if (Array.isArray(knownEnvironments)) {
+    for (const env of knownEnvironments) {
+      if (!env || typeof env !== 'object') continue;
+      const aliases = Array.isArray(env.aliases)
+        ? env.aliases
+        : [env.id, env.selector, env.name, env.displayName]
+          .map((x) => normalizeEnvironmentSelector(x).toLowerCase())
+          .filter(Boolean);
+      if (aliases.includes(lower)) {
+        const selector = normalizeEnvironmentSelector(env.selector || env.id || env.name) || norm;
+        const name = String(env.name || env.displayName || env.id || selector).trim();
+        return { selector, name };
+      }
+    }
+  }
+  const cleanFallback = String(fallbackName ?? '').replace(/[\r\n\0]/g, '').trim();
+  return { selector: norm, name: cleanFallback || norm };
+}
+
+export function formatBotDisplayLabel(botName, environment = '', environmentName = '') {
+  const cleanBot = String(botName ?? '').trim();
+  const env = normalizeEnvironmentSelector(environment);
+  if (!env) return cleanBot;
+  const label = String(environmentName ?? '').replace(/[\r\n\0]/g, '').trim() || env;
+  return cleanBot ? `${cleanBot} @ ${label}` : label;
+}
+
+/**
+ * 为远端 Orca 环境包装 CLI 执行器，在每条支持远端路由的命令末尾自动附加 `--environment <selector>`。
+ * 当 `environment` 为本机（`''` / `'local'`）时原样透传 `runCli`，零额外开销且与既有行为完全一致。
+ */
+export function scopeCliExecutor(runCli = defaultOrcaCliExecutor, environment = '') {
+  const base = typeof runCli === 'function' ? runCli : defaultOrcaCliExecutor;
+  const env = normalizeEnvironmentSelector(environment);
+  if (!env) return base;
+  return (args, opts = {}) => {
+    const list = Array.isArray(args) ? args : [];
+    if (list.includes('--environment')) {
+      return base(list, opts);
+    }
+    return base([...list, '--environment', env], opts);
+  };
+}
 
 export function isAppImageRootPath(dirPath) {
   const norm = String(dirPath ?? '').trim().replace(/\\/g, '/').replace(/\/+$/, '');
@@ -349,15 +444,26 @@ export function summarizeCliFailure(res, secrets = []) {
   return scrubSecrets(joined.slice(0, 320) || `退出码 ${res?.code ?? 1}`, secrets);
 }
 
+export function isTerminalSessionSelector(idOrSelector) {
+  const s = String(idOrSelector ?? '').trim();
+  return /^(?:terminal:)?term_[A-Za-z0-9_-]+$/i.test(s);
+}
+
 export function formatSessionSelector(idOrSelector) {
   const s = String(idOrSelector ?? '').trim();
   if (!s) return '';
+  if (isTerminalSessionSelector(s)) {
+    return s.replace(/^terminal:/i, '');
+  }
   return s.startsWith('orca_session_id:') ? s : `orca_session_id:${s}`;
 }
 
 export function bareSessionId(idOrSelector) {
   const s = String(idOrSelector ?? '').trim();
-  return s.startsWith('orca_session_id:') ? s.slice('orca_session_id:'.length) : s;
+  if (!s) return '';
+  if (s.startsWith('orca_session_id:')) return s.slice('orca_session_id:'.length);
+  if (/^terminal:/i.test(s)) return s.slice('terminal:'.length);
+  return s;
 }
 
 function pathTail(rawPath) {
@@ -370,16 +476,25 @@ function pathTail(rawPath) {
   return segs.length ? segs[segs.length - 1] : '';
 }
 
-export function normalizeWorktreeSelector(raw) {
-  const s = String(raw ?? '').trim();
+const UUID_LIKE_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+export function normalizeWorktreeSelector(raw, { preferFolder = false } = {}) {
+  if (typeof raw !== 'string') return '';
+  const s = raw.trim();
   if (!s) return '';
-  if (/^(?:id|path|folder|branch|name):/.test(s)) return s;
+  if (/^(?:identity|worktree|id|path|folder|branch|name|issue):/.test(s)) return s;
+  if (s.includes('::')) return `id:${s}`;
   if (s.startsWith('/') || /^[A-Za-z]:[\\/]/.test(s)) return `path:${s}`;
+  if (preferFolder && UUID_LIKE_RE.test(s)) return `folder:${s}`;
   return s;
 }
 
 export function stripSelectorPrefix(raw) {
   return String(raw ?? '').trim().replace(/^(?:path|folder):/i, '').trim();
+}
+
+function bareWorkspaceAnchorId(raw) {
+  return String(raw ?? '').trim().replace(/^(?:id:)?(?:folder|worktree):/i, '').trim();
 }
 
 export function parseBotChats(parsed) {
@@ -405,8 +520,86 @@ export function parseBotChats(parsed) {
 }
 
 // ===========================================================================
-// Bot 探测、聚焦工作区匹配、面板唤起、MCP 挂载与 /ps 巡检
+// 远端环境发现、Bot 探测、聚焦工作区匹配、面板唤起、MCP 挂载与 /ps 巡检
 // ===========================================================================
+
+export function parseEnvironmentsArray(parsed) {
+  const root = unwrapPayload(parsed);
+  let rows = [];
+  if (Array.isArray(root)) {
+    rows = root;
+  } else if (root && typeof root === 'object') {
+    for (const key of ['environments', 'items', 'rows', 'list', 'servers', 'runtimes']) {
+      if (Array.isArray(root[key])) {
+        rows = root[key];
+        break;
+      }
+    }
+  }
+  const out = [];
+  const seen = new Set();
+  for (const item of rows) {
+    if (!item || typeof item !== 'object') continue;
+    if (item.isLocal === true || item.local === true || item.self === true) continue;
+    const kindText = String(item.kind ?? item.type ?? '').trim().toLowerCase();
+    if (kindText === 'local' || kindText === 'ssh') continue;
+
+    const explicitCandidates = [
+      item.selector,
+      item.on,
+      item.id,
+      item.environmentId,
+      item.runtimeId,
+      item.environment,
+    ].filter((v) => typeof v === 'string' && v.trim());
+    const rawId = explicitCandidates.length > 0
+      ? (explicitCandidates.map((v) => normalizeEnvironmentSelector(v)).find(Boolean) || '')
+      : '';
+    if (explicitCandidates.length > 0 && !rawId) continue;
+
+    const rawName = String(
+      item.name ?? item.displayName ?? item.label ?? item.hostname ?? item.host ?? rawId ?? '',
+    ).replace(/[\r\n\0]/g, '').trim();
+    const selector = rawId || normalizeEnvironmentSelector(rawName);
+    if (!selector) continue;
+    const dedupeKey = selector.toLowerCase();
+    if (seen.has(dedupeKey)) continue;
+    seen.add(dedupeKey);
+    const aliases = [...new Set([
+      rawId,
+      normalizeEnvironmentSelector(rawName),
+      normalizeEnvironmentSelector(item.displayName),
+      normalizeEnvironmentSelector(item.label),
+      normalizeEnvironmentSelector(item.hostname),
+      normalizeEnvironmentSelector(item.selector),
+    ].filter(Boolean).map((x) => x.toLowerCase()))];
+    const statusText = String(item.status ?? item.state ?? '').trim().toLowerCase();
+    const online = item.online !== false
+      && item.connected !== false
+      && !/^(?:offline|disconnected|error|stopped|unreachable)$/.test(statusText);
+    out.push({
+      id: rawId || selector,
+      name: rawName || selector,
+      selector,
+      aliases,
+      online,
+      platform: String(item.platform ?? '').trim(),
+    });
+  }
+  return out;
+}
+
+export async function listOrcaEnvironments({
+  runCli = defaultOrcaCliExecutor,
+  timeoutMs = 5000,
+} = {}) {
+  const res = await runCli(['environment', 'list', '--json'], { timeoutMs });
+  if (!res.ok) return { ok: false, environments: [] };
+  return {
+    ok: true,
+    environments: parseEnvironmentsArray(parseLooseJson(res.stdout)),
+  };
+}
 
 export function parseBotsArray(parsed) {
   const root = unwrapPayload(parsed);
@@ -418,70 +611,368 @@ export function parseBotsArray(parsed) {
   return [];
 }
 
-export async function listOrcaBots({ runCli = defaultOrcaCliExecutor } = {}) {
-  const res = await runCli(['bot', 'list', '--json'], { timeoutMs: 6000 });
-  if (!res.ok) return { ok: false, bots: [] };
-  const rawList = parseBotsArray(parseLooseJson(res.stdout));
-  const bots = [];
-  for (const item of rawList) {
-    if (!item || typeof item !== 'object') continue;
-    const name = String(item.name ?? item.displayName ?? item.handle ?? '').trim();
-    if (!name) continue;
-    const dir = String(
-      item.path ?? item.folder ?? item.folderPath ?? item.directory ?? item.cwd ?? item.worktreePath ?? item.folderSelector ?? item.workspaceSelector ?? '',
-    ).trim();
-    bots.push({
-      id: String(item.id ?? item.botId ?? '').trim(),
-      name,
-      displayName: String(item.displayName ?? name).trim(),
-      handle: String(item.handle ?? '').trim(),
-      workspaceId: String(item.workspaceId ?? item.folderId ?? '').trim(),
-      path: stripSelectorPrefix(dir),
-      folderBase: pathTail(dir),
-    });
+function extractRowEnvironmentMeta(item) {
+  if (!item || typeof item !== 'object') return { rawEnv: '', envNameHint: '', hasExplicitServer: false };
+  if (item.server && typeof item.server === 'object') {
+    const srv = item.server;
+    const explicitSelectors = [srv.on, srv.id, srv.selector]
+      .filter((v) => typeof v === 'string' && v.trim());
+    let rawEnv = '';
+    if (explicitSelectors.length > 0) {
+      // 显式给出了 on/id/selector（例如 'local'）：严格以选择器归一化结果为准，不回退到展示名 srv.name
+      rawEnv = explicitSelectors.map((v) => normalizeEnvironmentSelector(v)).find(Boolean) || '';
+    } else {
+      rawEnv = [srv.name, srv.displayName]
+        .map((v) => normalizeEnvironmentSelector(v))
+        .find(Boolean) || '';
+    }
+    const envNameHint = rawEnv
+      ? ([srv.name, srv.displayName, srv.label, rawEnv]
+        .find((v) => typeof v === 'string' && v.trim()) || '')
+      : '';
+    return {
+      rawEnv,
+      envNameHint: String(envNameHint).replace(/[\r\n\0]/g, '').trim(),
+      hasExplicitServer: Boolean(rawEnv),
+    };
   }
-  return { ok: true, bots };
+  let rawEnv = '';
+  for (const cand of [item.environment, item.environmentId, item.server, item.runtimeId, item.hostId]) {
+    const norm = normalizeEnvironmentSelector(cand);
+    if (norm) {
+      rawEnv = norm;
+      break;
+    }
+  }
+  const envNameHint = [item.environmentName, item.serverName, item.hostName]
+    .find((v) => typeof v === 'string' && v.trim()) || '';
+  return {
+    rawEnv,
+    envNameHint: String(envNameHint).replace(/[\r\n\0]/g, '').trim(),
+    hasExplicitServer: Boolean(rawEnv),
+  };
+}
+
+function normalizeBotRow(item, { defaultEnvironment = '', defaultEnvironmentName = '', knownEnvironments = [] } = {}) {
+  if (!item || typeof item !== 'object') return null;
+  const name = String(item.name ?? item.displayName ?? item.handle ?? '').trim();
+  if (!name) return null;
+  const dir = String(
+    item.path ?? item.folder ?? item.folderPath ?? item.directory ?? item.cwd ?? item.worktreePath ?? item.folderSelector ?? item.workspaceSelector ?? '',
+  ).trim();
+  const { rawEnv, envNameHint, hasExplicitServer } = extractRowEnvironmentMeta(item);
+  const normDefault = normalizeEnvironmentSelector(defaultEnvironment);
+  const rowEnv = rawEnv || normDefault;
+  const rowEnvNameHint = envNameHint || String(defaultEnvironmentName ?? '').replace(/[\r\n\0]/g, '').trim();
+  const canon = resolveCanonicalEnvironment(rowEnv, knownEnvironments, rowEnvNameHint);
+  return {
+    id: String(item.id ?? item.botId ?? '').trim(),
+    name,
+    displayName: String(item.displayName ?? name).trim(),
+    handle: String(item.handle ?? '').trim(),
+    agent: String(item.agent ?? item.agentId ?? item.agentType ?? '').trim(),
+    workspaceId: String(item.workspaceId ?? item.folderId ?? '').trim(),
+    path: stripSelectorPrefix(dir),
+    folderBase: pathTail(dir),
+    environment: canon.selector,
+    environmentName: canon.name,
+    _hasExplicitServer: hasExplicitServer,
+  };
 }
 
 /**
- * 将 Orca `workspace.readContext` 返回的工作区信息匹配为当前聚焦对象：
- *   - `{ kind: 'bot', botName, workspaceName, branch }`
+ * 解析 `orca bot list --json` 响应中混排在 `bots` 数组里的配对远端服务器 Bot 条目
+ * （真实 Orca 输出形如 `{ id, name, ..., server: { name, on } }`）。
+ */
+export function parseInlineRemoteBots(parsed, knownEnvironments = []) {
+  const rawList = parseBotsArray(parsed);
+  const out = [];
+  for (const item of rawList) {
+    if (!item || typeof item !== 'object') continue;
+    const meta = extractRowEnvironmentMeta(item);
+    if (!meta.rawEnv) continue;
+    const bot = normalizeBotRow(item, { knownEnvironments });
+    if (bot && bot.environment) {
+      const { _hasExplicitServer: _unused, ...clean } = bot;
+      out.push(clean);
+    }
+  }
+  return out;
+}
+
+export async function listOrcaBots({
+  environment = '',
+  environmentName = '',
+  knownEnvironments = [],
+  timeoutMs = 6000,
+  runCli = defaultOrcaCliExecutor,
+} = {}) {
+  const env = normalizeEnvironmentSelector(environment);
+  const cli = scopeCliExecutor(runCli, env);
+  const res = await cli(['bot', 'list', '--json'], { timeoutMs });
+  if (!res.ok) return { ok: false, bots: [], inlineRemoteBots: [] };
+  const parsed = parseLooseJson(res.stdout);
+  const rawList = parseBotsArray(parsed);
+  const bots = [];
+  const inlineRemoteBots = [];
+  for (const item of rawList) {
+    const bot = normalizeBotRow(item, {
+      defaultEnvironment: env,
+      defaultEnvironmentName: environmentName,
+      knownEnvironments,
+    });
+    if (!bot) continue;
+    const { _hasExplicitServer: hasExplicitServer, ...clean } = bot;
+    if (!env) {
+      // 本地调用：只将本机 Bot 放进 bots，混排的远端 server 条目分离至 inlineRemoteBots
+      if (clean.environment) {
+        inlineRemoteBots.push(clean);
+      } else {
+        bots.push(clean);
+      }
+    } else if (!hasExplicitServer || sameEnvironment(clean.environment, env, knownEnvironments)) {
+      // 远端 --environment 调用：排除该远端回传的再下一跳其他服务器条目，仅保留该环境自身 Bot
+      bots.push(clean);
+    }
+  }
+  return { ok: true, bots, inlineRemoteBots };
+}
+
+/**
+ * 汇总发现本机及全部已配对远端 Orca 环境上的 Bot 列表：
+ *   - 始终查询本机 `orca bot list --json`；
+ *   - 当 `includeRemote !== false` 时，通过 `orca environment list --json` 枚举已保存的配对远端环境并并发拉取各环境的 Bot；
+ *   - 显式记录 `loadedEnvironments` 与 `failedEnvironments`，避免远端机器临时离线时误判已绑定 Bot 丢失；
+ *   - 远端直连探测失败时以失败为准，绝不用可能过期的本机内联花名册清除 `failedEnvironments`。
+ */
+export async function listAllOrcaBots({
+  environments = null,
+  includeRemote = true,
+  concurrency = 4,
+  perEnvTimeoutMs = 5000,
+  runCli = defaultOrcaCliExecutor,
+} = {}) {
+  const [localRes, envRes] = await Promise.all([
+    listOrcaBots({ runCli }),
+    includeRemote
+      ? (Array.isArray(environments)
+        ? Promise.resolve({ ok: true, environments: parseEnvironmentsArray(environments) })
+        : listOrcaEnvironments({ runCli, timeoutMs: Math.min(5000, perEnvTimeoutMs) }))
+      : Promise.resolve({ ok: true, environments: [] }),
+  ]);
+
+  const savedEnvs = Array.isArray(envRes.environments) ? [...envRes.environments] : [];
+  const loadedEnvironments = [];
+  const failedEnvironments = [];
+  const merged = [];
+  const seenKeys = new Set();
+
+  const botDedupeKey = (b) => {
+    const envKey = normalizeEnvironmentSelector(b.environment).toLowerCase();
+    const idKey = b.id
+      ? `id:${b.id}`
+      : (b.workspaceId ? `ws:${b.workspaceId}` : `name:${String(b.name || '').toLowerCase()}`);
+    return `${envKey}\u0000${idKey}`;
+  };
+
+  const pushUniqueBot = (bot) => {
+    if (!bot || !bot.name) return;
+    const canon = resolveCanonicalEnvironment(bot.environment, savedEnvs, bot.environmentName);
+    const normalized = {
+      ...bot,
+      environment: canon.selector,
+      environmentName: canon.name,
+    };
+    const key = botDedupeKey(normalized);
+    if (seenKeys.has(key)) return;
+    seenKeys.add(key);
+    merged.push(normalized);
+  };
+
+  if (localRes.ok) {
+    loadedEnvironments.push(LOCAL_ENVIRONMENT);
+    for (const bot of localRes.bots) {
+      pushUniqueBot(bot);
+    }
+  } else {
+    failedEnvironments.push(LOCAL_ENVIRONMENT);
+  }
+
+  // 若本机 bot list 内联带出了 environment list 尚未包含的远端环境，补进待直连探测清单
+  const inlineRemoteBots = Array.isArray(localRes.inlineRemoteBots) ? localRes.inlineRemoteBots : [];
+  for (const ib of inlineRemoteBots) {
+    if (ib.environment && !savedEnvs.some((e) => sameEnvironment(e.selector, ib.environment, savedEnvs))) {
+      savedEnvs.push({
+        id: ib.environment,
+        name: ib.environmentName || ib.environment,
+        selector: ib.environment,
+        aliases: [ib.environment.toLowerCase(), ...(ib.environmentName ? [normalizeEnvironmentSelector(ib.environmentName).toLowerCase()].filter(Boolean) : [])],
+        online: true,
+        platform: '',
+      });
+    }
+  }
+
+  const reachableMap = new Map();
+  if (includeRemote && savedEnvs.length > 0) {
+    const probeEnvs = [];
+    for (const env of savedEnvs) {
+      if (!env?.selector) continue;
+      if (env.online === false) {
+        reachableMap.set(env.selector, false);
+        failedEnvironments.push(env.selector);
+      } else {
+        probeEnvs.push(env);
+      }
+    }
+    let cursor = 0;
+    const workerCount = Math.min(Math.max(1, Number(concurrency) || 4), probeEnvs.length);
+    const workers = Array.from({ length: workerCount }, async () => {
+      while (cursor < probeEnvs.length) {
+        const env = probeEnvs[cursor++];
+        const r = await listOrcaBots({
+          environment: env.selector,
+          environmentName: env.name,
+          knownEnvironments: savedEnvs,
+          timeoutMs: perEnvTimeoutMs,
+          runCli,
+        });
+        if (r.ok) {
+          reachableMap.set(env.selector, true);
+          loadedEnvironments.push(env.selector);
+          for (const bot of r.bots) pushUniqueBot(bot);
+        } else {
+          reachableMap.set(env.selector, false);
+          failedEnvironments.push(env.selector);
+        }
+      }
+    });
+    await Promise.all(workers);
+  }
+
+  const enrichedEnvs = savedEnvs.map((e) => ({
+    ...e,
+    reachable: reachableMap.has(e.selector) ? reachableMap.get(e.selector) : Boolean(e.online),
+  }));
+
+  return {
+    ok: localRes.ok || merged.length > 0,
+    localOk: localRes.ok,
+    bots: merged,
+    environments: enrichedEnvs,
+    loadedEnvironments,
+    failedEnvironments,
+  };
+}
+
+/**
+ * 将 Orca `workspace.readContext`（可选叠加 `workspace.list` 补齐的 `hostId` / `path`）返回的工作区信息匹配为当前聚焦对象：
+ *   - `{ kind: 'bot', botName, workspaceName, branch, [environment, environmentName] }`
  *   - `{ kind: 'project', botName: '', workspaceName, branch }`
  *   - `{ kind: 'unknown', botName: '', workspaceName, branch }`
  */
-export function resolveFocusedTarget(workspaceCtx, knownBots = [], configuredBotNames = []) {
+export function resolveFocusedTarget(
+  workspaceCtx,
+  knownBots = [],
+  configuredBotNames = [],
+  knownEnvironments = [],
+) {
   if (!workspaceCtx || typeof workspaceCtx !== 'object') {
     return { kind: 'unknown', botName: '', workspaceName: '', branch: '' };
   }
   const workspaceName = String(workspaceCtx.displayName ?? '').trim();
   const branch = String(workspaceCtx.branch ?? '').trim();
-  if (!workspaceName) {
+  const workspaceId = bareWorkspaceAnchorId(workspaceCtx.workspaceId);
+  const workspacePath = stripSelectorPrefix(workspaceCtx.path ?? '').replace(/[\\/]+$/, '');
+  if (!workspaceName && !workspaceId) {
     return { kind: 'unknown', botName: '', workspaceName: '', branch };
   }
 
+  const hasExplicitHost = workspaceCtx.environment !== undefined
+    || (workspaceCtx.hostId !== undefined && workspaceCtx.hostId !== null && String(workspaceCtx.hostId).trim() !== '');
+  const rawHost = workspaceCtx.environment !== undefined ? workspaceCtx.environment : workspaceCtx.hostId;
+  const wsEnv = hasExplicitHost ? normalizeEnvironmentSelector(rawHost) : '';
+  const matchesWsEnv = (botEnv) => (
+    !hasExplicitHost || sameEnvironment(botEnv, wsEnv, knownEnvironments)
+  );
+
+  const buildBotResult = (botName, rawEnv = '', rawEnvName = '') => {
+    const canon = resolveCanonicalEnvironment(rawEnv, knownEnvironments, rawEnvName);
+    return {
+      kind: 'bot',
+      botName: String(botName || workspaceName).trim(),
+      ...(canon.selector ? { environment: canon.selector, environmentName: canon.name } : {}),
+      workspaceName,
+      branch,
+    };
+  };
+
   const lower = workspaceName.toLowerCase();
   const bots = Array.isArray(knownBots) ? knownBots : [];
-  for (const bot of bots) {
-    if (!bot || typeof bot !== 'object') continue;
-    const aliases = [bot.name, bot.displayName, bot.handle, bot.folderBase, bot.id, bot.workspaceId]
-      .map((v) => String(v ?? '').trim())
-      .filter(Boolean);
-    if (aliases.some((a) => a.toLowerCase() === lower)) {
-      return {
-        kind: 'bot',
-        botName: String(bot.name || bot.displayName || workspaceName).trim(),
-        workspaceName,
-        branch,
-      };
+
+  // 1. 优先按 workspaceId / 路径精确匹配（同名跨机器 Bot 绝不串台）
+  if (workspaceId) {
+    const wsHit = bots.find(
+      (b) => b && typeof b === 'object'
+        && matchesWsEnv(b.environment)
+        && bareWorkspaceAnchorId(b.workspaceId) === workspaceId,
+    );
+    if (wsHit) {
+      return buildBotResult(wsHit.name || wsHit.displayName, wsHit.environment, wsHit.environmentName);
+    }
+  }
+  if (workspacePath) {
+    const pathHit = bots.find(
+      (b) => b && typeof b === 'object'
+        && matchesWsEnv(b.environment)
+        && stripSelectorPrefix(b.path ?? '').replace(/[\\/]+$/, '') === workspacePath,
+    );
+    if (pathHit) {
+      return buildBotResult(pathHit.name || pathHit.displayName, pathHit.environment, pathHit.environmentName);
     }
   }
 
-  if (!branch && Array.isArray(configuredBotNames)) {
-    const matchedCfg = configuredBotNames
-      .map((x) => String(x ?? '').trim())
-      .find((n) => n && n.toLowerCase() === lower);
-    if (matchedCfg) {
-      return { kind: 'bot', botName: matchedCfg, workspaceName, branch };
+  // 2. 按名称 / 别名匹配（携带 hostId/environment 时严格限定在同一台机器内）
+  if (lower) {
+    const aliasHits = [];
+    for (const bot of bots) {
+      if (!bot || typeof bot !== 'object') continue;
+      if (!matchesWsEnv(bot.environment)) continue;
+      const aliases = [bot.name, bot.displayName, bot.handle, bot.folderBase, bot.id, bot.workspaceId]
+        .map((v) => String(v ?? '').trim())
+        .filter(Boolean);
+      if (aliases.some((a) => a.toLowerCase() === lower)) {
+        aliasHits.push(bot);
+      }
+    }
+    if (aliasHits.length === 1) {
+      const hit = aliasHits[0];
+      return buildBotResult(hit.name || hit.displayName, hit.environment, hit.environmentName);
+    }
+    if (aliasHits.length > 1) {
+      // 多台机器存在同名 Bot 且缺少明确 hostId（如 workspace.list 不可用或被截断）时 fail-closed，
+      // 不静默误判为本机，交由面板 Bot 选择器显式区分本机与远端目标。
+      if (!hasExplicitHost) {
+        return { kind: 'unknown', botName: '', workspaceName, branch };
+      }
+      const picked = aliasHits[0];
+      return buildBotResult(picked.name || picked.displayName, picked.environment, picked.environmentName);
+    }
+  }
+
+  if (!branch && Array.isArray(configuredBotNames) && lower) {
+    for (const entry of configuredBotNames) {
+      if (typeof entry === 'string') {
+        const n = entry.trim();
+        if (n && n.toLowerCase() === lower && (!hasExplicitHost || !wsEnv)) {
+          return buildBotResult(n);
+        }
+      } else if (entry && typeof entry === 'object') {
+        const n = String(entry.botName ?? entry.name ?? '').trim();
+        if (n && n.toLowerCase() === lower && matchesWsEnv(entry.environment)) {
+          return buildBotResult(n, entry.environment, entry.environmentName);
+        }
+      }
     }
   }
 
@@ -500,26 +991,54 @@ export function isUnknownOrcaBotError(raw) {
 }
 
 /**
- * 在已知 Orca Bot 列表中匹配通道绑定的目标 Bot（支持改名自动跟随）：
+ * 在已知 Orca Bot 列表中匹配通道绑定的目标 Bot（支持改名自动跟随与跨机器环境隔离）：
+ *   0. 严格按 `config.environment` 限定在同一台机器（本机或指定配对远端环境）内匹配，绝不跨机器串台；
+ *      若目标远端环境本次未连通（`failedEnvironments`）或尚未拉取，返回 `indeterminate` 避免误报丢失；
  *   1. 优先按持久化不可变锚点（`orcaBotId` -> `orcaWorkspaceId` -> `orcaBotPath`）精确关联，锚点命中但名称变化时判定为 `renamed`；
  *   2. 其次按 `name` / `displayName` 大小写无关匹配；
  *   3. 对尚无持久化锚点的历史 `v0.1.0` 通道，若名称失配但唯一命中某个 Bot 的底层 `handle` 或目录名 `folderBase`，判定为 `renamed`；
- *   4. `knownBots` 为空时返回 `indeterminate`（避免 CLI 未就绪时误报丢失）。
+ *   4. 候选列表为空时返回 `indeterminate`（避免 CLI 未就绪时误报丢失）。
  */
-export function matchKnownOrcaBot(config, knownBots = []) {
-  const bots = Array.isArray(knownBots)
+export function matchKnownOrcaBot(config, knownBots = [], opts = {}) {
+  const targetEnv = normalizeEnvironmentSelector(config?.environment);
+  const knownEnvironments = Array.isArray(opts?.knownEnvironments) ? opts.knownEnvironments : [];
+  const failedEnvironments = Array.isArray(opts?.failedEnvironments) ? opts.failedEnvironments : [];
+  const loadedEnvironments = Array.isArray(opts?.loadedEnvironments) ? opts.loadedEnvironments : null;
+
+  if (failedEnvironments.some((fe) => sameEnvironment(fe, targetEnv, knownEnvironments))) {
+    return { kind: 'indeterminate', bot: null, reason: 'environment_unreachable' };
+  }
+
+  const allBots = Array.isArray(knownBots)
     ? knownBots.filter((b) => b && typeof b === 'object' && String(b.name ?? '').trim())
     : [];
-  if (bots.length === 0) {
-    return { kind: 'indeterminate', bot: null, reason: '' };
-  }
+  const bots = allBots.filter((b) => sameEnvironment(b.environment, targetEnv, knownEnvironments));
 
   const targetBot = String(config?.botName ?? '').trim();
   const targetLower = targetBot.toLowerCase();
   const anchorId = String(config?.orcaBotId ?? '').trim();
-  const anchorWs = String(config?.orcaWorkspaceId ?? '').trim();
+  const anchorWs = bareWorkspaceAnchorId(config?.orcaWorkspaceId);
   const anchorPath = stripSelectorPrefix(config?.orcaBotPath ?? '').replace(/[\\/]+$/, '');
   const hasAnchor = Boolean(anchorId || anchorWs || anchorPath);
+
+  if (bots.length === 0) {
+    const envExplicitlyLoaded = Boolean(
+      loadedEnvironments
+      && loadedEnvironments.some((le) => sameEnvironment(le, targetEnv, knownEnvironments)),
+    );
+    if (envExplicitlyLoaded && targetLower) {
+      return {
+        kind: 'missing',
+        bot: null,
+        reason: hasAnchor ? 'anchored_missing' : 'unanchored_missing',
+      };
+    }
+    return {
+      kind: 'indeterminate',
+      bot: null,
+      reason: targetEnv ? 'environment_not_loaded' : '',
+    };
+  }
 
   let anchoredHit = null;
   let anchorAmbiguous = false;
@@ -536,7 +1055,7 @@ export function matchKnownOrcaBot(config, knownBots = []) {
     anchoredHit = pickUniqueAnchor((b) => String(b.id ?? '').trim() === anchorId);
   }
   if (!anchoredHit && !anchorAmbiguous && anchorWs) {
-    anchoredHit = pickUniqueAnchor((b) => String(b.workspaceId ?? '').trim() === anchorWs);
+    anchoredHit = pickUniqueAnchor((b) => bareWorkspaceAnchorId(b.workspaceId) === anchorWs);
   }
   if (!anchoredHit && !anchorAmbiguous && anchorPath) {
     anchoredHit = pickUniqueAnchor(
@@ -563,7 +1082,7 @@ export function matchKnownOrcaBot(config, knownBots = []) {
   const hasConflictingAnchor = (b) => {
     if (!hasAnchor || !b || typeof b !== 'object') return false;
     const bId = String(b.id ?? '').trim();
-    const bWs = String(b.workspaceId ?? '').trim();
+    const bWs = bareWorkspaceAnchorId(b.workspaceId);
     const bPath = stripSelectorPrefix(b.path ?? '').replace(/[\\/]+$/, '');
     return Boolean(
       (anchorId && bId && bId !== anchorId)
@@ -637,12 +1156,14 @@ export function matchKnownOrcaBot(config, knownBots = []) {
 }
 
 export async function collectBotOwnedSessionIds(botName, {
+  environment = '',
   timeoutMs = 6000,
   runCli = defaultOrcaCliExecutor,
 } = {}) {
   const bot = String(botName ?? '').trim();
   if (!bot) return { ok: false, unknownBot: false, sessionIds: new Set() };
-  const res = await runCli(['bot', 'chats', '--bot', bot, '--json'], { timeoutMs });
+  const cli = scopeCliExecutor(runCli, environment);
+  const res = await cli(['bot', 'chats', '--bot', bot, '--json'], { timeoutMs });
   if (!res.ok) {
     return { ok: false, unknownBot: isUnknownOrcaBotError(res), sessionIds: new Set() };
   }
@@ -661,11 +1182,13 @@ export async function collectBotOwnedSessionIds(botName, {
 
 /**
  * 面向历史无锚点通道的会话归属反查（fail-closed + 并发限流 + 总时间预算）：
- *   - 仅当本机全部候选 Bot 在时间预算内探测完毕，且缓存的 `sessionIds` 在唯一一个 Bot 的 `bot chats` 中命中时，才返回该 Bot；
- *   - 0 个、多个 Bot 命中或总预算耗尽未扫完候选集均返回 `null`，绝不盲猜跨 Bot 归属。
+ *   - 仅当目标环境（本机或指定远端）内全部候选 Bot 在时间预算内探测完毕，且缓存的 `sessionIds` 在唯一一个 Bot 的 `bot chats` 中命中时，才返回该 Bot；
+ *   - 0 个、多个 Bot 命中或总预算耗尽未扫完候选集均返回 `null`，绝不盲猜跨 Bot / 跨机器归属。
  */
 export async function findOrcaBotByOwnedSessions({
   knownBots = [],
+  environment = '',
+  knownEnvironments = [],
   sessionIds = [],
   concurrency = 4,
   perBotTimeoutMs = 4000,
@@ -673,8 +1196,13 @@ export async function findOrcaBotByOwnedSessions({
   now = () => Date.now(),
   runCli = defaultOrcaCliExecutor,
 } = {}) {
+  const targetEnv = normalizeEnvironmentSelector(environment);
   const bots = Array.isArray(knownBots)
-    ? knownBots.filter((b) => b && typeof b === 'object' && String(b.name ?? '').trim())
+    ? knownBots.filter((b) => (
+      b && typeof b === 'object'
+      && String(b.name ?? '').trim()
+      && sameEnvironment(b.environment, targetEnv, knownEnvironments)
+    ))
     : [];
   const cleanIds = new Set(
     (Array.isArray(sessionIds) ? sessionIds : [])
@@ -705,6 +1233,7 @@ export async function findOrcaBotByOwnedSessions({
       }
       const bot = bots[idx];
       const probed = await collectBotOwnedSessionIds(bot.name, {
+        environment: targetEnv,
         timeoutMs: Math.max(250, Math.min(perTimeout, remaining)),
         runCli,
       });
@@ -741,11 +1270,20 @@ export async function findOrcaBotByOwnedSessions({
   return matched.length === 1 ? matched[0] : null;
 }
 
-export async function checkOrcaBotHealth({ botName, runCli = defaultOrcaCliExecutor } = {}) {
+export async function checkOrcaBotHealth({
+  botName,
+  environment = '',
+  environmentName = '',
+  runCli = defaultOrcaCliExecutor,
+} = {}) {
   const target = String(botName ?? '').trim();
   if (!target) return { ok: false, error: '未指定 Orca Bot 名称' };
 
-  const chatsRes = await runCli(['bot', 'chats', '--bot', target, '--json']);
+  const env = normalizeEnvironmentSelector(environment);
+  const cli = scopeCliExecutor(runCli, env);
+  const hostPrefix = env ? `远端「${environmentName || env}」` : '本机';
+
+  const chatsRes = await cli(['bot', 'chats', '--bot', target, '--json']);
   if (chatsRes.notFound) {
     return { ok: false, error: '未找到本机 orca / orca-ide CLI，请确认 Orca 正在运行' };
   }
@@ -754,29 +1292,31 @@ export async function checkOrcaBotHealth({ botName, runCli = defaultOrcaCliExecu
     return {
       ok: true,
       botName: target,
+      environment: env,
       chatCount: chats.length,
-      message: `本机 CLI 直连正常：Orca Bot「${target}」就绪（现有会话 ${chats.length} 个）`,
+      message: `${hostPrefix} CLI 直连正常：Orca Bot「${formatBotDisplayLabel(target, env, environmentName)}」就绪（现有会话 ${chats.length} 个）`,
     };
   }
 
-  const list = await listOrcaBots({ runCli });
+  const list = await listOrcaBots({ environment: env, environmentName, runCli });
   if (list.ok) {
     const hit = list.bots.find((b) => b.name.toLowerCase() === target.toLowerCase());
     if (hit) {
       return {
         ok: true,
         botName: hit.name,
+        environment: env,
         chatCount: 0,
-        message: `本机 CLI 直连正常：已识别 Orca Bot「${hit.name}」`,
+        message: `${hostPrefix} CLI 直连正常：已识别 Orca Bot「${formatBotDisplayLabel(hit.name, env, environmentName)}」`,
       };
     }
     const sample = list.bots.map((b) => b.name).slice(0, 6);
     return {
       ok: false,
-      error: `本机 Orca 中未找到 Bot「${target}」${sample.length ? `（可用：${sample.join('、')}）` : ''}`,
+      error: `${hostPrefix} Orca 中未找到 Bot「${target}」${sample.length ? `（可用：${sample.join('、')}）` : ''}`,
     };
   }
-  return { ok: false, error: `Orca CLI 检测失败：${summarizeCliFailure(chatsRes)}` };
+  return { ok: false, error: `${hostPrefix} Orca CLI 检测失败：${summarizeCliFailure(chatsRes)}` };
 }
 
 export function quoteShellArg(raw, { platform = process.platform } = {}) {
@@ -975,19 +1515,151 @@ export async function refreshNotifyMcpIfMounted({
   return { ok: mounted.ok, refreshed: mounted.ok, ...(mounted.error ? { error: mounted.error } : {}) };
 }
 
+/**
+ * 从 `orca worktree ps [--environment <env>] --json` 响应中提取目标 Bot 的真实 `folder-workspace` 选择器与元数据。
+ * 真实 `orca bot list` / `orca bot chats` 不返回 `folder:<uuid>` 或路径，而 `worktree ps` 对本机与配对远端均包含
+ * `{ workspaceKind: 'folder-workspace', worktreeId: 'folder:<uuid>', path, bot, botHome: true, address: { worktree }, agents }`。
+ * 严格区分 Bot 主文件夹工作区与该 Bot 派生的子 Git Worktree（`workspaceKind: 'git'`），同名多命中时 fail-closed 返回 `null`。
+ */
+export function parseBotWorkspaceFromWorktreePs(parsed, botName) {
+  const targetLower = String(botName ?? '').trim().toLowerCase();
+  if (!targetLower) return null;
+  const root = unwrapPayload(parsed);
+  const rows = Array.isArray(root)
+    ? root
+    : (
+      Array.isArray(root?.worktrees)
+        ? root.worktrees
+        : (Array.isArray(root?.items) ? root.items : (Array.isArray(root?.rows) ? root.rows : []))
+    );
+  if (rows.length === 0) return null;
+
+  const primaryByKey = new Map();
+  const parentFolders = new Set();
+
+  for (const row of rows) {
+    if (!row || typeof row !== 'object') continue;
+    const rawAddrWt = String(row.address?.worktree ?? '').trim();
+    const rawWtId = String(row.worktreeId ?? row.workspaceId ?? row.id ?? '').trim();
+    const wsKind = String(row.workspaceKind ?? row.kind ?? '').trim().toLowerCase();
+    const repoTag = String(row.repo ?? '').trim().toLowerCase();
+    const repoId = String(row.repoId ?? '').trim().toLowerCase();
+    const isFolderWorkspace = Boolean(
+      row.botHome === true
+      || wsKind === 'folder-workspace'
+      || wsKind === 'folder'
+      || /^folder:/i.test(rawAddrWt)
+      || /^folder:/i.test(rawWtId)
+      || repoId.startsWith('folder-workspace:'),
+    );
+
+    const rowBot = String(row.bot ?? row.botName ?? '').trim().toLowerCase();
+    const rowDisplay = String(row.displayName ?? row.name ?? '').trim().toLowerCase();
+
+    if (!isFolderWorkspace) {
+      if (rowBot === targetLower) {
+        const parentSel = String(
+          row.parent?.address?.worktree
+          ?? row.parent?.selector
+          ?? row.workspaceLineage?.parentWorkspaceKey
+          ?? '',
+        ).trim();
+        if (/^folder:/i.test(parentSel)) {
+          parentFolders.add(parentSel);
+        }
+      }
+      continue;
+    }
+
+    const matched = rowBot === targetLower
+      || (
+        (!rowBot || row.botHome === true || repoTag === 'bots')
+        && rowDisplay === targetLower
+      );
+    if (!matched) continue;
+
+    const rawFolderSel = /^folder:/i.test(rawAddrWt)
+      ? rawAddrWt
+      : (/^folder:/i.test(rawWtId) ? rawWtId : (rawAddrWt || rawWtId));
+    const selector = normalizeWorktreeSelector(rawFolderSel, { preferFolder: Boolean(rawFolderSel) });
+    const dir = stripSelectorPrefix(row.path ?? '');
+    const workspaceId = /^folder:/i.test(rawWtId)
+      ? rawWtId
+      : (/^folder:/i.test(rawAddrWt) ? rawAddrWt : (rawWtId || selector));
+    const agentFromRow = String(
+      row.agent
+      ?? row.agentId
+      ?? (
+        Array.isArray(row.agents)
+          ? (row.agents.find((a) => a && typeof a.agentType === 'string' && a.agentType.trim())?.agentType ?? '')
+          : ''
+      )
+      ?? '',
+    ).trim();
+    const dedupeKey = (bareWorkspaceAnchorId(workspaceId || selector) || dir).toLowerCase();
+    if (!dedupeKey) continue;
+    const prev = primaryByKey.get(dedupeKey);
+    primaryByKey.set(dedupeKey, {
+      worktreeSelector: selector || prev?.worktreeSelector || normalizeWorktreeSelector(dir),
+      workspaceId: workspaceId || prev?.workspaceId || '',
+      path: dir || prev?.path || '',
+      agent: agentFromRow || prev?.agent || '',
+    });
+  }
+
+  if (primaryByKey.size > 1) return null;
+  if (primaryByKey.size === 1) {
+    return [...primaryByKey.values()][0];
+  }
+  if (parentFolders.size === 1) {
+    const [folderSel] = [...parentFolders];
+    return {
+      worktreeSelector: folderSel,
+      workspaceId: folderSel,
+      path: '',
+      agent: '',
+    };
+  }
+  return null;
+}
+
+export async function resolveBotWorkspaceViaWorktreePs({
+  botName,
+  environment = '',
+  limit = 200,
+  timeoutMs = 6000,
+  runCli = defaultOrcaCliExecutor,
+} = {}) {
+  const bot = String(botName ?? '').trim();
+  if (!bot) return null;
+  const env = normalizeEnvironmentSelector(environment);
+  const cli = scopeCliExecutor(runCli, env);
+  const cap = Math.max(20, Math.min(500, Number(limit) || 200));
+  let res = await cli(['worktree', 'ps', '--limit', String(cap), '--json'], { timeoutMs });
+  if (!res.ok && /unknown option.*--limit|unexpected argument.*--limit/i.test(`${res.stderr}\n${res.stdout}`)) {
+    res = await cli(['worktree', 'ps', '--json'], { timeoutMs });
+  }
+  if (!res.ok) return null;
+  return parseBotWorkspaceFromWorktreePs(parseLooseJson(res.stdout), bot);
+}
+
 export async function inspectWorktreesMarkdown({
   limit = 12,
   queueOverview = null,
   knownSecrets = [],
+  environment = '',
+  environmentName = '',
   runCli = defaultOrcaCliExecutor,
 } = {}) {
+  const env = normalizeEnvironmentSelector(environment);
+  const cli = scopeCliExecutor(runCli, env);
   const cap = Math.max(1, Math.min(30, Number(limit) || 12));
-  let res = await runCli(['worktree', 'ps', '--limit', String(cap), '--json']);
+  let res = await cli(['worktree', 'ps', '--limit', String(cap), '--json']);
   if (!res.ok && /unknown option.*--limit|unexpected argument.*--limit/i.test(`${res.stderr}\n${res.stdout}`)) {
-    res = await runCli(['worktree', 'ps', '--json']);
+    res = await cli(['worktree', 'ps', '--json']);
   }
 
-  const lines = ['### 📊 Orca 运行状态'];
+  const lines = [env ? `### 📊 Orca 运行状态（远端：${environmentName || env}）` : '### 📊 Orca 运行状态'];
   if (queueOverview && typeof queueOverview === 'object') {
     lines.push(`- **企业微信队列**：执行中 **${Number(queueOverview.running || 0)}** · 排队 **${Number(queueOverview.pending || 0)}**`);
   }

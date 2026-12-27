@@ -6,9 +6,14 @@
 import {
   defaultOrcaCliExecutor,
   listOrcaBots,
+  normalizeEnvironmentSelector,
   normalizeWorktreeSelector,
   parseBotChats,
   parseLooseJson,
+  resolveBotWorkspaceViaWorktreePs,
+  resolveCanonicalEnvironment,
+  sameEnvironment,
+  scopeCliExecutor,
   stripSelectorPrefix,
   summarizeCliFailure,
   unwrapPayload,
@@ -137,11 +142,15 @@ function matchesBotWorkspaceMeta({ botName = '', worktreePath = '', worktreeId =
  */
 export async function resolveBotOrchestrationScope({
   botName = '',
+  environment = '',
+  knownEnvironments = [],
   botWorktreePath = '',
   knownBots = null,
   knownSecrets = [],
   runCli = defaultOrcaCliExecutor,
 } = {}) {
+  const targetEnv = normalizeEnvironmentSelector(environment);
+  runCli = scopeCliExecutor(runCli, targetEnv);
   const cleanBot = String(botName ?? '').trim();
   if (!cleanBot) {
     return { scoped: false, ok: true };
@@ -155,13 +164,19 @@ export async function resolveBotOrchestrationScope({
   const paneKeys = new Set();
   const tabIds = new Set();
 
-  const registerWorkspaceHint = (rawVal) => {
-    const raw = String(rawVal ?? '').trim();
+  const registerWorkspaceHint = (rawVal, { preferFolder = false } = {}) => {
+    if (typeof rawVal !== 'string') return;
+    const raw = rawVal.trim();
     if (!raw) return;
-    const sel = normalizeWorktreeSelector(raw);
-    if (sel && !worktreeSelectors.includes(sel)) worktreeSelectors.push(sel);
     const normPath = normalizeComparablePath(raw);
-    if (isFilesystemPathLike(normPath)) {
+    const pathLike = isFilesystemPathLike(normPath);
+    const sel = normalizeWorktreeSelector(raw, { preferFolder: preferFolder && !pathLike });
+    if (sel && !worktreeSelectors.includes(sel)) {
+      const verifiedFolder = /^folder:/i.test(raw) || (preferFolder && /^folder:/i.test(sel));
+      if (verifiedFolder) worktreeSelectors.unshift(sel);
+      else worktreeSelectors.push(sel);
+    }
+    if (pathLike) {
       botPaths.add(normPath);
     } else {
       const wsId = normalizeComparableWorkspaceId(raw);
@@ -233,13 +248,15 @@ export async function resolveBotOrchestrationScope({
   }
 
   const findMatchingBot = (list) => (Array.isArray(list) ? list : []).find((b) => (
-    b && typeof b === 'object' && [b.name, b.displayName, b.handle, b.id]
+    b && typeof b === 'object'
+    && sameEnvironment(b.environment, targetEnv, knownEnvironments)
+    && [b.name, b.displayName, b.handle, b.id]
       .some((v) => String(v ?? '').trim().toLowerCase() === botNameLower)
   ));
 
   let matchedBot = findMatchingBot(knownBots);
   if (!matchedBot || (botPaths.size === 0 && botWorkspaceIds.size === 0)) {
-    const botsRes = await listOrcaBots({ runCli });
+    const botsRes = await listOrcaBots({ environment: targetEnv, runCli });
     if (botsRes.ok) {
       matchedBot = findMatchingBot(botsRes.bots) || matchedBot;
     }
@@ -255,6 +272,23 @@ export async function resolveBotOrchestrationScope({
     }
   }
 
+  if (botPaths.size === 0 && !worktreeSelectors.some((s) => /^folder:/i.test(s))) {
+    const psHit = await resolveBotWorkspaceViaWorktreePs({
+      botName: cleanBot,
+      environment: targetEnv,
+      runCli,
+    });
+    if (psHit) {
+      hasPositiveBotEvidence = true;
+      if (psHit.worktreeSelector) registerWorkspaceHint(psHit.worktreeSelector, { preferFolder: true });
+      if (psHit.workspaceId) registerWorkspaceHint(psHit.workspaceId, { preferFolder: true });
+      if (psHit.path) registerWorkspaceHint(psHit.path);
+    }
+  }
+
+  const hostScopeLabel = targetEnv
+    ? `远端 Orca（${resolveCanonicalEnvironment(targetEnv, knownEnvironments).name || targetEnv}）`
+    : '本机 Orca';
   const scope = {
     scoped: true,
     ok: hasPositiveBotEvidence,
@@ -271,7 +305,7 @@ export async function resolveBotOrchestrationScope({
     runCurrentProbed: false,
     markdown: hasPositiveBotEvidence
       ? ''
-      : `⚠️ 未在本机 Orca 中识别到当前通道绑定的 Bot「${scrubSecrets(cleanBot, knownSecrets)}」工作区，为防止跨 Bot 越权已中止操作。`,
+      : `⚠️ 未在${hostScopeLabel}中识别到当前通道绑定的 Bot「${scrubSecrets(cleanBot, knownSecrets)}」工作区，为防止跨 Bot 越权已中止操作。`,
   };
 
   if (!scope.ok) {
@@ -442,16 +476,19 @@ export async function resolveCoordinatorTerminalHandleForRun({
   runId = '',
   excludeHandle = '',
   botName = '',
+  environment = '',
+  knownEnvironments = [],
   botWorktreePath = '',
   knownBots = null,
   botScope = null,
   runCli = defaultOrcaCliExecutor,
 } = {}) {
+  runCli = scopeCliExecutor(runCli, environment);
   const targetRunId = String(runId ?? '').trim();
   const skipHandle = String(excludeHandle ?? '').trim();
 
   const scope = botScope || (String(botName ?? '').trim()
-    ? await resolveBotOrchestrationScope({ botName, botWorktreePath, knownBots, runCli })
+    ? await resolveBotOrchestrationScope({ botName, environment, knownEnvironments, botWorktreePath, knownBots, runCli })
     : null);
 
   let candidateHandles = [];
@@ -721,15 +758,20 @@ export async function listOrcaDecisionGates({
   allowLegacyProbe = true,
   maxRuns = 100,
   botName = '',
+  environment = '',
+  knownEnvironments = [],
   botWorktreePath = '',
   knownBots = null,
   botScope = null,
   knownSecrets = [],
   runCli = defaultOrcaCliExecutor,
 } = {}) {
+  runCli = scopeCliExecutor(runCli, environment);
   const scope = botScope || (String(botName ?? '').trim()
     ? await resolveBotOrchestrationScope({
       botName,
+      environment,
+      knownEnvironments,
       botWorktreePath,
       knownBots,
       knownSecrets,
@@ -1012,6 +1054,8 @@ export async function resolveOrcaDecisionGate({
   fromHandleHint = '',
   runIdHint = '',
   botName = '',
+  environment = '',
+  knownEnvironments = [],
   botWorktreePath = '',
   knownBots = null,
   botScope = null,
@@ -1019,6 +1063,7 @@ export async function resolveOrcaDecisionGate({
   knownSecrets = [],
   runCli = defaultOrcaCliExecutor,
 } = {}) {
+  runCli = scopeCliExecutor(runCli, environment);
   const cleanTarget = String(target ?? '').trim();
   const cleanResolution = String(resolution ?? '').trim();
   const cleanBot = String(botName ?? '').trim();
@@ -1033,6 +1078,8 @@ export async function resolveOrcaDecisionGate({
     includeResolved: true,
     allowLegacyProbe: true,
     botName: cleanBot,
+    environment,
+    knownEnvironments,
     botWorktreePath,
     knownBots,
     botScope,
@@ -1542,6 +1589,8 @@ export async function listOrcaWorkers({
   runId = '',
   terminalState = '',
   botName = '',
+  environment = '',
+  knownEnvironments = [],
   botWorktreePath = '',
   knownBots = null,
   botScope = null,
@@ -1549,6 +1598,7 @@ export async function listOrcaWorkers({
   knownSecrets = [],
   runCli = defaultOrcaCliExecutor,
 } = {}) {
+  runCli = scopeCliExecutor(runCli, environment);
   const cleanState = String(terminalState ?? '').trim().toLowerCase();
   if (cleanState && !WORKER_TERMINAL_STATES.has(cleanState)) {
     return {
@@ -1562,6 +1612,8 @@ export async function listOrcaWorkers({
   const scope = botScope || (String(botName ?? '').trim()
     ? await resolveBotOrchestrationScope({
       botName,
+      environment,
+      knownEnvironments,
       botWorktreePath,
       knownBots,
       knownSecrets,
@@ -1788,6 +1840,8 @@ async function resolveDispatchIdOrError({
   preferredWorkers = null,
   preferredWorkersFilter = '',
   botName = '',
+  environment = '',
+  knownEnvironments = [],
   botWorktreePath = '',
   knownBots = null,
   botScope = null,
@@ -1831,6 +1885,8 @@ async function resolveDispatchIdOrError({
 
   const listed = await listOrcaWorkers({
     botName: cleanBot,
+    environment,
+    knownEnvironments,
     botWorktreePath,
     knownBots,
     botScope,
@@ -1909,17 +1965,22 @@ export async function inspectOrcaWorker({
   preferredWorkers = null,
   preferredWorkersFilter = '',
   botName = '',
+  environment = '',
+  knownEnvironments = [],
   botWorktreePath = '',
   knownBots = null,
   botScope = null,
   knownSecrets = [],
   runCli = defaultOrcaCliExecutor,
 } = {}) {
+  runCli = scopeCliExecutor(runCli, environment);
   const resolved = await resolveDispatchIdOrError({
     target,
     preferredWorkers,
     preferredWorkersFilter,
     botName,
+    environment,
+    knownEnvironments,
     botWorktreePath,
     knownBots,
     botScope,
@@ -2007,6 +2068,8 @@ export async function readOrcaWorkerOutput({
   preferredWorkers = null,
   preferredWorkersFilter = '',
   botName = '',
+  environment = '',
+  knownEnvironments = [],
   botWorktreePath = '',
   knownBots = null,
   botScope = null,
@@ -2015,11 +2078,14 @@ export async function readOrcaWorkerOutput({
   knownSecrets = [],
   runCli = defaultOrcaCliExecutor,
 } = {}) {
+  runCli = scopeCliExecutor(runCli, environment);
   const resolved = await resolveDispatchIdOrError({
     target,
     preferredWorkers,
     preferredWorkersFilter,
     botName,
+    environment,
+    knownEnvironments,
     botWorktreePath,
     knownBots,
     botScope,
@@ -2098,17 +2164,22 @@ export async function stopOrcaWorker({
   preferredWorkers = null,
   preferredWorkersFilter = '',
   botName = '',
+  environment = '',
+  knownEnvironments = [],
   botWorktreePath = '',
   knownBots = null,
   botScope = null,
   knownSecrets = [],
   runCli = defaultOrcaCliExecutor,
 } = {}) {
+  runCli = scopeCliExecutor(runCli, environment);
   const resolved = await resolveDispatchIdOrError({
     target,
     preferredWorkers,
     preferredWorkersFilter,
     botName,
+    environment,
+    knownEnvironments,
     botWorktreePath,
     knownBots,
     botScope,
@@ -2161,17 +2232,22 @@ export async function releaseOrcaWorker({
   preferredWorkers = null,
   preferredWorkersFilter = '',
   botName = '',
+  environment = '',
+  knownEnvironments = [],
   botWorktreePath = '',
   knownBots = null,
   botScope = null,
   knownSecrets = [],
   runCli = defaultOrcaCliExecutor,
 } = {}) {
+  runCli = scopeCliExecutor(runCli, environment);
   const resolved = await resolveDispatchIdOrError({
     target,
     preferredWorkers,
     preferredWorkersFilter,
     botName,
+    environment,
+    knownEnvironments,
     botWorktreePath,
     knownBots,
     botScope,

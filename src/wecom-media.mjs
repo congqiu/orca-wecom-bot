@@ -750,11 +750,33 @@ function extractFilenameField(node) {
   return String(node.filename ?? node.file_name ?? node.name ?? node.title ?? '').trim();
 }
 
+const REMOTE_INLINE_TEXT_MAX_BYTES = 32 * 1024;
+const REMOTE_INLINE_TEXT_MAX_CHARS = 16_000;
+
+async function readRemoteInlineText(staged) {
+  if (!staged?.isTextLike || Number(staged.size || 0) > REMOTE_INLINE_TEXT_MAX_BYTES || !staged.savedPath) {
+    return '';
+  }
+  try {
+    const content = await fsp.readFile(staged.savedPath, 'utf8');
+    return content ? content.slice(0, REMOTE_INLINE_TEXT_MAX_CHARS) : '';
+  } catch {
+    return '';
+  }
+}
+
+function buildRemoteUnreadableMediaHint(kindLabel) {
+  return `[跨机器提示] 该${kindLabel}保存在配对宿主机的本地磁盘，当前远端 Bot 无法直接读取宿主机本地路径，也请勿尝试读取该路径或使用 \`[[wecom:file:...]]\` 回传远端文件；如需完整图片/文件能力，建议将 WeCom Bot 插件直接安装到本 Bot 所在机器的 Orca 上。`;
+}
+
 /**
  * 解析企业微信入站消息（支持 `text` / `voice` / `image` / `file` / `mixed`），
  * 自动下载并 AES-256-CBC 解密附件至本机收件箱，组装可直接发送给 Orca 会话的文本提示。
+ * 当 `stageOpts.isRemote === true`（绑定远端配对机器上的 Bot）时，不再输出本机路径读取或
+ * `[[wecom:file:...]]` 回传指令：小型文本文件直接内联正文，二进制/超大附件明确提示远端不可读。
  */
 export async function resolveInboundMessageContent(body, stageOpts = {}) {
+  const isRemote = Boolean(stageOpts?.isRemote);
   const msgType = String(body?.msgtype ?? body?.msg_type ?? 'unknown').trim().toLowerCase();
 
   if (msgType === 'text') {
@@ -797,11 +819,17 @@ export async function resolveInboundMessageContent(body, stageOpts = {}) {
         kind: 'image',
         filenameHint: extractFilenameField(img),
       });
-      const lines = [
-        '[企业微信发来图片]',
-        `- 本地路径: \`${staged.savedPath}\`（${staged.filename} · ${staged.sizeText}）`,
-        '请直接读取并查看该本地图片文件后回应用户；如需向企微回传生成的本地图片或文件，可在回复末尾附上 `[[wecom:file:/绝对路径]]`。',
-      ];
+      const lines = isRemote
+        ? [
+          '[企业微信发来图片]',
+          `- 文件名: \`${staged.filename}\`（${staged.sizeText}）`,
+          buildRemoteUnreadableMediaHint('图片'),
+        ]
+        : [
+          '[企业微信发来图片]',
+          `- 本地路径: \`${staged.savedPath}\`（${staged.filename} · ${staged.sizeText}）`,
+          '请直接读取并查看该本地图片文件后回应用户；如需向企微回传生成的本地图片或文件，可在回复末尾附上 `[[wecom:file:/绝对路径]]`。',
+        ];
       return { ok: true, supported: true, msgType, promptText: lines.join('\n'), attachments: [staged] };
     } catch (err) {
       if (err?.aborted || stageOpts?.signal?.aborted) {
@@ -825,12 +853,29 @@ export async function resolveInboundMessageContent(body, stageOpts = {}) {
         kind: 'file',
         filenameHint: extractFilenameField(fileObj),
       });
-      const lines = [
-        '[企业微信发来文件]',
-        `- 文件名: \`${staged.filename}\`（${staged.sizeText}）`,
-        `- 本地路径: \`${staged.savedPath}\``,
-        '请直接读取并分析该本地文件后回应用户；如需向企微回传处理后的文件或图表，可在回复末尾附上 `[[wecom:file:/绝对路径]]`。',
-      ];
+      let lines;
+      if (isRemote) {
+        const inlineText = await readRemoteInlineText(staged);
+        lines = inlineText
+          ? [
+            '[企业微信发来文本文件]',
+            `- 文件名: \`${staged.filename}\`（${staged.sizeText}）`,
+            `--- 文件内容开始 ---\n${inlineText}\n--- 文件内容结束 ---`,
+            '请直接根据上述内联文本内容回应用户（当前 Bot 运行在远端机器，请勿尝试读取宿主机本地路径或使用 `[[wecom:file:...]]` 回传远端文件）。',
+          ]
+          : [
+            '[企业微信发来文件]',
+            `- 文件名: \`${staged.filename}\`（${staged.sizeText}）`,
+            buildRemoteUnreadableMediaHint('文件'),
+          ];
+      } else {
+        lines = [
+          '[企业微信发来文件]',
+          `- 文件名: \`${staged.filename}\`（${staged.sizeText}）`,
+          `- 本地路径: \`${staged.savedPath}\``,
+          '请直接读取并分析该本地文件后回应用户；如需向企微回传处理后的文件或图表，可在回复末尾附上 `[[wecom:file:/绝对路径]]`。',
+        ];
+      }
       return { ok: true, supported: true, msgType, promptText: lines.join('\n'), attachments: [staged] };
     } catch (err) {
       if (err?.aborted || stageOpts?.signal?.aborted) {
@@ -854,12 +899,18 @@ export async function resolveInboundMessageContent(body, stageOpts = {}) {
         kind: 'video',
         filenameHint: extractFilenameField(videoObj),
       });
-      const lines = [
-        '[企业微信发来视频]',
-        `- 文件名: \`${staged.filename}\`（${staged.sizeText}）`,
-        `- 本地路径: \`${staged.savedPath}\``,
-        '请直接读取并分析该本地视频文件后回应用户；如需向企微回传处理后的文件或图表，可在回复末尾附上 `[[wecom:file:/绝对路径]]`。',
-      ];
+      const lines = isRemote
+        ? [
+          '[企业微信发来视频]',
+          `- 文件名: \`${staged.filename}\`（${staged.sizeText}）`,
+          buildRemoteUnreadableMediaHint('视频'),
+        ]
+        : [
+          '[企业微信发来视频]',
+          `- 文件名: \`${staged.filename}\`（${staged.sizeText}）`,
+          `- 本地路径: \`${staged.savedPath}\``,
+          '请直接读取并分析该本地视频文件后回应用户；如需向企微回传处理后的文件或图表，可在回复末尾附上 `[[wecom:file:/绝对路径]]`。',
+        ];
       return { ok: true, supported: true, msgType, promptText: lines.join('\n'), attachments: [staged] };
     } catch (err) {
       if (err?.aborted || stageOpts?.signal?.aborted) {
@@ -877,6 +928,7 @@ export async function resolveInboundMessageContent(body, stageOpts = {}) {
     const segments = [];
     const attachments = [];
     let mediaIdx = 0;
+    let hasRemoteUnreadable = false;
 
     for (const item of items) {
       if (!item || typeof item !== 'object') continue;
@@ -901,7 +953,17 @@ export async function resolveInboundMessageContent(body, stageOpts = {}) {
           const tag = subType === 'image'
             ? `附图 #${mediaIdx}`
             : (subType === 'video' ? `附视频 #${mediaIdx}` : `附文件 #${mediaIdx}`);
-          segments.push(`[${tag}: \`${staged.savedPath}\` (${staged.filename} · ${staged.sizeText})]`);
+          if (isRemote) {
+            const inlineText = await readRemoteInlineText(staged);
+            if (inlineText) {
+              segments.push(`[${tag}: ${staged.filename} (${staged.sizeText})]\n--- 文件内容开始 ---\n${inlineText}\n--- 文件内容结束 ---`);
+            } else {
+              hasRemoteUnreadable = true;
+              segments.push(`[${tag}: ${staged.filename} (${staged.sizeText})，保存于配对宿主机，远端无法直接读取]`);
+            }
+          } else {
+            segments.push(`[${tag}: \`${staged.savedPath}\` (${staged.filename} · ${staged.sizeText})]`);
+          }
         } catch (err) {
           if (err?.aborted || stageOpts?.signal?.aborted) {
             return { ok: false, aborted: true, supported: true, msgType };
@@ -920,7 +982,13 @@ export async function resolveInboundMessageContent(body, stageOpts = {}) {
       return { ok: false, supported: true, msgType, userError: '图文混排消息未包含可解析的文本或图片。' };
     }
     if (attachments.length > 0) {
-      segments.push('（上面括号内为已解密落盘的本机文件路径，请直接读取查看；如需回传本地图片或文件给企微，可在回复末尾附上 `[[wecom:file:/绝对路径]]`。）');
+      if (isRemote) {
+        if (hasRemoteUnreadable) {
+          segments.push(buildRemoteUnreadableMediaHint('附件'));
+        }
+      } else {
+        segments.push('（上面括号内为已解密落盘的本机文件路径，请直接读取查看；如需回传本地图片或文件给企微，可在回复末尾附上 `[[wecom:file:/绝对路径]]`。）');
+      }
     }
     return {
       ok: true,

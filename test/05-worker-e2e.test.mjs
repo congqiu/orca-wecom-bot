@@ -1494,7 +1494,7 @@ describe('worker.mjs 全链路端到端流程与安全边界', () => {
     await svc.start();
 
     try {
-      const encUid = 'woBcK099887766554433221100abcdef';
+      const encUid = 'woDemo99887766554433221100abcdef';
       const created = await svc.dispatchPanelRpc('wecom-bot.channel.create', {
         botName: 'Coordinator',
         botId: 'aib_ux_1',

@@ -615,9 +615,92 @@
   function botEquals(a, b) {
     return String(a || '').trim().toLowerCase() === String(b || '').trim().toLowerCase();
   }
+  function normEnv(val) {
+    var s = String(val == null ? '' : val).replace(/[\r\n\0]/g, '').trim();
+    if (!s) return '';
+    s = s.replace(/^--(?:environment|on)(?:=|\s+)/i, '').trim();
+    if (!s || /^ssh:/i.test(s)) return '';
+    s = s.replace(/^runtime:/i, '').trim();
+    if (!s || /^(?:local|localhost|this\s+machine)$/i.test(s) || s.charAt(0) === '-') return '';
+    return s;
+  }
+  function envEquals(a, b) {
+    var na = normEnv(a).toLowerCase();
+    var nb = normEnv(b).toLowerCase();
+    if (!na && !nb) return true;
+    if (!na || !nb) return false;
+    if (na === nb) return true;
+    var envs = (ui.snap && Array.isArray(ui.snap.environments)) ? ui.snap.environments : [];
+    for (var i = 0; i < envs.length; i++) {
+      var e = envs[i];
+      if (!e || typeof e !== 'object') continue;
+      var aliases = [e.id, e.selector, e.name]
+        .map(function (x) { return normEnv(x).toLowerCase(); })
+        .filter(Boolean);
+      if (aliases.indexOf(na) >= 0 && aliases.indexOf(nb) >= 0) return true;
+    }
+    return false;
+  }
+  function sameBotTarget(a, b) {
+    if (!a || !b) return false;
+    var nameA = a.botName || a.name || '';
+    var nameB = b.botName || b.name || '';
+    return botEquals(nameA, nameB) && envEquals(a.environment, b.environment);
+  }
+  function formatBotLabel(botName, environment, environmentName) {
+    var n = String(botName || '').trim();
+    var env = normEnv(environment);
+    if (!env) return n;
+    var label = String(environmentName || '').trim() || env;
+    return n ? (n + ' @ ' + label) : label;
+  }
+  function knownBotEntries(snap) {
+    var s = snap || {};
+    if (Array.isArray(s.knownBots) && s.knownBots.length > 0) return s.knownBots;
+    return (s.knownBotNames || []).map(function (n) {
+      return { name: n, displayName: n, environment: '', environmentName: '', isRemote: false, label: n };
+    });
+  }
+  function encodeBotTarget(botName, environment) {
+    var n = String(botName || '').trim();
+    if (!n) return '';
+    var env = normEnv(environment);
+    return env ? ('env:' + encodeURIComponent(env) + '|' + n) : ('local|' + n);
+  }
+  function decodeBotTarget(raw) {
+    var s = String(raw || '').trim();
+    if (!s) return { botName: '', environment: '', environmentName: '' };
+    if (s.indexOf('local|') === 0) {
+      return { botName: s.slice(6), environment: '', environmentName: '' };
+    }
+    if (s.indexOf('env:') === 0) {
+      var bar = s.indexOf('|');
+      if (bar > 4) {
+        var env = '';
+        try { env = decodeURIComponent(s.slice(4, bar)); } catch (e) { env = s.slice(4, bar); }
+        var name = s.slice(bar + 1);
+        var entries = knownBotEntries(ui.snap);
+        var hit = entries.find(function (b) { return botEquals(b.name, name) && envEquals(b.environment, env); });
+        var envList = (ui.snap && Array.isArray(ui.snap.environments)) ? ui.snap.environments : [];
+        var envHit = envList.find(function (e) { return envEquals(e.selector || e.id, env) || envEquals(e.name, env); });
+        return {
+          botName: name,
+          environment: env,
+          environmentName: (hit && hit.environmentName) || (envHit && envHit.name) || env
+        };
+      }
+    }
+    return { botName: s, environment: '', environmentName: '' };
+  }
+  function botOptionLabel(entry, hasRemote) {
+    if (!entry) return '';
+    var env = normEnv(entry.environment);
+    if (env) return entry.name + ' @ ' + (entry.environmentName || env);
+    return hasRemote ? (entry.name + '（本机）') : entry.name;
+  }
   function makeFocusKey(f) {
-    if (!f || typeof f !== 'object') return 'unknown::';
-    return [f.kind || 'unknown', f.botName || '', f.workspaceName || ''].join(':');
+    if (!f || typeof f !== 'object') return 'unknown:::';
+    return [f.kind || 'unknown', normEnv(f.environment), f.botName || '', f.workspaceName || ''].join(':');
   }
   function roleBadgeText(mode) {
     if (mode === 'personal' || mode === 'persistent') return '个人分身';
@@ -666,14 +749,31 @@
     return pluginRpc.request(method, payload || {});
   }
 
-  function currentTargetBotName() {
+  function currentTargetBot() {
     var s = ui.snap || {};
     var f = s.focus || {};
-    if (f.kind === 'bot' && f.botName) return f.botName;
+    if (f.kind === 'bot' && f.botName) {
+      return {
+        botName: f.botName,
+        environment: normEnv(f.environment),
+        environmentName: String(f.environmentName || '').trim() || normEnv(f.environment)
+      };
+    }
     var sel = $('selFallbackBot');
-    if (sel && sel.value) return sel.value;
-    var names = s.knownBotNames || [];
-    return names.length === 1 ? names[0] : '';
+    if (sel && sel.value) return decodeBotTarget(sel.value);
+    var entries = knownBotEntries(s);
+    if (entries.length === 1) {
+      return {
+        botName: entries[0].name,
+        environment: normEnv(entries[0].environment),
+        environmentName: String(entries[0].environmentName || '').trim() || normEnv(entries[0].environment)
+      };
+    }
+    return { botName: '', environment: '', environmentName: '' };
+  }
+
+  function currentTargetBotName() {
+    return currentTargetBot().botName;
   }
 
   // ---------------------------------------------------------------- 状态同步
@@ -712,7 +812,7 @@
 
   function makeWsHintSig(ws) {
     if (!ws || typeof ws !== 'object') return '';
-    return String(ws.displayName || '') + '\u0000' + String(ws.branch || '');
+    return String(ws.workspaceId || '') + '\u0000' + String(ws.hostId || ws.environment || '') + '\u0000' + String(ws.displayName || '') + '\u0000' + String(ws.branch || '');
   }
 
   function refreshAll() {
@@ -753,6 +853,8 @@
         if (!ui.snap) ui.snap = {};
         ui.snap.focus = res.focus;
         if (Array.isArray(res.knownBotNames)) ui.snap.knownBotNames = res.knownBotNames;
+        if (Array.isArray(res.knownBots)) ui.snap.knownBots = res.knownBots;
+        if (Array.isArray(res.environments)) ui.snap.environments = res.environments;
         syncFocusKey(res.focus);
         renderAll();
       }
@@ -844,25 +946,32 @@
 
     if (focus.kind === 'bot' && focus.botName) {
       $('fallbackPickerCard').classList.add('hidden');
-      var myChannels = channels.filter(function (c) { return botEquals(c.botName, focus.botName); });
-      var orphanChannels = channels.filter(function (c) { return Boolean(c.botMissing) && !botEquals(c.botName, focus.botName); });
+      var myChannels = channels.filter(function (c) { return sameBotTarget(c, focus); });
+      var orphanChannels = channels.filter(function (c) { return Boolean(c.botMissing) && !sameBotTarget(c, focus); });
       var otherCount = channels.length - myChannels.length - orphanChannels.length;
+      var focusEnv = normEnv(focus.environment);
+      var focusEnvBadge = focusEnv
+        ? '<span class="badge" title="该 Bot 运行在已配对的远端 Orca 机器上">🌐 ' + esc(focus.environmentName || focusEnv) + '</span>'
+        : '';
+      var focusDisplay = formatBotLabel(focus.botName, focusEnv, focus.environmentName);
 
       strip.classList.remove('hidden');
       if (!ui.viewAll) {
         visibleChannels = myChannels.concat(orphanChannels);
-        if (channels.length === 1 && myChannels.length === 1 && botEquals(myChannels[0].name, focus.botName)) {
+        if (!focusEnv && channels.length === 1 && myChannels.length === 1 && botEquals(myChannels[0].name, focus.botName)) {
           strip.classList.add('hidden');
         }
         showBotOwnerTag = orphanChannels.length > 0;
         strip.innerHTML =
           '<span class="badge bot">🤖 ' + esc(focus.botName) + '</span>' +
+          focusEnvBadge +
           '<span class="small muted">' + (myChannels.length > 1 ? myChannels.length + ' 个企微机器人' : '') + '</span>' +
           '<span class="spacer"></span>' +
           (otherCount > 0 ? '<button type="button" id="btnSwitchAll" class="sm">全部 Bot (' + esc(channels.length) + ')</button>' : '');
       } else {
         strip.innerHTML =
           '<span class="badge bot">🤖 ' + esc(focus.botName) + '</span>' +
+          focusEnvBadge +
           '<span class="small muted">正在浏览全部企微机器人（共 ' + esc(channels.length) + ' 个）</span>' +
           '<span class="spacer"></span>' +
           '<button type="button" id="btnSwitchAll" class="sm">仅看当前 Bot (' + esc(myChannels.length) + ')</button>';
@@ -878,16 +987,17 @@
       if (!ui.viewAll && myChannels.length === 0 && orphanChannels.length === 0) {
         $('onboardHero').classList.remove('hidden');
         $('addMoreFold').classList.add('hidden');
-        $('heroTitle').textContent = '接入企业微信';
+        $('heroTitle').textContent = focusEnv ? ('接入企业微信 · ' + focusDisplay) : '接入企业微信';
         mountSharedCreationWidgets('hero');
       } else {
         $('onboardHero').classList.add('hidden');
         $('addMoreFold').classList.remove('hidden');
-        $('addMoreTitle').textContent = '为「' + focus.botName + '」再绑定一个企业微信机器人';
+        $('addMoreTitle').textContent = '为「' + focusDisplay + '」再绑定一个企业微信机器人';
         mountSharedCreationWidgets('more');
       }
     } else {
-      renderFallbackBotPicker(s.knownBotNames || []);
+      var botEntries = knownBotEntries(s);
+      renderFallbackBotPicker(botEntries);
       if (focus.kind === 'project') {
         strip.classList.remove('hidden');
         strip.innerHTML =
@@ -903,12 +1013,12 @@
         strip.classList.add('hidden');
       }
 
-      if (channels.length === 0 && (s.knownBotNames || []).length > 0) {
+      if (channels.length === 0 && botEntries.length > 0) {
         $('onboardHero').classList.remove('hidden');
         $('addMoreFold').classList.add('hidden');
         $('heroTitle').textContent = '接入企业微信智能机器人';
         mountSharedCreationWidgets('hero');
-      } else if ((s.knownBotNames || []).length > 0) {
+      } else if (botEntries.length > 0) {
         $('onboardHero').classList.add('hidden');
         $('addMoreFold').classList.remove('hidden');
         $('addMoreTitle').textContent = '新增企业微信机器人';
@@ -925,10 +1035,10 @@
     }
   }
 
-  function renderFallbackBotPicker(knownNames) {
+  function renderFallbackBotPicker(botEntries) {
     var box = $('fallbackPickerCard');
     var sel = $('selFallbackBot');
-    if (!knownNames.length) {
+    if (!botEntries.length) {
       if (sel.value) resetCreation();
       box.classList.remove('hidden');
       $('fallbackPickerLabel').textContent = '请先在 Orca 左侧点进一个 Bot，即可一键扫码绑定企业微信。';
@@ -940,10 +1050,14 @@
     $('fallbackPickerLabel').textContent = '新接入的企微机器人绑定到：';
     sel.classList.remove('hidden');
     var prev = sel.value;
-    sel.innerHTML = knownNames.map(function (n) {
-      return '<option value="' + esc(n) + '">' + esc(n) + '</option>';
+    var hasRemote = botEntries.some(function (b) { return Boolean(normEnv(b.environment)); });
+    var values = [];
+    sel.innerHTML = botEntries.map(function (b) {
+      var val = encodeBotTarget(b.name, b.environment);
+      values.push(val);
+      return '<option value="' + esc(val) + '">' + esc(botOptionLabel(b, hasRemote)) + '</option>';
     }).join('');
-    if (prev && knownNames.indexOf(prev) >= 0) sel.value = prev;
+    if (prev && values.indexOf(prev) >= 0) sel.value = prev;
     if (prev && prev !== sel.value) resetCreation();
   }
 
@@ -1170,11 +1284,12 @@
         if (!sel.value) return;
         var cid = sel.getAttribute('data-id');
         var prevBot = sel.getAttribute('data-prev-bot') || '';
+        var parsedTarget = decodeBotTarget(sel.value);
         var nameInp = $('set-name-' + cid);
         if (nameInp && prevBot && botEquals(nameInp.value.trim(), prevBot)) {
-          nameInp.value = sel.value;
+          nameInp.value = parsedTarget.botName;
         }
-        sel.setAttribute('data-prev-bot', sel.value);
+        sel.setAttribute('data-prev-bot', parsedTarget.botName);
       });
     });
 
@@ -1183,9 +1298,11 @@
         if (btn.disabled) return;
         var cid = btn.getAttribute('data-id');
         var nextBot = String(btn.getAttribute('data-rebind-bot') || '').trim();
+        var nextEnv = normEnv(btn.getAttribute('data-rebind-env') || '');
+        var nextEnvName = String(btn.getAttribute('data-rebind-env-name') || '').trim();
         if (!cid || !nextBot) return;
         var ch = ((ui.snap && ui.snap.channels) || []).filter(function (x) { return x.id === cid; })[0];
-        var payload = { id: cid, botName: nextBot };
+        var payload = { id: cid, botName: nextBot, environment: nextEnv, environmentName: nextEnv ? (nextEnvName || nextEnv) : '' };
         if (ch && botEquals(ch.name, ch.botName)) {
           payload.name = nextBot;
         }
@@ -1193,7 +1310,7 @@
         callRpc('wecom-bot.channel.update', payload).then(function (r) {
           btn.disabled = false;
           if (r && r.ok) {
-            notifyToast('✅ 已重新关联到 Bot「' + nextBot + '」');
+            notifyToast('✅ 已重新关联到 Bot「' + formatBotLabel(nextBot, nextEnv, nextEnvName) + '」');
             refreshAll();
             return;
           }
@@ -1370,11 +1487,20 @@
     var effectiveOwner = c.effectiveOwnerId || '';
 
     var html = '<div class="ch-card" data-channel-card-id="' + esc(c.id) + '">';
+    var chEnv = normEnv(c.environment);
+    var chIsRemote = Boolean(c.isRemote || chEnv);
+    var chBotLabel = c.botDisplayLabel || formatBotLabel(c.botName, chEnv, c.environmentName);
     html += '<div class="row">';
     html += '<b style="font-size:13px">' + esc(c.name) + '</b>';
     html += stateBadgeHtml(c);
+    if (chIsRemote) {
+      html += '<span class="badge" title="目标 Orca Bot 运行在远端配对机器上">🌐 ' + esc(c.environmentName || chEnv) + '</span>';
+    }
+    if (chIsRemote && c.envUnreachable) {
+      html += '<span class="badge warn" title="远端机器「' + esc(c.environmentName || chEnv) + '」当前未连通或离线，请检查 Orca 配对连接">⚠️ 远端离线</span>';
+    }
     if (c.botMissing) {
-      html += '<span class="badge err" title="本机 Orca 中未找到名为「' + esc(c.botName) + '」的 Bot，可能已被重命名或删除">⚠️ Bot 未找到</span>';
+      html += '<span class="badge err" title="' + esc(chIsRemote ? ('远端机器「' + (c.environmentName || chEnv) + '」') : '本机') + ' Orca 中未找到名为「' + esc(c.botName) + '」的 Bot，可能已被重命名或删除">⚠️ Bot 未找到</span>';
     }
     if (taskTotal > 0) {
       html += '<span class="badge warn">执行 ' + esc(c.runningTasks || 0) + ' · 排队 ' + esc(c.pendingTasks || 0) + '</span>';
@@ -1382,8 +1508,8 @@
     html += '</div>';
 
     html += '<div class="ch-stats">';
-    if (showBotOwnerTag || c.botMissing) {
-      html += '<span>绑定 <code class="mono">' + esc(c.botName) + '</code></span>';
+    if (showBotOwnerTag || c.botMissing || chIsRemote) {
+      html += '<span>绑定 <code class="mono">' + esc(chBotLabel) + '</code></span>';
     }
     html += '<span>BotID <code class="mono">' + esc(c.botIdMasked) + '</code></span>';
     html += isStateless
@@ -1396,10 +1522,11 @@
 
     if (c.botMissing) {
       var curFocus = (ui.snap && ui.snap.focus) || {};
+      var curFocusLabel = formatBotLabel(curFocus.botName, curFocus.environment, curFocus.environmentName);
       html += '<div class="blocked-alert" style="margin-top:7px;margin-bottom:0">';
-      html += '<span>未找到原绑定 Bot「<b>' + esc(c.botName) + '</b>」（如已改名或重建可一键重新关联，企微密钥、白名单及归属该 Bot 的历史会话均保留）：</span>';
+      html += '<span>未找到原绑定 Bot「<b>' + esc(chBotLabel) + '</b>」（如已改名或重建可一键重新关联，企微密钥、白名单及归属该 Bot 的历史会话均保留）：</span>';
       if (curFocus.kind === 'bot' && curFocus.botName) {
-        html += '<button type="button" data-rebind-bot="' + esc(curFocus.botName) + '" data-id="' + esc(c.id) + '">🔗 重新关联到「' + esc(curFocus.botName) + '」</button>';
+        html += '<button type="button" data-rebind-bot="' + esc(curFocus.botName) + '" data-rebind-env="' + esc(normEnv(curFocus.environment)) + '" data-rebind-env-name="' + esc(curFocus.environmentName || '') + '" data-id="' + esc(c.id) + '">🔗 重新关联到「' + esc(curFocusLabel) + '」</button>';
       } else {
         html += '<button type="button" data-ch-act="open-connection" data-id="' + esc(c.id) + '">选择目标 Bot 重新关联</button>';
       }
@@ -1545,28 +1672,33 @@
     html += '</div>';
     html += saveRow('target');
     html += '<div class="sep"></div><b>定时巡检推送（可选）</b>';
-    html += '<div class="muted">日常对话无需挂载。定时任务要主动发送消息、卡片或附件时，再启用 wecom_notify。</div>';
-    html += '<div class="toolbar"><button type="button" class="sm" data-ch-act="mount-mcp" data-id="' + esc(c.id) + '"' + (mcpBusy ? ' disabled' : '') + '>' + (mcpBusy ? '正在挂载…' : '一键挂载 wecom_notify 到「' + esc(c.botName) + '」') + '</button></div>';
-    if (mcpNote) {
-      html += '<div class="' + (mcpNote.ok ? 'msg-ok' : 'msg-err') + '">' + esc(mcpNote.text) + '</div>';
+    if (chIsRemote) {
+      html += '<div class="note">当前绑定的是远端机器「' + esc(c.environmentName || chEnv) + '」上的 Bot：<code>wecom_notify</code> 依赖本机 127.0.0.1 回环端口，暂不支持跨机器挂载；如需定时主动推送或完整图片/文件收发，建议将 WeCom Bot 插件直接安装到该远端机器的 Orca 上。</div>';
+    } else {
+      html += '<div class="muted">日常对话无需挂载。定时任务要主动发送消息、卡片或附件时，再启用 wecom_notify。</div>';
+      html += '<div class="toolbar"><button type="button" class="sm" data-ch-act="mount-mcp" data-id="' + esc(c.id) + '"' + (mcpBusy ? ' disabled' : '') + '>' + (mcpBusy ? '正在挂载…' : '一键挂载 wecom_notify 到「' + esc(c.botName) + '」') + '</button></div>';
+      if (mcpNote) {
+        html += '<div class="' + (mcpNote.ok ? 'msg-ok' : 'msg-err') + '">' + esc(mcpNote.text) + '</div>';
+      }
+      html += '<div class="cmd-box"><pre>' + esc(formatMcpCliCmd(c)) + '</pre><button type="button" class="sm" data-copy-mcp="1" data-id="' + esc(c.id) + '">复制</button></div>';
     }
-    html += '<div class="cmd-box"><pre>' + esc(formatMcpCliCmd(c)) + '</pre><button type="button" class="sm" data-copy-mcp="1" data-id="' + esc(c.id) + '">复制</button></div>';
     html += '</div></details>';
-    html += group('connection', '连接管理', botEquals(c.name, c.botName) ? '凭证与绑定' : c.botName);
-    var knownNames = (ui.snap && Array.isArray(ui.snap.knownBotNames)) ? ui.snap.knownBotNames : [];
-    var hasCurInKnown = knownNames.some(function (n) { return botEquals(n, c.botName); });
+    html += group('connection', '连接管理', (!chIsRemote && botEquals(c.name, c.botName)) ? '凭证与绑定' : chBotLabel);
+    var botOptions = knownBotEntries(ui.snap);
+    var hasAnyRemoteBot = chIsRemote || botOptions.some(function (b) { return Boolean(normEnv(b.environment)); });
+    var hasCurInKnown = botOptions.some(function (b) { return sameBotTarget(b, c); });
     html += '<div class="grid2">';
     html += '<div><label for="set-name-' + id + '" class="field-label">通道显示名称</label><input id="set-name-' + esc(c.id) + '" value="' + esc(c.name) + '"></div>';
     html += '<div><label for="set-botname-' + id + '" class="field-label">绑定 Orca Bot</label><select id="set-botname-' + esc(c.id) + '" data-botname-select="1" data-prev-bot="' + esc(c.botName) + '" data-id="' + esc(c.id) + '">';
     if ((!hasCurInKnown || c.botMissing) && c.botName) {
       var missingSuffix = c.botMissing
         ? (hasCurInKnown ? '（原同名 Bot 已变更，可改选下方重新关联）' : '（未找到，请改选新名称）')
-        : '';
-      html += '<option value="" selected>' + esc(c.botName + missingSuffix) + '</option>';
+        : ((chIsRemote && c.envUnreachable) ? '（远端离线）' : '');
+      html += '<option value="" selected>' + esc(chBotLabel + missingSuffix) + '</option>';
     }
-    html += knownNames.map(function (n) {
-      var sel = (!c.botMissing && botEquals(n, c.botName)) ? ' selected' : '';
-      return '<option value="' + esc(n) + '"' + sel + '>' + esc(n) + '</option>';
+    html += botOptions.map(function (b) {
+      var sel = (!c.botMissing && sameBotTarget(b, c)) ? ' selected' : '';
+      return '<option value="' + esc(encodeBotTarget(b.name, b.environment)) + '"' + sel + '>' + esc(botOptionLabel(b, hasAnyRemoteBot)) + '</option>';
     }).join('');
     html += '</select></div>';
     html += '<div><label for="set-botid-' + id + '" class="field-label">更换 BotID（留空不变）</label><input id="set-botid-' + esc(c.id) + '" placeholder="' + esc(c.botIdMasked) + '"></div>';
@@ -1736,10 +1868,17 @@
       payload.defaultChatTarget = $('set-target-' + id).value.trim();
     } else {
       payload.name = $('set-name-' + id).value.trim();
-      var bot = $('set-botname-' + id).value.trim();
+      var botRaw = $('set-botname-' + id).value.trim();
       var botId = $('set-botid-' + id).value.trim();
       var secret = $('set-secret-' + id).value;
-      if (bot) payload.botName = bot;
+      if (botRaw) {
+        var parsedBot = decodeBotTarget(botRaw);
+        if (parsedBot.botName) {
+          payload.botName = parsedBot.botName;
+          payload.environment = parsedBot.environment;
+          payload.environmentName = parsedBot.environmentName;
+        }
+      }
       if (botId) payload.botId = botId;
       if (secret) payload.secret = secret;
     }
@@ -1786,8 +1925,11 @@
   }
 
   function selectedBinding() {
+    var target = currentTargetBot();
     return {
-      botName: currentTargetBotName(),
+      botName: target.botName,
+      environment: target.environment,
+      environmentName: target.environmentName,
       sessionMode: $('modeChoices').querySelector('input:checked').value
     };
   }
@@ -1808,7 +1950,7 @@
     if (!binding.botName) return notifyToast('请先选择目标 Bot');
     $('chooseMode').classList.add('hidden');
     $('qrStageShared').classList.remove('hidden');
-    $('qrTarget').textContent = binding.botName + ' · ' + roleBadgeText(binding.sessionMode);
+    $('qrTarget').textContent = formatBotLabel(binding.botName, binding.environment, binding.environmentName) + ' · ' + roleBadgeText(binding.sessionMode);
     $('qrSvgBox').classList.add('hidden');
     $('btnRetryQr').classList.add('hidden');
     $('qrCountdown').textContent = '';
@@ -1851,7 +1993,7 @@
 
   async function createBinding(binding, generation) {
     if (ui.qrCreating) return;
-    if (!binding.botName || !botEquals(binding.botName, currentTargetBotName())) {
+    if (!binding.botName || !sameBotTarget(binding, currentTargetBot())) {
       resetCreation();
       notifyToast('请重新选择要绑定的 Bot');
       return;
@@ -1861,7 +2003,7 @@
     try {
       checkResult(await callRpc('wecom-bot.channel.create', binding));
       if (generation === ui.qrGeneration) resetCreation();
-      notifyToast('已绑定「' + binding.botName + '」，正在连接');
+      notifyToast('已绑定「' + formatBotLabel(binding.botName, binding.environment, binding.environmentName) + '」，正在连接');
       await refreshAll();
     } catch (err) {
       if (generation !== ui.qrGeneration) return;
@@ -1955,14 +2097,14 @@
             sessionMode: 'shared',
             sessionCount: 2,
             strictAllowlist: true,
-            allowedUsers: ['alex.demo', 'woBcK01234567890abcdef1234567890'],
-            userAliases: { 'woBcK01234567890abcdef1234567890': '李四' },
+            allowedUsers: ['alex.demo', 'woDemo0123456789abcdef1234567890'],
+            userAliases: { 'woDemo0123456789abcdef1234567890': '李四' },
             ownerUserId: 'alex.demo',
             effectiveOwnerId: 'alex.demo',
             syncDesktopChat: false,
             defaultChatTarget: '',
-            lastChatTarget: 'single:woBcK01234567890abcdef1234567890',
-            recentTargets: ['single:woBcK01234567890abcdef1234567890', 'group:wr_dev_team_01', 'single:alex.demo'],
+            lastChatTarget: 'single:woDemo0123456789abcdef1234567890',
+            recentTargets: ['single:woDemo0123456789abcdef1234567890', 'group:wr_dev_team_01', 'single:alex.demo'],
             blockedSenders: ['zhangsan'],
             state: 'online',
             stateLabel: '在线',

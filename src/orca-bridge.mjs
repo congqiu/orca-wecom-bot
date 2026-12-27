@@ -7,6 +7,7 @@ import {
   composeStreamWithThinkBlock, digest24, sanitizeEnvelopeToken, scrubSecrets,
 } from './sanitize.mjs';
 import {
+  LOCAL_ENVIRONMENT,
   NOTIFY_MCP_NAME,
   bareSessionId,
   buildCleanChildEnv,
@@ -17,31 +18,45 @@ import {
   createOrcaCliExecutor,
   defaultOrcaCliExecutor,
   findOrcaBotByOwnedSessions,
+  formatBotDisplayLabel,
   formatSessionSelector,
   hasMountedToolInCliOutput,
   inspectWorktreesMarkdown,
   isAppImageMainBinary,
   isAppImageRootPath,
+  isRemoteEnvironment,
+  isTerminalSessionSelector,
   isUnknownOrcaBotError,
+  listAllOrcaBots,
   listOrcaBots,
+  listOrcaEnvironments,
   locateNodeRuntime,
   locateOrcaCli,
   matchKnownOrcaBot,
   mountNotifyMcp,
+  normalizeEnvironmentSelector,
   normalizeWorktreeSelector,
   openPluginPanel,
   parseBotChats,
+  parseBotWorkspaceFromWorktreePs,
   parseBotsArray,
+  parseEnvironmentsArray,
+  parseInlineRemoteBots,
   parseLooseJson,
   parsePluginKeyFromList,
   refreshNotifyMcpIfMounted,
+  resolveBotWorkspaceViaWorktreePs,
+  resolveCanonicalEnvironment,
   resolveFocusedTarget,
+  sameEnvironment,
+  scopeCliExecutor,
   stripSelectorPrefix,
   summarizeCliFailure,
   unwrapPayload,
 } from './orca-cli-locator.mjs';
 
 export {
+  LOCAL_ENVIRONMENT,
   NOTIFY_MCP_NAME,
   bareSessionId,
   buildCleanChildEnv,
@@ -52,25 +67,38 @@ export {
   createOrcaCliExecutor,
   defaultOrcaCliExecutor,
   findOrcaBotByOwnedSessions,
+  formatBotDisplayLabel,
   formatSessionSelector,
   hasMountedToolInCliOutput,
   inspectWorktreesMarkdown,
   isAppImageMainBinary,
   isAppImageRootPath,
+  isRemoteEnvironment,
+  isTerminalSessionSelector,
   isUnknownOrcaBotError,
+  listAllOrcaBots,
   listOrcaBots,
+  listOrcaEnvironments,
   locateNodeRuntime,
   locateOrcaCli,
   matchKnownOrcaBot,
   mountNotifyMcp,
+  normalizeEnvironmentSelector,
   normalizeWorktreeSelector,
   openPluginPanel,
   parseBotChats,
+  parseBotWorkspaceFromWorktreePs,
   parseBotsArray,
+  parseEnvironmentsArray,
+  parseInlineRemoteBots,
   parseLooseJson,
   parsePluginKeyFromList,
   refreshNotifyMcpIfMounted,
+  resolveBotWorkspaceViaWorktreePs,
+  resolveCanonicalEnvironment,
   resolveFocusedTarget,
+  sameEnvironment,
+  scopeCliExecutor,
   stripSelectorPrefix,
   summarizeCliFailure,
   unwrapPayload,
@@ -78,9 +106,10 @@ export {
 
 function sessionIdFromChatRow(row) {
   if (!row || typeof row !== 'object') return '';
-  return String(
-    row.orcaSessionId ?? row.sessionId ?? row.session_id ?? row.chatId ?? row.id ?? '',
-  ).trim();
+  for (const cand of [row.orcaSessionId, row.sessionId, row.session_id, row.chatId, row.id]) {
+    if (typeof cand === 'string' && cand.trim()) return cand.trim();
+  }
+  return '';
 }
 
 function isPrimaryHomeChat(row, homeChatId = '') {
@@ -253,14 +282,16 @@ export function shouldInjectCallerEnvelope(
 
 export async function resolveBotHomeSession({
   botName,
+  environment = '',
   occupiedIds = [],
   runCli = defaultOrcaCliExecutor,
 } = {}) {
   const bot = String(botName ?? '').trim();
   if (!bot) return { ok: false, error: '未指定目标 Orca Bot 名称' };
+  const cli = scopeCliExecutor(runCli, environment);
 
   const occupied = new Set((Array.isArray(occupiedIds) ? occupiedIds : []).map(bareSessionId).filter(Boolean));
-  const chatsRes = await runCli(['bot', 'chats', '--bot', bot, '--json']);
+  const chatsRes = await cli(['bot', 'chats', '--bot', bot, '--json']);
   if (!chatsRes.ok) {
     return { ok: false, error: summarizeCliFailure(chatsRes) };
   }
@@ -276,32 +307,190 @@ export async function resolveBotHomeSession({
   return { ok: false, error: '尚未找到主聊天（Home Chat）会话' };
 }
 
+function extractLaunchedSessionId(root, rawStdout = '') {
+  const obj = root && typeof root === 'object' ? root : {};
+  const outcomeKind = String(obj.outcome?.kind ?? '').trim().toLowerCase();
+  const normalizeCandidate = (val, { allowGenericId = false } = {}) => {
+    if (val && typeof val === 'object' && !Array.isArray(val)) {
+      for (const sub of [val.orcaSessionId, val.sessionId, val.session_id, val.chatId, val.chat_id, val.address]) {
+        if (typeof sub === 'string') {
+          const hit = normalizeCandidate(sub, { allowGenericId });
+          if (hit) return hit;
+        }
+      }
+      return '';
+    }
+    if (typeof val !== 'string') return '';
+    const raw = val.trim();
+    if (!raw) return '';
+    if (raw.startsWith('orca_session_id:')) {
+      const bare = bareSessionId(raw);
+      return /^[A-Za-z0-9_-]{2,}$/.test(bare) ? bare : '';
+    }
+    if (/^term_/i.test(raw)) return '';
+    if (!allowGenericId && /^[a-z_]+:/i.test(raw)) return '';
+    if (!/^[A-Za-z0-9_-]{2,}$/.test(raw)) return '';
+    return raw;
+  };
+
+  const structured = [
+    obj.orcaSessionId,
+    obj.sessionId,
+    obj.session_id,
+    obj.chatId,
+    obj.chat_id,
+    obj.address,
+    obj.outcome?.orcaSessionId,
+    obj.outcome?.sessionId,
+    obj.outcome?.session_id,
+    obj.outcome?.chatId,
+    obj.outcome?.chat_id,
+    obj.outcome?.address,
+    obj.outcome?.chat?.orcaSessionId,
+    obj.outcome?.chat?.sessionId,
+    obj.outcome?.chat?.id,
+    obj.outcome?.session?.orcaSessionId,
+    obj.outcome?.session?.sessionId,
+    obj.outcome?.session?.id,
+    obj.outcome?.agent?.orcaSessionId,
+    obj.outcome?.agent?.sessionId,
+    obj.outcome?.agent?.address,
+    obj.agent?.orcaSessionId,
+    obj.agent?.sessionId,
+    obj.agent?.address,
+    obj.session?.orcaSessionId,
+    obj.session?.sessionId,
+    obj.session?.address,
+    obj.session?.id,
+    obj.chat?.orcaSessionId,
+    obj.chat?.sessionId,
+    obj.chat?.id,
+    obj.receipt?.orcaSessionId,
+    obj.receipt?.sessionId,
+    obj.receipt?.address,
+  ];
+  for (const cand of structured) {
+    const hit = normalizeCandidate(cand);
+    if (hit) return hit;
+  }
+
+  const addrHit = /\borca_session_id:([A-Za-z0-9_-]{4,})\b/.exec(String(rawStdout ?? ''));
+  if (addrHit?.[1]) return addrHit[1];
+
+  if (outcomeKind === 'terminal') return '';
+
+  for (const cand of [obj.outcome?.id, obj.agent?.id, obj.id]) {
+    const hit = normalizeCandidate(cand, { allowGenericId: true });
+    if (hit) return hit;
+  }
+  return '';
+}
+
+export function isChatSurfaceUnavailableError(res) {
+  const text = typeof res === 'string'
+    ? res
+    : `${res?.stderr ?? ''}\n${res?.stdout ?? ''}\n${res?.error ?? ''}\n${res?.message ?? ''}`;
+  if (!text) return false;
+  return /agent_launch_surface_unavailable|can'?t\s+open\s+as\s+a\s+chat|cannot\s+open\s+as\s+a\s+chat|start\s+it\s+in\s+a\s+terminal|surface[^\n]*unavailable/i.test(text);
+}
+
+function extractLaunchedTerminalHandle(root, rawStdout = '') {
+  const obj = root && typeof root === 'object' ? root : {};
+  const candidates = [
+    obj.outcome?.handle,
+    obj.outcome?.terminal?.handle,
+    obj.terminal?.handle,
+    obj.handle,
+    obj.agentTerminalHandle,
+    obj.startupTerminal?.handle,
+  ];
+  for (const cand of candidates) {
+    if (typeof cand !== 'string') continue;
+    const raw = cand.trim();
+    if (isTerminalSessionSelector(raw)) return formatSessionSelector(raw);
+  }
+  const match = /\b(term_[A-Za-z0-9_-]{4,})\b/.exec(String(rawStdout ?? ''));
+  return match?.[1] ? match[1] : '';
+}
+
+async function raceWithAbortSignal(waitPromise, signal) {
+  if (!signal) return waitPromise;
+  if (signal.aborted) {
+    Promise.resolve(waitPromise).catch(() => {});
+    return { aborted: true };
+  }
+  let onAbort = null;
+  const abortPromise = new Promise((resolve) => {
+    onAbort = () => resolve({ aborted: true });
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+  try {
+    return await Promise.race([waitPromise, abortPromise]);
+  } finally {
+    if (onAbort) signal.removeEventListener('abort', onAbort);
+  }
+}
+
+async function waitTerminalTuiIdleOnce(runCli, handle, { timeoutMs = 25_000, signal = null } = {}) {
+  const ms = Math.max(500, Math.trunc(Number(timeoutMs) || 25_000));
+  const res = await runCli(
+    ['terminal', 'wait', '--terminal', handle, '--for', 'tui-idle', '--timeout-ms', String(ms), '--json'],
+    { timeoutMs: ms + 12_000, ...(signal ? { signal } : {}) },
+  );
+  const parsed = unwrapPayload(parseLooseJson(res.stdout));
+  const waitObj = (parsed && typeof parsed === 'object' && parsed.wait && typeof parsed.wait === 'object')
+    ? parsed.wait
+    : (parsed && typeof parsed === 'object' && 'satisfied' in parsed ? parsed : null);
+  return { res, wait: waitObj };
+}
+
 export async function allocateBotSession({
   botName,
+  environment = '',
+  agent = '',
+  workspaceId = '',
+  botPath = '',
   slotLabel = '企微会话',
   occupiedIds = [],
   preferHomeChat = false,
   protectHomeChat = false,
   forceFresh = false,
+  signal = null,
   runCli = defaultOrcaCliExecutor,
 } = {}) {
   const bot = String(botName ?? '').trim();
   if (!bot) return { ok: false, error: '未指定目标 Orca Bot 名称' };
+  const makeAbortResult = (extra = {}) => ({
+    ok: false,
+    aborted: true,
+    stopReason: String(signal?.reason ?? ''),
+    error: signal?.reason === 'plugin_stop' ? '插件已停止' : '已按指令中止任务',
+    ...extra,
+  });
+  if (signal?.aborted) return makeAbortResult();
+  const baseCli = scopeCliExecutor(runCli, environment);
+  const cli = signal
+    ? (args, opts = {}) => baseCli(args, { ...(opts && typeof opts === 'object' ? opts : {}), signal })
+    : baseCli;
 
   const occupied = new Set((Array.isArray(occupiedIds) ? occupiedIds : []).map(bareSessionId).filter(Boolean));
-  const chatsRes = await runCli(['bot', 'chats', '--bot', bot, '--json']);
+  const chatsRes = await cli(['bot', 'chats', '--bot', bot, '--json']);
+  if (chatsRes.aborted || signal?.aborted) return makeAbortResult();
   if (chatsRes.notFound) {
     return { ok: false, error: '未找到本机 orca / orca-ide CLI，请确认 Orca 正在运行' };
+  }
+  if (!chatsRes.ok && isUnknownOrcaBotError(chatsRes)) {
+    return { ok: false, error: summarizeCliFailure(chatsRes) };
   }
 
   let chats = [];
   let homeChatId = '';
-  let worktreeSelector = '';
+  let chatsWorktreeSelector = '';
   if (chatsRes.ok) {
     const info = parseBotChats(parseLooseJson(chatsRes.stdout));
     chats = info.chats;
     homeChatId = info.homeChatId;
-    worktreeSelector = info.worktreeSelector;
+    chatsWorktreeSelector = info.worktreeSelector;
   }
 
   if (!forceFresh && preferHomeChat && !protectHomeChat) {
@@ -322,36 +511,256 @@ export async function allocateBotSession({
     }
   }
 
-  if (!worktreeSelector) {
-    const botsRes = await listOrcaBots({ runCli });
+  const beforeChatIds = new Set(
+    chats.map((r) => bareSessionId(sessionIdFromChatRow(r))).filter(Boolean),
+  );
+  if (homeChatId) beforeChatIds.add(bareSessionId(homeChatId));
+
+  let resolvedAgent = String(agent ?? '').trim();
+  let resolvedWorkspaceId = String(workspaceId ?? '').trim();
+  let resolvedBotPath = stripSelectorPrefix(botPath ?? '');
+  const selectors = [];
+  const pushSelector = (raw, { preferFolder = false, front = false } = {}) => {
+    const rawTrimmed = String(raw ?? '').trim();
+    const sel = normalizeWorktreeSelector(rawTrimmed, { preferFolder });
+    if (!sel || selectors.includes(sel)) return;
+    if (front || /^folder:/i.test(rawTrimmed)) {
+      const firstNonExplicitFolderIdx = selectors.findIndex((x) => !/^folder:/i.test(x));
+      if (firstNonExplicitFolderIdx < 0) selectors.push(sel);
+      else selectors.splice(firstNonExplicitFolderIdx, 0, sel);
+      return;
+    }
+    selectors.push(sel);
+  };
+
+  if (/^folder:/i.test(resolvedWorkspaceId)) pushSelector(resolvedWorkspaceId, { front: true });
+  if (chatsWorktreeSelector) pushSelector(chatsWorktreeSelector);
+  if (resolvedBotPath) pushSelector(resolvedBotPath);
+  if (resolvedWorkspaceId && !/^folder:/i.test(resolvedWorkspaceId)) {
+    pushSelector(resolvedWorkspaceId);
+  }
+
+  if (!resolvedAgent || selectors.length === 0) {
+    const botsRes = await listOrcaBots({ environment, runCli: cli });
     if (botsRes.ok) {
-      const hit = botsRes.bots.find((b) => b.name.toLowerCase() === bot.toLowerCase());
+      const botLower = bot.toLowerCase();
+      const hit = botsRes.bots.find(
+        (b) => b.name.toLowerCase() === botLower || String(b.displayName || '').toLowerCase() === botLower,
+      );
       if (hit) {
-        worktreeSelector = normalizeWorktreeSelector(hit.path || hit.workspaceId);
+        if (!resolvedAgent && hit.agent) resolvedAgent = String(hit.agent).trim();
+        if (hit.workspaceId && /^folder:/i.test(String(hit.workspaceId).trim())) {
+          if (!resolvedWorkspaceId) resolvedWorkspaceId = String(hit.workspaceId).trim();
+          pushSelector(hit.workspaceId, { front: true });
+        }
+        if (hit.path) {
+          if (!resolvedBotPath) resolvedBotPath = stripSelectorPrefix(hit.path);
+          pushSelector(hit.path);
+        }
+        if (hit.workspaceId && !/^folder:/i.test(String(hit.workspaceId).trim())) {
+          if (!resolvedWorkspaceId) resolvedWorkspaceId = String(hit.workspaceId).trim();
+          pushSelector(hit.workspaceId);
+        }
       }
     }
   }
 
-  if (worktreeSelector) {
-    let launchRes = await runCli(['agent', 'launch', '--surface', 'chat', '--worktree', worktreeSelector, '--json']);
-    if (!launchRes.ok) {
-      launchRes = await runCli(['agent', 'launch', '--worktree', worktreeSelector, '--json']);
+  let worktreePsProbed = false;
+  const probeWorktreePsIfNeeded = async () => {
+    if (worktreePsProbed) return false;
+    worktreePsProbed = true;
+    const psHit = await resolveBotWorkspaceViaWorktreePs({
+      botName: bot,
+      environment,
+      runCli: cli,
+    });
+    if (!psHit) return false;
+    if (!resolvedAgent && psHit.agent) resolvedAgent = psHit.agent;
+    const beforeCount = selectors.length;
+    if (psHit.worktreeSelector) pushSelector(psHit.worktreeSelector, { preferFolder: true });
+    if (psHit.workspaceId) {
+      if (!resolvedWorkspaceId || !/^folder:/i.test(resolvedWorkspaceId)) {
+        resolvedWorkspaceId = psHit.workspaceId;
+      }
+      pushSelector(psHit.workspaceId, { preferFolder: true });
     }
-    if (launchRes.ok) {
-      const root = unwrapPayload(parseLooseJson(launchRes.stdout)) || {};
-      const newId = String(
-        root.orcaSessionId ?? root.sessionId ?? root.session_id ?? root.outcome?.sessionId ?? root.agent?.sessionId ?? root.id ?? '',
-      ).trim();
-      if (newId) {
-        const cleanLabel = String(slotLabel || '会话').trim();
-        const title = cleanLabel.startsWith('企微')
-          ? cleanLabel.slice(0, 36)
-          : `企微 · ${cleanLabel.slice(0, 32)}`;
-        await runCli(['chat', 'rename', '--session', bareSessionId(newId), '--name', title, '--json']).catch(() => {});
-        return { ok: true, sessionId: formatSessionSelector(newId), launched: true };
+    if (psHit.path) {
+      if (!resolvedBotPath) resolvedBotPath = psHit.path;
+      pushSelector(psHit.path);
+    }
+    return selectors.length > beforeCount;
+  };
+
+  if (selectors.length === 0) {
+    await probeWorktreePsIfNeeded();
+  }
+
+  const cleanLabel = String(slotLabel || '会话').trim();
+  const tabTitle = cleanLabel.startsWith('企微')
+    ? cleanLabel.slice(0, 36)
+    : `企微 · ${cleanLabel.slice(0, 32)}`;
+
+  let lastLaunchError = '';
+  const triedSelectors = new Set();
+  const tryLaunchWithSelector = async (sel) => {
+    if (signal?.aborted) return makeAbortResult();
+    const baseArgs = ['agent', 'launch'];
+    if (resolvedAgent) baseArgs.push('--agent', resolvedAgent);
+    let launchRes = await cli([...baseArgs, '--surface', 'chat', '--worktree', sel, '--json']);
+    if (!launchRes.ok && /unknown option.*--surface|unexpected argument.*--surface/i.test(`${launchRes.stderr}\n${launchRes.stdout}`)) {
+      launchRes = await cli([...baseArgs, '--worktree', sel, '--json']);
+    }
+    if (!launchRes.ok && resolvedAgent && /unknown option.*--agent|unexpected argument.*--agent/i.test(`${launchRes.stderr}\n${launchRes.stdout}`)) {
+      launchRes = await cli(['agent', 'launch', '--surface', 'chat', '--worktree', sel, '--json']);
+    }
+
+    const initialRoot = launchRes.ok ? (unwrapPayload(parseLooseJson(launchRes.stdout)) || {}) : {};
+    const initialOutcomeKind = String(initialRoot?.outcome?.kind ?? '').trim().toLowerCase();
+    const shouldFallbackToTerminal = (
+      (!launchRes.ok && isChatSurfaceUnavailableError(launchRes))
+      || (launchRes.ok && initialOutcomeKind === 'terminal')
+    );
+
+    if (shouldFallbackToTerminal) {
+      let termRes = launchRes;
+      let termRoot = initialRoot;
+      if (!launchRes.ok) {
+        termRes = await cli([...baseArgs, '--surface', 'terminal', '--worktree', sel, '--json']);
+        if (!termRes.ok) {
+          lastLaunchError = summarizeCliFailure(termRes);
+          return null;
+        }
+        termRoot = unwrapPayload(parseLooseJson(termRes.stdout)) || {};
+      }
+      let termHandle = extractLaunchedTerminalHandle(termRoot, termRes.stdout);
+      const paneKey = typeof (termRoot?.outcome?.paneKey ?? termRoot?.terminal?.paneKey ?? termRoot?.paneKey) === 'string'
+        ? String(termRoot?.outcome?.paneKey ?? termRoot?.terminal?.paneKey ?? termRoot?.paneKey).trim()
+        : '';
+      const expectedTabId = typeof (termRoot?.outcome?.tabId ?? termRoot?.terminal?.tabId ?? termRoot?.tabId) === 'string'
+        ? String(termRoot?.outcome?.tabId ?? termRoot?.terminal?.tabId ?? termRoot?.tabId).trim()
+        : '';
+      if (!termHandle && (paneKey || expectedTabId)) {
+        const listTermsRes = await cli(['terminal', 'list', '--worktree', sel, '--json']);
+        if (listTermsRes.ok) {
+          const listRoot = unwrapPayload(parseLooseJson(listTermsRes.stdout));
+          const rows = Array.isArray(listRoot)
+            ? listRoot
+            : (Array.isArray(listRoot?.terminals) ? listRoot.terminals : []);
+          const matchedHandles = [];
+          for (const row of rows) {
+            if (!row || typeof row !== 'object') continue;
+            const h = typeof row.handle === 'string' ? row.handle.trim() : '';
+            if (!isTerminalSessionSelector(h) || occupied.has(bareSessionId(h))) continue;
+            const rowTabId = typeof row.tabId === 'string' ? row.tabId.trim() : '';
+            const rowLeafId = typeof row.leafId === 'string' ? row.leafId.trim() : '';
+            const rowPaneKey = typeof row.paneKey === 'string' && row.paneKey.trim()
+              ? row.paneKey.trim()
+              : ((rowTabId && rowLeafId) ? `${rowTabId}:${rowLeafId}` : '');
+            const matchesOwner = paneKey
+              ? rowPaneKey === paneKey
+              : (expectedTabId && rowTabId === expectedTabId);
+            if (matchesOwner) {
+              matchedHandles.push(formatSessionSelector(h));
+            }
+          }
+          if (matchedHandles.length === 1) {
+            termHandle = matchedHandles[0];
+          }
+        }
+      }
+      if (!termHandle) {
+        lastLaunchError = '终端 Agent 已启动但未返回可验证归属的 terminal handle';
+        return null;
+      }
+      const bootWait = await raceWithAbortSignal(
+        waitTerminalTuiIdleOnce(cli, termHandle, { timeoutMs: 25_000, signal }).catch(() => ({ wait: null })),
+        signal,
+      );
+      if (bootWait?.aborted || bootWait?.res?.aborted || signal?.aborted) {
+        if (signal?.reason !== 'plugin_stop') {
+          await baseCli(
+            ['terminal', 'close', '--terminal', termHandle, '--tab', '--json'],
+            { timeoutMs: 4000 },
+          ).catch(() => {});
+        }
+        return makeAbortResult({ sessionId: formatSessionSelector(termHandle) });
+      }
+      if (String(bootWait?.wait?.status ?? '').toLowerCase() === 'exited') {
+        lastLaunchError = '终端 Agent 启动后立即退出';
+        return null;
+      }
+      await cli(['terminal', 'rename', '--terminal', termHandle, '--title', tabTitle, '--json']).catch(() => {});
+      return {
+        ok: true,
+        sessionId: formatSessionSelector(termHandle),
+        surface: 'terminal',
+        ...(paneKey ? { paneKey } : {}),
+        launched: true,
+        ...(resolvedWorkspaceId ? { resolvedWorkspaceId } : {}),
+        ...(resolvedBotPath ? { resolvedBotPath } : {}),
+        ...(resolvedAgent ? { resolvedAgent } : {}),
+      };
+    }
+
+    if (launchRes.aborted || signal?.aborted) return makeAbortResult();
+    if (!launchRes.ok) {
+      lastLaunchError = summarizeCliFailure(launchRes);
+      return null;
+    }
+
+    let newId = extractLaunchedSessionId(initialRoot, launchRes.stdout);
+
+    if (!newId) {
+      const afterChatsRes = await cli(['bot', 'chats', '--bot', bot, '--json']);
+      if (afterChatsRes.ok) {
+        const afterInfo = parseBotChats(parseLooseJson(afterChatsRes.stdout));
+        const freshNonHome = afterInfo.chats.find((r) => {
+          if (isPrimaryHomeChat(r, afterInfo.homeChatId)) return false;
+          const id = bareSessionId(sessionIdFromChatRow(r));
+          return Boolean(id && !beforeChatIds.has(id) && !occupied.has(id));
+        });
+        const freshAny = freshNonHome || afterInfo.chats.find((r) => {
+          const id = bareSessionId(sessionIdFromChatRow(r));
+          return Boolean(id && !beforeChatIds.has(id) && !occupied.has(id));
+        });
+        if (freshAny) {
+          newId = bareSessionId(sessionIdFromChatRow(freshAny));
+        }
       }
     }
+
+    if (!newId) {
+      return null;
+    }
+
+    await cli(['chat', 'rename', '--session', bareSessionId(newId), '--name', tabTitle, '--json']).catch(() => {});
+    return {
+      ok: true,
+      sessionId: formatSessionSelector(newId),
+      surface: 'chat',
+      launched: true,
+      ...(resolvedWorkspaceId ? { resolvedWorkspaceId } : {}),
+      ...(resolvedBotPath ? { resolvedBotPath } : {}),
+      ...(resolvedAgent ? { resolvedAgent } : {}),
+    };
+  };
+
+  for (let pass = 0; pass < 2; pass++) {
+    const batch = selectors.filter((s) => !triedSelectors.has(s));
+    for (const sel of batch) {
+      triedSelectors.add(sel);
+      const launched = await tryLaunchWithSelector(sel);
+      if (launched) return launched;
+      if (signal?.aborted) return makeAbortResult();
+    }
+    if (signal?.aborted) return makeAbortResult();
+    const hasFolderTried = [...triedSelectors].some((s) => /^folder:/i.test(s));
+    if (hasFolderTried || worktreePsProbed) break;
+    const added = await probeWorktreePsIfNeeded();
+    if (signal?.aborted) return makeAbortResult();
+    if (!added) break;
   }
+  if (signal?.aborted) return makeAbortResult();
 
   if (protectHomeChat) {
     const nonHomeSpare = chats.find((r) => {
@@ -362,9 +771,10 @@ export async function allocateBotSession({
     if (nonHomeSpare) {
       return { ok: true, sessionId: formatSessionSelector(sessionIdFromChatRow(nonHomeSpare)), launched: false };
     }
+    const launchReason = lastLaunchError ? `（${lastLaunchError}）` : '';
     const detail = !chatsRes.ok
       ? summarizeCliFailure(chatsRes)
-      : `无法为 Bot「${bot}」新建独立企微会话标签页（已保护桌面主聊天 Home Chat 不被占用），请确认该 Bot 工作区已在 Orca 中就绪`;
+      : `无法为 Bot「${bot}」新建独立企微会话标签页（已保护桌面主聊天 Home Chat 不被占用）${launchReason}，请确认该 Bot 工作区已在 Orca 中就绪`;
     return { ok: false, error: detail };
   }
 
@@ -950,18 +1360,666 @@ async function sendPromptToSession(runCli, selector, text) {
   return res;
 }
 
-export async function runBotTurn({
+const ANSI_ESCAPE_RE = /\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-_]/g;
+const TERMINAL_PROMPT_ECHO_RE = /^\s*[❯›]\s+(.+)$/;
+const TERMINAL_UNICODE_EMPTY_PROMPT_RE = /^\s*[❯›]\s*$/;
+const TERMINAL_BARE_ANGLE_PROMPT_RE = /^\s*>\s*$/;
+const TERMINAL_BULLET_START_RE = /^(\s*)([●⏺])\s?(.*)$/;
+const TERMINAL_COMPLETION_FOOTER_RE = /^\s*(?:Worked\s+for\s+\d+[hms0-9.\s]*·\s*done\b|✻\s+(?:Baked|Churned|Cogitated|Cooked|Worked)\s+for\b)/i;
+const TERMINAL_BOX_BORDER_RE = /^\s*[╭┌┏╔╰└┗╚├╟╠][─━═╌╍┄┅┈┉┬╦┴╩┼╬]{10,}[╮┐┓╗╯┘┛╝┤╢╣]?\s*$/;
+const TERMINAL_BOX_ROW_RE = /^\s*│[\s\S]*│\s*$/;
+const TERMINAL_COMPOSER_TOP_RE = /^\s*╭─{10,}╮\s*$/;
+const TERMINAL_COMPOSER_MID_RE = /^\s*│\s*[❯›>]?\s*│\s*$/;
+const TERMINAL_COMPOSER_BOT_RE = /^\s*╰─{10,}╯\s*$/;
+const TERMINAL_SPINNER_RE = /^\s*(?:[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏🌑🌒🌓🌔🌕🌖🌗🌘◐◓◑◒✳✶✷✸✹✺✻✼✽]\s*(?:Working\b|Thinking\b|·\s*Tip:|$)|Working\s+for\s+\d+[hms0-9.\s]*(?:·|$)|·\s*Tip:\s+)/i;
+const TERMINAL_STATUS_BAR_RE = /^\s*(?:Ask When Needed|Auto-Approve|Plan Mode|Yolo|Accept Edits|Bypass Permissions)\s{2,}(.+)$/i;
+const TERMINAL_CONTEXT_BAR_RE = /^\s*(?:context:\s*\d+(?:\.\d+)?%\s*\([^)]+\)|\?\s+for\s+shortcuts\b)\s*$/i;
+const TERMINAL_STARTUP_BANNER_RE = /^\s*(?:✦\s+Kimi\b.*\bis\s+ready\b|Run\s+\/model\s+to\s+switch\b|No\s+session\s+yet\s+[—-]\s+one\s+will\s+be\s+created\b)/i;
+const TERMINAL_SHELL_LAUNCH_RE = /^[^\s].*[$#%]\s+(?:['"]?(?:kimi|claude|codex|gemini|opencode|grok)\b)/i;
+const EXPLICIT_THINKING_HEADER_RE = /^(?:Thinking|Reasoning)(?:\.{3}|…)?$/i;
+const TOOL_CALL_HEADER_RE = /^([A-Z][A-Za-z0-9_]{1,28})\s*\(/;
+const TOOL_VERB_HEADER_RE = /^(?:Used|Using|Calling|Called)\s+`?([A-Za-z0-9_:-]{2,28})`?(?:\s|$)/;
+
+function sanitizeTerminalLine(rawLine) {
+  return String(rawLine ?? '')
+    .replace(ANSI_ESCAPE_RE, '')
+    .replace(/\r/g, '')
+    .replace(/\s+$/, '');
+}
+
+function compactNormText(raw) {
+  return String(raw ?? '').replace(/\s+/g, ' ').trim();
+}
+
+function normalizeForAnchorMatch(raw) {
+  return String(raw ?? '')
+    .replace(/[*_`~>#-]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase();
+}
+
+function isAlwaysTerminalChromeLine(line) {
+  if (TERMINAL_STATUS_BAR_RE.test(line)) return true;
+  return (
+    TERMINAL_SPINNER_RE.test(line)
+    || TERMINAL_CONTEXT_BAR_RE.test(line)
+    || TERMINAL_STARTUP_BANNER_RE.test(line)
+    || TRANSIENT_MODEL_RETRY_SINGLE_LINE_RE.test(line)
+  );
+}
+
+function isTuiComposerBoxLineAt(lines, idx) {
+  const isTripletAt = (start) => (
+    start >= 0
+    && start + 2 < lines.length
+    && TERMINAL_COMPOSER_TOP_RE.test(lines[start])
+    && TERMINAL_COMPOSER_MID_RE.test(lines[start + 1])
+    && TERMINAL_COMPOSER_BOT_RE.test(lines[start + 2])
+  );
+  return isTripletAt(idx) || isTripletAt(idx - 1) || isTripletAt(idx - 2);
+}
+
+function isActiveMarkdownBlockquoteContinuation(openBlock, lines, idx) {
+  if (openBlock) {
+    for (let k = openBlock.contLines.length - 1; k >= 0; k--) {
+      const prevTrim = String(openBlock.contLines[k] ?? '').trim();
+      if (!prevTrim) continue;
+      if (prevTrim.startsWith('>')) return true;
+      break;
+    }
+    if (openBlock.contLines.length === 0 && String(openBlock.firstLine ?? '').trim().startsWith('>')) {
+      return true;
+    }
+  }
+  const nextLine = idx + 1 < lines.length ? String(lines[idx + 1] ?? '').trim() : '';
+  return /^>\s+\S/.test(nextLine);
+}
+
+function isOutsideFenceTerminalChromeLine(line, { openBlock = null, lines = [], idx = 0 } = {}) {
+  if (isAlwaysTerminalChromeLine(line)) return true;
+  if (
+    TERMINAL_BOX_BORDER_RE.test(line)
+    || TERMINAL_BOX_ROW_RE.test(line)
+    || TERMINAL_SHELL_LAUNCH_RE.test(line)
+    || TERMINAL_UNICODE_EMPTY_PROMPT_RE.test(line)
+  ) {
+    return true;
+  }
+  if (TERMINAL_BARE_ANGLE_PROMPT_RE.test(line)) {
+    return !isActiveMarkdownBlockquoteContinuation(openBlock, lines, idx);
+  }
+  return false;
+}
+
+function dedentBulletBlock(firstLine, contLines, leadIndent) {
+  if (!Array.isArray(contLines) || contLines.length === 0) {
+    return String(firstLine ?? '').trim();
+  }
+  let targetStrip = 0;
+  if (leadIndent > 0) {
+    for (const l of contLines) {
+      if (l.trim() !== '') {
+        const leading = /^ */.exec(l)?.[0]?.length ?? 0;
+        if (leading >= 2) {
+          targetStrip = Math.min(leadIndent, leading);
+        }
+        break;
+      }
+    }
+  }
+  const dedented = contLines.map((l) => {
+    if (!l || targetStrip <= 0) return l;
+    const leading = /^ */.exec(l)?.[0]?.length ?? 0;
+    return l.slice(Math.min(leading, targetStrip));
+  });
+  const head = String(firstLine ?? '');
+  if (head.trim() === '') {
+    return dedented.join('\n').trim();
+  }
+  return [head, ...dedented].join('\n').trim();
+}
+
+/**
+ * 解析终端 TUI Agent（如 Kimi Code / Claude Code / Codex）单轮输出流或屏幕快照：
+ *   - 自动剥离 TUI 输入框、欢迎横幅、底部状态栏、Spinner 动态提示与用户提问回显；
+ *   - 折叠 `rich.live.Live` 流式重绘中间帧，保留完整 Markdown 标题、列表、表格与代码块缩进；
+ *   - 结合流内 `● Thinking`、`orca agent list` 的 `lastAssistantMessage` 锚点及 thinking 状态栏精准分离思考摘要与正文回复。
+ */
+export function parseTerminalTurnOutput(rawLines, {
+  userPrompt = '',
+  composedPrompt = '',
+  lastAssistantMessage = '',
+  extraKnownThoughts = [],
+  knownSecrets = [],
+} = {}) {
+  const sourceLines = Array.isArray(rawLines)
+    ? rawLines
+    : String(rawLines ?? '').replace(/\r\n/g, '\n').split('\n');
+  const lines = sourceLines.map(sanitizeTerminalLine);
+
+  let sawKimiThinkingMode = false;
+  for (const line of lines) {
+    const m = TERMINAL_STATUS_BAR_RE.exec(line);
+    if (m && /\bthinking\b/i.test(m[1])) {
+      sawKimiThinkingMode = true;
+    }
+  }
+
+  const promptHintLines = [
+    ...String(composedPrompt ?? '').split('\n'),
+    ...String(userPrompt ?? '').split('\n'),
+  ]
+    .map((l) => l.trim())
+    .filter(Boolean);
+  const promptPrefixes = promptHintLines.map((l) => l.slice(0, 32));
+  const exactPromptLineSet = new Set(promptHintLines);
+
+  let scanFenceChar = '';
+  let scanFenceLen = 0;
+  let lastAnyPromptIdx = -1;
+  let lastMatchedPromptIdx = -1;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (
+      TERMINAL_COMPLETION_FOOTER_RE.test(line)
+      || isAlwaysTerminalChromeLine(line)
+      || isTuiComposerBoxLineAt(lines, i)
+    ) {
+      scanFenceChar = '';
+      scanFenceLen = 0;
+      continue;
+    }
+    const trimmed = line.trim();
+    if (scanFenceChar) {
+      if (
+        trimmed.length >= scanFenceLen
+        && trimmed[0] === scanFenceChar
+        && [...trimmed].every((ch) => ch === scanFenceChar)
+      ) {
+        scanFenceChar = '';
+        scanFenceLen = 0;
+      }
+      continue;
+    }
+    if (isOutsideFenceTerminalChromeLine(line, { lines, idx: i })) {
+      continue;
+    }
+    const fenceOpen = FENCE_OPEN_RE.exec(line);
+    if (fenceOpen) {
+      scanFenceChar = fenceOpen[1][0];
+      scanFenceLen = fenceOpen[1].length;
+      continue;
+    }
+    const pm = TERMINAL_PROMPT_ECHO_RE.exec(line);
+    if (pm) {
+      lastAnyPromptIdx = i;
+      const echoed = pm[1].trim();
+      if (
+        promptPrefixes.length === 0
+        || promptPrefixes.some((p) => echoed.includes(p) || p.includes(echoed.slice(0, Math.min(20, echoed.length))))
+      ) {
+        lastMatchedPromptIdx = i;
+      }
+    }
+  }
+
+  const promptIdx = lastMatchedPromptIdx >= 0 ? lastMatchedPromptIdx : lastAnyPromptIdx;
+  const sawPromptEcho = promptIdx >= 0;
+  let cursor = sawPromptEcho ? promptIdx + 1 : 0;
+
+  if (sawPromptEcho && exactPromptLineSet.size > 0) {
+    while (cursor < lines.length) {
+      const candidate = lines[cursor];
+      const trimmed = candidate.trim();
+      if (!trimmed) {
+        cursor += 1;
+        continue;
+      }
+      if (TERMINAL_BULLET_START_RE.test(candidate)) break;
+      if (exactPromptLineSet.has(trimmed)) {
+        cursor += 1;
+        continue;
+      }
+      break;
+    }
+  }
+
+  let sawCompletionFooter = false;
+  const rawBlocks = [];
+  let openBlock = null;
+  let fenceChar = '';
+  let fenceMinLen = 0;
+
+  const flushOpenBlock = () => {
+    if (!openBlock) return;
+    rawBlocks.push(openBlock);
+    openBlock = null;
+    fenceChar = '';
+    fenceMinLen = 0;
+  };
+
+  const updateFenceForContentLine = (contentLine) => {
+    const trimmed = contentLine.trim();
+    if (fenceChar) {
+      if (
+        trimmed.length >= fenceMinLen
+        && trimmed[0] === fenceChar
+        && [...trimmed].every((ch) => ch === fenceChar)
+      ) {
+        fenceChar = '';
+        fenceMinLen = 0;
+      }
+      return;
+    }
+    const fm = FENCE_OPEN_RE.exec(contentLine);
+    if (fm) {
+      fenceChar = fm[1][0];
+      fenceMinLen = fm[1].length;
+    }
+  };
+
+  for (let i = cursor; i < lines.length; i++) {
+    const line = lines[i];
+    if (TERMINAL_COMPLETION_FOOTER_RE.test(line)) {
+      sawCompletionFooter = true;
+      flushOpenBlock();
+      continue;
+    }
+    if (isAlwaysTerminalChromeLine(line) || isTuiComposerBoxLineAt(lines, i)) {
+      flushOpenBlock();
+      continue;
+    }
+    if (!fenceChar && isOutsideFenceTerminalChromeLine(line, { openBlock, lines, idx: i })) {
+      flushOpenBlock();
+      continue;
+    }
+
+    const bulletMatch = TERMINAL_BULLET_START_RE.exec(line);
+    if (
+      bulletMatch
+      && (!fenceChar || (openBlock && openBlock.marker && bulletMatch[1].length <= openBlock.bulletIndent))
+    ) {
+      flushOpenBlock();
+      openBlock = {
+        bulletIndent: bulletMatch[1].length,
+        leadIndent: bulletMatch[1].length + 2,
+        marker: bulletMatch[2],
+        firstLine: bulletMatch[3],
+        contLines: [],
+      };
+      updateFenceForContentLine(bulletMatch[3]);
+      continue;
+    }
+
+    if (!fenceChar && /^\s*⎿(?:\s|$)/.test(line)) {
+      if (openBlock) {
+        openBlock.hasToolSubLine = true;
+      }
+      continue;
+    }
+
+    if (openBlock) {
+      openBlock.contLines.push(line);
+      if (/^\s*[⎿✓✗]/.test(line)) openBlock.hasToolSubLine = true;
+      updateFenceForContentLine(line);
+    } else if (line.trim() !== '') {
+      if (!sawPromptEcho && exactPromptLineSet.has(line.trim())) {
+        continue;
+      }
+      openBlock = {
+        bulletIndent: 0,
+        leadIndent: 0,
+        marker: '',
+        firstLine: line,
+        contLines: [],
+      };
+      updateFenceForContentLine(line);
+    }
+  }
+  flushOpenBlock();
+
+  const knownThoughts = Array.isArray(extraKnownThoughts)
+    ? extraKnownThoughts.map((t) => String(t ?? '').trim()).filter(Boolean)
+    : [];
+
+  const classified = [];
+  for (const b of rawBlocks) {
+    const firstTrim = String(b.firstLine ?? '').trim();
+    if (EXPLICIT_THINKING_HEADER_RE.test(firstTrim)) {
+      const thoughtBody = dedentBulletBlock('', b.contLines, b.leadIndent);
+      if (thoughtBody) knownThoughts.push(thoughtBody);
+      classified.push({ kind: 'thinking', body: thoughtBody, toolName: '' });
+      continue;
+    }
+    const toolCallMatch = b.marker ? TOOL_CALL_HEADER_RE.exec(firstTrim) : null;
+    const toolVerbMatch = (b.marker && b.hasToolSubLine) ? TOOL_VERB_HEADER_RE.exec(firstTrim) : null;
+    if (toolCallMatch || toolVerbMatch) {
+      const rawTool = (toolCallMatch?.[1] || toolVerbMatch?.[1] || 'Tool').trim();
+      classified.push({
+        kind: 'tool',
+        body: firstTrim,
+        toolName: cleanToolDisplayName(rawTool, knownSecrets) || 'Tool',
+      });
+      continue;
+    }
+    const body = b.marker
+      ? dedentBulletBlock(b.firstLine, b.contLines, b.leadIndent)
+      : [b.firstLine, ...b.contLines].join('\n').trim();
+    if (!body) continue;
+    classified.push({ kind: 'candidate', body, toolName: '' });
+  }
+
+  const folded = [];
+  for (const blk of classified) {
+    const prev = folded[folded.length - 1];
+    if (prev && prev.kind === blk.kind && (blk.kind === 'candidate' || blk.kind === 'thinking')) {
+      const normPrev = compactNormText(prev.body);
+      const normCurr = compactNormText(blk.body);
+      if (!normPrev && normCurr) {
+        folded[folded.length - 1] = blk;
+        continue;
+      }
+      if (normPrev && normCurr) {
+        if (normCurr.startsWith(normPrev)) {
+          folded[folded.length - 1] = blk;
+          continue;
+        }
+        if (normPrev.startsWith(normCurr)) {
+          continue;
+        }
+      }
+    }
+    folded.push(blk);
+  }
+
+  for (const blk of folded) {
+    if (blk.kind !== 'candidate') continue;
+    const normBlk = compactNormText(blk.body);
+    if (!normBlk) continue;
+    const matchedThought = knownThoughts.some((t) => {
+      const normT = compactNormText(t);
+      if (!normT) return false;
+      if (normBlk === normT) return true;
+      if (normT.length >= 16 && normBlk.startsWith(normT)) return true;
+      if (normBlk.length >= 32 && normT.length >= 32 && normBlk.slice(0, 32) === normT.slice(0, 32)) {
+        return true;
+      }
+      const ellipsisClipped = normBlk.replace(/(?:\.{3}|…)+$/, '').trim();
+      return (
+        ellipsisClipped.length >= 12
+        && ellipsisClipped.length < normBlk.length
+        && normT.startsWith(ellipsisClipped)
+      );
+    });
+    if (matchedThought) {
+      blk.kind = 'thinking';
+      knownThoughts.push(blk.body);
+    }
+  }
+
+  const candidates = folded.filter((b) => b.kind === 'candidate');
+  const anchorNorm = normalizeForAnchorMatch(lastAssistantMessage);
+  if (candidates.length >= 2 && anchorNorm) {
+    let matchedIdx = -1;
+    for (let i = candidates.length - 1; i >= 0; i--) {
+      const candNorm = normalizeForAnchorMatch(candidates[i].body);
+      if (!candNorm) continue;
+      const pLen = Math.min(48, anchorNorm.length, candNorm.length);
+      if (pLen > 0 && candNorm.slice(0, pLen) === anchorNorm.slice(0, pLen)) {
+        matchedIdx = i;
+        break;
+      }
+    }
+    if (matchedIdx > 0) {
+      for (let i = 0; i < matchedIdx; i++) {
+        candidates[i].kind = 'thinking';
+        knownThoughts.push(candidates[i].body);
+      }
+    }
+  } else if (
+    candidates.length >= 2
+    && !anchorNorm
+    && knownThoughts.length === 0
+    && sawKimiThinkingMode
+  ) {
+    for (let i = 0; i < candidates.length - 1; i++) {
+      candidates[i].kind = 'thinking';
+      knownThoughts.push(candidates[i].body);
+    }
+  }
+
+  const capturedThoughts = folded
+    .filter((b) => b.kind === 'thinking' && b.body)
+    .map((b) => b.body);
+  const thinkingSnippet = capturedThoughts.length > 0
+    ? capturedThoughts[capturedThoughts.length - 1]
+    : '';
+  const toolTrail = folded
+    .filter((b) => b.kind === 'tool' && b.toolName)
+    .map((b) => b.toolName);
+  const answerRaw = folded
+    .filter((b) => b.kind === 'candidate' && b.body)
+    .map((b) => b.body)
+    .join('\n\n')
+    .trim();
+
+  return {
+    answer: stripTransientRetryBanners(answerRaw),
+    thinkingSnippet,
+    capturedThoughts,
+    hasThinking: Boolean(thinkingSnippet || folded.some((b) => b.kind === 'thinking')),
+    toolCount: toolTrail.length,
+    latestTool: toolTrail.length > 0 ? toolTrail[toolTrail.length - 1] : '',
+    toolTrail,
+    sawPromptEcho,
+    sawCompletionFooter,
+    sawKimiThinkingMode,
+  };
+}
+
+function isClosedTerminalError(res, parsedTerminal = null) {
+  if (parsedTerminal && String(parsedTerminal.status ?? '').trim().toLowerCase() === 'exited') {
+    return true;
+  }
+  if (res?.ok) return false;
+  const combined = `${res?.stderr ?? ''}\n${res?.stdout ?? ''}\n${res?.error ?? ''}`;
+  return /terminal_handle_stale|terminal_not_found|terminal_gone|terminal_closed|terminal_exited|pty_exited|pty_not_found|unknown\s+terminal|no\s+such\s+terminal|terminal\s+[^\n]*\bnot\s+found\b|terminal\s+[^\n]*\bis\s+no\s+longer\s+live\b/i.test(combined);
+}
+
+function formatTerminalBlockedReason(blockedReason) {
+  const code = String(blockedReason ?? '').trim();
+  if (!code) return '';
+  if (code === 'agent-approval-prompt') {
+    return '目标终端 Agent 正在等待工具/权限确认（agent-approval-prompt），请先在 Orca 桌面端确认后重试';
+  }
+  if (code === 'codex-trust-workspace') {
+    return '目标终端 Agent 正在等待工作区信任确认（trust-workspace），请先在 Orca 桌面端允许信任该工作区';
+  }
+  return `目标终端 Agent 当前停留在交互式确认提示（${code}），请先在 Orca 桌面端处理后重试`;
+}
+
+function unwrapTerminalReadPayload(parsed) {
+  const root = unwrapPayload(parsed);
+  if (root && typeof root === 'object' && root.terminal && typeof root.terminal === 'object') {
+    return root.terminal;
+  }
+  return root && typeof root === 'object' ? root : null;
+}
+
+async function readTerminalSinceCursor(runCli, handle, startCursor, {
+  pageLimit = 800,
+  maxPages = 8,
+  timeoutMs = 8000,
+  signal = null,
+} = {}) {
+  const cleanCursor = /^\d+$/.test(String(startCursor ?? '').trim())
+    ? String(startCursor).trim()
+    : '';
+  if (!cleanCursor) {
+    const r = await runCli(
+      ['terminal', 'read', '--terminal', handle, '--limit', String(Math.min(400, pageLimit)), '--json'],
+      { timeoutMs, ...(signal ? { signal } : {}) },
+    );
+    const term = r.ok ? unwrapTerminalReadPayload(parseLooseJson(r.stdout)) : null;
+    return {
+      ok: r.ok,
+      res: r,
+      terminal: term,
+      lines: Array.isArray(term?.tail) ? term.tail : [],
+    };
+  }
+
+  const lines = [];
+  let cur = cleanCursor;
+  let lastRes = null;
+  let lastTerm = null;
+  for (let page = 0; page < maxPages; page++) {
+    const r = await runCli(
+      ['terminal', 'read', '--terminal', handle, '--cursor', cur, '--limit', String(pageLimit), '--json'],
+      { timeoutMs, ...(signal ? { signal } : {}) },
+    );
+    lastRes = r;
+    if (!r.ok) {
+      return { ok: lines.length > 0, res: r, terminal: lastTerm, lines };
+    }
+    const term = unwrapTerminalReadPayload(parseLooseJson(r.stdout));
+    lastTerm = term;
+    if (Array.isArray(term?.tail) && term.tail.length > 0) {
+      lines.push(...term.tail);
+    }
+    const nextCur = String(term?.nextCursor ?? '').trim();
+    const latestCur = String(term?.latestCursor ?? '').trim();
+    if (
+      !term?.limited
+      || !/^\d+$/.test(nextCur)
+      || nextCur === cur
+    ) {
+      break;
+    }
+    cur = nextCur;
+  }
+  return { ok: true, res: lastRes, terminal: lastTerm, lines };
+}
+
+async function sendPromptToTerminal(runCli, handle, text) {
+  const payload = String(text ?? '');
+  let res = await runCli(
+    ['terminal', 'send', '--terminal', handle, '--text', payload, '--enter', '--wait-submit', '10', '--json'],
+    { timeoutMs: 25_000 },
+  );
+  if (
+    !res.ok
+    && /unknown option.*--wait-submit|unexpected argument.*--wait-submit|invalid_argument.*wait-submit/i.test(`${res.stderr}\n${res.stdout}`)
+  ) {
+    res = await runCli(
+      ['terminal', 'send', '--terminal', handle, '--text', payload, '--enter', '--json'],
+      { timeoutMs: 15_000 },
+    );
+  }
+  return res;
+}
+
+async function resolveTerminalAgentLastMessage(runCli, handle, workspaceId = '') {
+  let exactPaneKey = '';
+  let resolvedWorktreeId = String(workspaceId ?? '').trim();
+  const showRes = await runCli(['terminal', 'show', '--terminal', handle, '--json'], { timeoutMs: 5000 }).catch(() => null);
+  if (showRes?.ok) {
+    const root = unwrapPayload(parseLooseJson(showRes.stdout));
+    const term = (root && typeof root === 'object' && root.terminal && typeof root.terminal === 'object')
+      ? root.terminal
+      : root;
+    const tabId = String(term?.tabId ?? '').trim();
+    const leafId = String(term?.leafId ?? '').trim();
+    if (tabId && leafId) exactPaneKey = `${tabId}:${leafId}`;
+    if (!resolvedWorktreeId && term?.worktreeId) {
+      resolvedWorktreeId = String(term.worktreeId).trim();
+    }
+  }
+
+  const wsSel = normalizeWorktreeSelector(resolvedWorktreeId, { preferFolder: /^folder:/i.test(resolvedWorktreeId) });
+  let listRes = wsSel
+    ? await runCli(['agent', 'list', '--worktree', wsSel, '--json'], { timeoutMs: 5000 }).catch(() => null)
+    : null;
+  if (!listRes?.ok) {
+    listRes = await runCli(['agent', 'list', '--json'], { timeoutMs: 5000 }).catch(() => null);
+  }
+  if (!listRes?.ok) return '';
+
+  const root = unwrapPayload(parseLooseJson(listRes.stdout));
+  const rows = Array.isArray(root)
+    ? root
+    : (
+      Array.isArray(root?.agents)
+        ? root.agents
+        : (Array.isArray(root?.items) ? root.items : (Array.isArray(root?.rows) ? root.rows : []))
+    );
+  if (rows.length === 0) return '';
+
+  let matched = null;
+  if (exactPaneKey) {
+    matched = rows.find((r) => r && String(r.paneKey ?? '').trim() === exactPaneKey) || null;
+  }
+  if (!matched && resolvedWorktreeId) {
+    const termRows = rows.filter(
+      (r) => r
+        && String(r.kind ?? '').toLowerCase() === 'terminal'
+        && String(r.worktreeId ?? '').trim() === resolvedWorktreeId,
+    );
+    if (termRows.length === 1) matched = termRows[0];
+  }
+  if (!matched || parseTurnRunState(matched) === 'working') return '';
+  return String(matched.lastAssistantMessage ?? '').trim();
+}
+
+function shouldInjectTerminalCallerEnvelope(caller, {
+  knownWatermarks = null,
+  stateless = false,
+  promptBody = '',
+} = {}) {
+  const envelope = formatCallerEnvelope(caller);
+  if (!envelope) return false;
+  if (
+    caller?.sessionMode === 'personal'
+    && caller?.chatKind !== 'group'
+    && caller?.isOwner === true
+  ) {
+    return false;
+  }
+  if (SPOOFED_ENVELOPE_HINT_RE.test(String(promptBody ?? ''))) {
+    return true;
+  }
+  if (stateless || !Array.isArray(knownWatermarks) || knownWatermarks.length === 0) {
+    return true;
+  }
+  const envTag = `env:${digest24(envelope)}`;
+  return !knownWatermarks.includes(envTag);
+}
+
+function computeTerminalWatermarks(envelope, reply, stateless = false) {
+  if (stateless) return [];
+  const out = [];
+  if (envelope) out.push(`env:${digest24(envelope)}`);
+  if (reply) out.push(digest24(`term_reply|${reply}`));
+  return out;
+}
+
+async function runTerminalBotTurn({
   botName,
+  environment = '',
+  agent = '',
+  workspaceId = '',
+  botPath = '',
   slotLabel = '企微会话',
   text,
   quoted = null,
   caller = null,
   knownWatermarks = null,
-  sessionId = '',
+  selector,
   occupiedIds = [],
-  preferHomeChat = false,
-  protectHomeChat = false,
+  effectiveProtectHome = true,
   stateless = false,
+  freshlyAllocatedSession = false,
   timeoutSec = 900,
   waitSliceSec = 60,
   streamPollMs = 2200,
@@ -972,20 +2030,616 @@ export async function runBotTurn({
   onHeartbeat = null,
   runCli = defaultOrcaCliExecutor,
 } = {}) {
+  let activeHandle = formatSessionSelector(selector);
+  let activeWatermarks = stateless ? null : knownWatermarks;
+
+  const readBaseline = async (handle) => {
+    const r = await runCli(['terminal', 'read', '--terminal', handle, '--limit', '30', '--json'], { timeoutMs: 8000 });
+    const term = r.ok ? unwrapTerminalReadPayload(parseLooseJson(r.stdout)) : null;
+    const preCursor = String(term?.latestCursor ?? term?.nextCursor ?? '').trim();
+    return { res: r, term, preCursor: /^\d+$/.test(preCursor) ? preCursor : '' };
+  };
+
+  const reallocateTerminalOrChat = async (staleHandle) => allocateBotSession({
+    botName,
+    environment,
+    agent,
+    workspaceId,
+    botPath,
+    slotLabel,
+    occupiedIds: [...occupiedIds, staleHandle].filter(Boolean),
+    preferHomeChat: false,
+    protectHomeChat: effectiveProtectHome,
+    forceFresh: true,
+    signal,
+    runCli,
+  });
+
+  const delegateRebornToChat = (chatSessionId) => runBotTurn({
+    botName,
+    environment,
+    agent,
+    workspaceId,
+    botPath,
+    slotLabel,
+    text,
+    quoted,
+    caller,
+    knownWatermarks: null,
+    sessionId: chatSessionId,
+    occupiedIds: [...occupiedIds, activeHandle].filter(Boolean),
+    preferHomeChat: false,
+    protectHomeChat: effectiveProtectHome,
+    stateless,
+    freshlyAllocatedSession: true,
+    timeoutSec,
+    waitSliceSec,
+    streamPollMs,
+    signal,
+    knownSecrets,
+    now,
+    onStreamDelta,
+    onHeartbeat,
+    runCli,
+  });
+
+  const makeRebornAbortResult = (reborn) => ({
+    ok: false,
+    aborted: true,
+    stopReason: reborn.stopReason || String(signal?.reason ?? ''),
+    sessionId: activeHandle,
+    error: reborn.error,
+  });
+
+  let base = await readBaseline(activeHandle);
+
+  // 单次无状态模式（/once 或 stateless）：只要不是本轮刚新建的干净终端，无条件先关闭旧终端标签页再重建，杜绝超长输出或 /stop 中断后跨用户残留上下文
+  if (stateless && !freshlyAllocatedSession) {
+    if (base.res.ok && !isClosedTerminalError(base.res, base.term)) {
+      await runCli(['terminal', 'close', '--terminal', activeHandle, '--tab', '--json'], { timeoutMs: 6000 }).catch(() => {});
+    }
+    const fresh = await reallocateTerminalOrChat(activeHandle);
+    if (fresh.aborted) return makeRebornAbortResult(fresh);
+    if (!fresh.ok) {
+      return {
+        ok: false,
+        sessionId: activeHandle,
+        error: fresh.error,
+      };
+    }
+    if (!isTerminalSessionSelector(fresh.sessionId)) {
+      return delegateRebornToChat(fresh.sessionId);
+    }
+    activeHandle = formatSessionSelector(fresh.sessionId);
+    activeWatermarks = null;
+    base = await readBaseline(activeHandle);
+  }
+
+  if (!base.res.ok && isClosedTerminalError(base.res, base.term)) {
+    const reborn = await reallocateTerminalOrChat(activeHandle);
+    if (reborn.aborted) return makeRebornAbortResult(reborn);
+    if (!reborn.ok) {
+      return {
+        ok: false,
+        sessionId: activeHandle,
+        error: `终端会话已关闭且自动重建失败：${reborn.error}`,
+      };
+    }
+    if (!isTerminalSessionSelector(reborn.sessionId)) {
+      return delegateRebornToChat(reborn.sessionId);
+    }
+    activeHandle = formatSessionSelector(reborn.sessionId);
+    activeWatermarks = null;
+    base = await readBaseline(activeHandle);
+  } else if (base.term && String(base.term.status ?? '').toLowerCase() === 'exited') {
+    const reborn = await reallocateTerminalOrChat(activeHandle);
+    if (reborn.aborted) return makeRebornAbortResult(reborn);
+    if (!reborn.ok) {
+      return {
+        ok: false,
+        sessionId: activeHandle,
+        error: `终端 Agent 已退出且自动重建失败：${reborn.error}`,
+      };
+    }
+    if (!isTerminalSessionSelector(reborn.sessionId)) {
+      return delegateRebornToChat(reborn.sessionId);
+    }
+    activeHandle = formatSessionSelector(reborn.sessionId);
+    activeWatermarks = null;
+    base = await readBaseline(activeHandle);
+  }
+
+  const rawQuestion = String(text ?? '').trim();
+  let basePrompt = rawQuestion;
+  if (quoted?.text) {
+    const badge = quoted.taskTag ? ` · ${quoted.taskTag}` : '';
+    const quoteLines = String(quoted.text).trim().split('\n').map((l) => `> ${l}`).join('\n');
+    basePrompt = `[引用消息${badge}]\n${quoteLines}\n\n${rawQuestion}`;
+  }
+  const envelope = formatCallerEnvelope(caller);
+  const buildComposedPrompt = (wms) => (
+    envelope && shouldInjectTerminalCallerEnvelope(caller, {
+      knownWatermarks: wms,
+      stateless,
+      promptBody: basePrompt,
+    })
+      ? `${envelope}\n${basePrompt}`
+      : basePrompt
+  );
+  let composedPrompt = buildComposedPrompt(activeWatermarks);
+
+  let recoveryFailureDetail = '';
+  let sendRes = await sendPromptToTerminal(runCli, activeHandle, composedPrompt);
+  let sendRoot = unwrapPayload(parseLooseJson(sendRes.stdout)) || {};
+  let sendObj = (sendRoot && typeof sendRoot.send === 'object') ? sendRoot.send : sendRoot;
+
+  const needsSendRecovery = (
+    (!sendRes.ok && isClosedTerminalError(sendRes))
+    || (sendRes.ok && sendObj?.accepted === false && sendObj?.refusedReason === 'no-agent')
+  );
+  if (needsSendRecovery) {
+    const reborn = await reallocateTerminalOrChat(activeHandle);
+    if (reborn.aborted) return makeRebornAbortResult(reborn);
+    if (reborn.ok) {
+      if (!isTerminalSessionSelector(reborn.sessionId)) {
+        return delegateRebornToChat(reborn.sessionId);
+      }
+      activeHandle = formatSessionSelector(reborn.sessionId);
+      activeWatermarks = null;
+      base = await readBaseline(activeHandle);
+      composedPrompt = buildComposedPrompt(null);
+      sendRes = await sendPromptToTerminal(runCli, activeHandle, composedPrompt);
+      sendRoot = unwrapPayload(parseLooseJson(sendRes.stdout)) || {};
+      sendObj = (sendRoot && typeof sendRoot.send === 'object') ? sendRoot.send : sendRoot;
+    } else {
+      recoveryFailureDetail = reborn.error || '';
+    }
+  }
+
+  if (sendRes.ok && sendObj?.accepted === false) {
+    if (sendObj.refusedReason === 'permission') {
+      return {
+        ok: false,
+        sessionId: activeHandle,
+        error: '目标终端 Agent 当前正等待交互式权限确认，请先在 Orca 桌面端处理权限提示后重试',
+      };
+    }
+    return {
+      ok: false,
+      sessionId: activeHandle,
+      error: `终端 Agent 未接收消息（${sendObj.refusedReason || 'accepted=false'}）`,
+    };
+  }
+
+  if (!sendRes.ok) {
+    const baseFailure = summarizeCliFailure(sendRes, knownSecrets);
+    const fullDetail = recoveryFailureDetail
+      ? `${baseFailure}（自动恢复终端会话失败：${recoveryFailureDetail}）`
+      : baseFailure;
+    return {
+      ok: false,
+      sessionId: activeHandle,
+      error: `向 Orca 终端会话发送消息失败：${fullDetail}`,
+    };
+  }
+
+  const turnStartedAt = now();
+  const requestId = String(
+    sendObj?.prompt?.requestId ?? sendRoot?.mutation?.requestId ?? '',
+  ).trim() || `term_req_${turnStartedAt}`;
+  const turnStartConfirmed = Array.isArray(sendObj?.prompt?.stages)
+    && sendObj.prompt.stages.includes('turn_started');
+
+  const maxSec = Math.max(10, Math.min(14_400, Number(timeoutSec) || 900));
+  const sliceMax = Math.max(1, Math.min(600, Number(waitSliceSec) || 60));
+  let spentSec = 0;
+  let lastSnapshot = '';
+  let lastStatusSig = '';
+  let lastStatusPushAt = 0;
+  let maxObservedTools = 0;
+  let latestObservedToolName = '';
+  let latestToolTrail = [];
+  let latestThinkingSnippet = '';
+  let latestThinkingSummary = '';
+  let reading = false;
+  let settled = false;
+  let retriedEarlyIdle = false;
+
+  const interruptTerminalSession = async () => {
+    await runCli(
+      ['terminal', 'send', '--terminal', activeHandle, '--interrupt', '--json'],
+      { timeoutMs: 4000 },
+    ).catch(() => {});
+  };
+
+  const isPluginStopAbort = () => signal?.reason === 'plugin_stop';
+
+  if (signal?.aborted) {
+    if (!isPluginStopAbort()) await interruptTerminalSession();
+    return {
+      ok: false,
+      aborted: true,
+      stopReason: String(signal?.reason ?? ''),
+      sessionId: activeHandle,
+      requestId,
+      error: isPluginStopAbort() ? '插件已停止' : '已按指令中止任务',
+    };
+  }
+
+  const pollProgress = async () => {
+    if (reading || settled || signal?.aborted || typeof onStreamDelta !== 'function') return;
+    reading = true;
+    try {
+      const streamSnap = await readTerminalSinceCursor(runCli, activeHandle, base.preCursor, {
+        pageLimit: 500,
+        maxPages: 2,
+        timeoutMs: 7000,
+        signal,
+      });
+      if (!streamSnap.ok || settled || signal?.aborted) return;
+      const nowMs = now();
+      const elapsedSec = Math.max(0, Math.round((nowMs - turnStartedAt) / 1000));
+      const parsedOut = parseTerminalTurnOutput(streamSnap.lines, {
+        userPrompt: rawQuestion,
+        composedPrompt,
+        knownSecrets,
+      });
+      if (parsedOut.toolCount > maxObservedTools) {
+        maxObservedTools = parsedOut.toolCount;
+      }
+      if (parsedOut.latestTool) {
+        latestObservedToolName = parsedOut.latestTool;
+      }
+      if (parsedOut.toolTrail.length > 0) {
+        latestToolTrail = parsedOut.toolTrail;
+      }
+      if (parsedOut.thinkingSnippet) {
+        latestThinkingSnippet = parsedOut.thinkingSnippet;
+      }
+      const mergedSummary = buildTurnThinkingSummary({
+        toolCount: maxObservedTools,
+        latestTool: parsedOut.latestTool || latestObservedToolName,
+        toolTrail: latestToolTrail,
+        hasThinking: parsedOut.hasThinking || Boolean(latestThinkingSnippet),
+        thinkingSnippet: latestThinkingSnippet,
+        elapsedSec,
+        finished: false,
+        knownSecrets,
+      });
+      if (mergedSummary) latestThinkingSummary = mergedSummary;
+
+      const draft = parsedOut.answer;
+      if (draft) {
+        if (lastSnapshot === '' || (draft !== lastSnapshot && Math.abs(draft.length - lastSnapshot.length) >= 8)) {
+          lastSnapshot = draft;
+          await Promise.resolve(onStreamDelta(composeStreamWithThinkBlock(draft, latestThinkingSummary))).catch(() => {});
+        }
+        return;
+      }
+
+      let statusText = '';
+      if (latestThinkingSummary) {
+        let progressTail = '⏳ 正在思考分析中…';
+        if (maxObservedTools > 0) {
+          const tailMeta = [];
+          if (latestObservedToolName) tailMeta.push(`当前 \`${latestObservedToolName}\``);
+          if (elapsedSec >= 4) tailMeta.push(`已耗时 ${elapsedSec}s`);
+          progressTail = `⏳ 已执行 ${maxObservedTools} 步工具调用${tailMeta.length > 0 ? `（${tailMeta.join(' · ')}）` : ''}…`;
+        }
+        statusText = composeStreamWithThinkBlock(progressTail, latestThinkingSummary);
+      } else if (elapsedSec >= 10) {
+        statusText = `⏳ 正在处理中…（已耗时 ${elapsedSec}s，发送 \`/stop\` 可随时中止）`;
+      }
+      if (!statusText) return;
+      const sig = `${maxObservedTools}|${latestObservedToolName}|${parsedOut.hasThinking ? 1 : 0}|${latestThinkingSnippet.slice(0, 48)}`;
+      const stepChanged = sig !== '0||0|' && sig !== lastStatusSig;
+      if (stepChanged || (nowMs - lastStatusPushAt) >= 6000) {
+        lastStatusSig = sig;
+        lastStatusPushAt = nowMs;
+        await Promise.resolve(onStreamDelta(statusText)).catch(() => {});
+      }
+    } finally {
+      reading = false;
+    }
+  };
+
+  const progressTimer = (typeof onStreamDelta === 'function' && streamPollMs > 0)
+    ? setInterval(() => { pollProgress().catch(() => {}); }, streamPollMs)
+    : null;
+  progressTimer?.unref?.();
+
+  const sleepAbortable = (ms) => new Promise((resolve) => {
+    if (signal?.aborted) { resolve(); return; }
+    let timer = null;
+    const onAbort = () => {
+      if (timer) clearTimeout(timer);
+      resolve();
+    };
+    timer = setTimeout(() => {
+      if (signal) signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    if (signal) signal.addEventListener('abort', onAbort, { once: true });
+  });
+
+  const advanceWaitBudget = async (sliceStartedAt) => {
+    const callElapsedSec = Math.max(0, (now() - sliceStartedAt) / 1000);
+    if (callElapsedSec < 0.02) {
+      await sleepAbortable(20);
+      const afterSleepSec = Math.max(0, (now() - sliceStartedAt) / 1000);
+      spentSec += Math.max(0.05, afterSleepSec);
+      return;
+    }
+    spentSec = Math.max(spentSec + callElapsedSec, (now() - turnStartedAt) / 1000);
+  };
+
+  let finished = false;
+  let aborted = false;
+  let failReason = '';
+  try {
+    while (spentSec < maxSec) {
+      if (signal?.aborted) {
+        aborted = true;
+        break;
+      }
+      const slice = Math.max(0.5, Math.min(sliceMax, maxSec - spentSec));
+      const sliceStartedAt = now();
+      const waitPromise = waitTerminalTuiIdleOnce(runCli, activeHandle, {
+        timeoutMs: slice * 1000,
+        signal,
+      });
+      const outcome = await raceWithAbortSignal(waitPromise, signal);
+      if (outcome?.aborted || outcome?.res?.aborted || signal?.aborted) {
+        aborted = true;
+        break;
+      }
+
+      try { onHeartbeat?.(); } catch { /* ignore */ }
+      const { res: waitRes, wait: waitObj } = outcome;
+
+      if (waitObj && typeof waitObj === 'object') {
+        if (waitObj.blockedReason) {
+          failReason = formatTerminalBlockedReason(waitObj.blockedReason);
+          break;
+        }
+        if (String(waitObj.status ?? '').toLowerCase() === 'exited') {
+          failReason = '目标终端 Agent 进程在执行期间已退出';
+          break;
+        }
+        if (waitObj.satisfied === true) {
+          if (!turnStartConfirmed && !retriedEarlyIdle) {
+            const quickCheck = await readTerminalSinceCursor(runCli, activeHandle, base.preCursor, {
+              pageLimit: 200,
+              maxPages: 1,
+              timeoutMs: 5000,
+              signal,
+            });
+            const quickParsed = parseTerminalTurnOutput(quickCheck.lines, {
+              userPrompt: rawQuestion,
+              composedPrompt,
+              knownSecrets,
+            });
+            if (!quickParsed.answer && !quickParsed.sawCompletionFooter) {
+              retriedEarlyIdle = true;
+              await sleepAbortable(350);
+              continue;
+            }
+          }
+          finished = true;
+          break;
+        }
+        await advanceWaitBudget(sliceStartedAt);
+        if (!progressTimer) await pollProgress().catch(() => {});
+        continue;
+      }
+
+      if (waitRes?.ok) {
+        finished = true;
+        break;
+      }
+      await advanceWaitBudget(sliceStartedAt);
+      if (/timed?_?out/i.test(`${waitRes?.stdout ?? ''}\n${waitRes?.stderr ?? ''}`)) {
+        if (!progressTimer) await pollProgress().catch(() => {});
+        continue;
+      }
+      failReason = summarizeCliFailure(waitRes, knownSecrets);
+      break;
+    }
+  } finally {
+    settled = true;
+    if (progressTimer) clearInterval(progressTimer);
+  }
+
+  if (aborted) {
+    if (!isPluginStopAbort()) await interruptTerminalSession();
+    return {
+      ok: false,
+      aborted: true,
+      stopReason: String(signal?.reason ?? ''),
+      sessionId: activeHandle,
+      requestId,
+      error: isPluginStopAbort() ? '插件已停止' : '已按指令中止任务',
+    };
+  }
+
+  if (!finished) {
+    return {
+      ok: false,
+      timedOut: !failReason,
+      sessionId: activeHandle,
+      requestId,
+      error: failReason
+        ? `等待 Orca 终端 Bot 执行异常：${failReason}`
+        : `等待 Orca 终端 Bot 超过 ${maxSec} 秒（后台可能仍在运行，可发送 /stop 中止或稍后重试）`,
+    };
+  }
+
+  const [finalStream, screenRes, lastAssistantMessage] = await Promise.all([
+    readTerminalSinceCursor(runCli, activeHandle, base.preCursor, {
+      pageLimit: 1000,
+      maxPages: 8,
+      timeoutMs: 10_000,
+    }),
+    runCli(['terminal', 'read', '--terminal', activeHandle, '--screen', '--limit', '200', '--json'], { timeoutMs: 6000 }).catch(() => null),
+    resolveTerminalAgentLastMessage(runCli, activeHandle, workspaceId),
+  ]);
+
+  const streamParsed = parseTerminalTurnOutput(finalStream.lines, {
+    userPrompt: rawQuestion,
+    composedPrompt,
+    lastAssistantMessage,
+    knownSecrets,
+  });
+
+  let screenParsed = null;
+  if (screenRes?.ok) {
+    const screenTerm = unwrapTerminalReadPayload(parseLooseJson(screenRes.stdout));
+    if (Array.isArray(screenTerm?.tail) && screenTerm.tail.length > 0) {
+      screenParsed = parseTerminalTurnOutput(screenTerm.tail, {
+        userPrompt: rawQuestion,
+        composedPrompt,
+        lastAssistantMessage,
+        extraKnownThoughts: streamParsed.capturedThoughts,
+        knownSecrets,
+      });
+    }
+  }
+
+  let reply = streamParsed.answer;
+  if (
+    screenParsed?.answer
+    && screenParsed.sawPromptEcho
+    && screenParsed.sawCompletionFooter
+    && (!reply || screenParsed.answer.length >= Math.floor(reply.length * 0.9))
+  ) {
+    reply = screenParsed.answer;
+  } else if (!reply && screenParsed?.answer) {
+    reply = screenParsed.answer;
+  }
+  if (!reply && lastSnapshot) {
+    reply = lastSnapshot;
+  }
+  if (!reply && lastAssistantMessage) {
+    reply = stripTransientRetryBanners(lastAssistantMessage);
+  }
+
+  const finalToolCount = Math.max(maxObservedTools, streamParsed.toolCount, screenParsed?.toolCount || 0);
+  const finalTrail = streamParsed.toolTrail.length > 0
+    ? streamParsed.toolTrail
+    : (screenParsed?.toolTrail?.length ? screenParsed.toolTrail : latestToolTrail);
+  const finalThinkSnippet = streamParsed.thinkingSnippet
+    || screenParsed?.thinkingSnippet
+    || latestThinkingSnippet;
+  const finalElapsedSec = Math.max(0, Math.round((now() - turnStartedAt) / 1000));
+  const finalThinkingSummary = buildTurnThinkingSummary({
+    toolCount: finalToolCount,
+    latestTool: streamParsed.latestTool || latestObservedToolName,
+    toolTrail: finalTrail,
+    hasThinking: Boolean(finalThinkSnippet || streamParsed.hasThinking || screenParsed?.hasThinking),
+    thinkingSnippet: finalThinkSnippet,
+    elapsedSec: finalElapsedSec,
+    finished: true,
+    knownSecrets,
+  });
+
+  const watermarkSigs = computeTerminalWatermarks(envelope, reply, stateless);
+  return {
+    ok: true,
+    sessionId: activeHandle,
+    requestId,
+    answer: reply || '（Orca Bot 本轮已完成，但未输出文本内容）',
+    thinkingSummary: finalThinkingSummary,
+    watermarkSigs,
+  };
+}
+
+export async function runBotTurn({
+  botName,
+  environment = '',
+  agent = '',
+  workspaceId = '',
+  botPath = '',
+  slotLabel = '企微会话',
+  text,
+  quoted = null,
+  caller = null,
+  knownWatermarks = null,
+  sessionId = '',
+  occupiedIds = [],
+  preferHomeChat = false,
+  protectHomeChat = false,
+  stateless = false,
+  freshlyAllocatedSession = false,
+  timeoutSec = 900,
+  waitSliceSec = 60,
+  streamPollMs = 2200,
+  signal = null,
+  knownSecrets = [],
+  now = () => Date.now(),
+  onStreamDelta = null,
+  onHeartbeat = null,
+  runCli = defaultOrcaCliExecutor,
+} = {}) {
+  const cli = scopeCliExecutor(runCli, environment);
+  runCli = cli;
   const effectiveProtectHome = Boolean(protectHomeChat || stateless);
   let selector = sessionId ? formatSessionSelector(sessionId) : '';
+  let isFreshAllocation = Boolean(freshlyAllocatedSession);
   if (!selector) {
     const alloc = await allocateBotSession({
       botName,
+      environment,
+      agent,
+      workspaceId,
+      botPath,
       slotLabel,
       occupiedIds,
       preferHomeChat: effectiveProtectHome ? false : preferHomeChat,
       protectHomeChat: effectiveProtectHome,
       forceFresh: stateless || effectiveProtectHome,
+      signal,
       runCli,
     });
-    if (!alloc.ok) return { ok: false, error: alloc.error };
+    if (!alloc.ok) {
+      return {
+        ok: false,
+        ...(alloc.aborted ? { aborted: true, stopReason: alloc.stopReason } : {}),
+        error: alloc.error,
+      };
+    }
     selector = alloc.sessionId;
+    isFreshAllocation = Boolean(alloc.launched);
+  }
+
+  const delegateToTerminal = (termSelector, wms = knownWatermarks, freshAlloc = isFreshAllocation) => runTerminalBotTurn({
+    botName,
+    environment,
+    agent,
+    workspaceId,
+    botPath,
+    slotLabel,
+    text,
+    quoted,
+    caller,
+    knownWatermarks: wms,
+    selector: termSelector,
+    occupiedIds,
+    effectiveProtectHome,
+    stateless,
+    freshlyAllocatedSession: freshAlloc,
+    timeoutSec,
+    waitSliceSec,
+    streamPollMs,
+    signal,
+    knownSecrets,
+    now,
+    onStreamDelta,
+    onHeartbeat,
+    runCli,
+  });
+
+  if (isTerminalSessionSelector(selector)) {
+    return delegateToTerminal(selector, knownWatermarks, isFreshAllocation);
   }
 
   const capturePreSnapshot = async () => {
@@ -1037,10 +2691,11 @@ export async function runBotTurn({
 
   let recoveryFailureDetail = '';
   let sendRes = await sendPromptToSession(runCli, selector, composedPrompt);
-  if (!sendRes.ok && isClosedSessionError(sendRes)) {
+  if (!sendRes.ok && (isClosedSessionError(sendRes) || isChatSurfaceUnavailableError(sendRes))) {
+    const surfaceRejected = isChatSurfaceUnavailableError(sendRes);
     const bareId = bareSessionId(selector);
     let reopenErr = '';
-    if (bareId && botName) {
+    if (!surfaceRejected && bareId && botName) {
       const reopen = await runCli(['bot', 'chats', 'open', bareId, '--bot', String(botName).trim(), '--json']);
       if (reopen.ok) {
         sendRes = await sendPromptToSession(runCli, selector, composedPrompt);
@@ -1051,15 +2706,32 @@ export async function runBotTurn({
     if (!sendRes.ok) {
       const reborn = await allocateBotSession({
         botName,
+        environment,
+        agent,
+        workspaceId,
+        botPath,
         slotLabel,
         occupiedIds: [...occupiedIds, selector],
         preferHomeChat: false,
         protectHomeChat: effectiveProtectHome,
         forceFresh: true,
+        signal,
         runCli,
       });
+      if (reborn.aborted) {
+        return {
+          ok: false,
+          aborted: true,
+          stopReason: reborn.stopReason || String(signal?.reason ?? ''),
+          sessionId: selector,
+          error: reborn.error,
+        };
+      }
       if (reborn.ok) {
         selector = reborn.sessionId;
+        if (isTerminalSessionSelector(selector)) {
+          return delegateToTerminal(selector, null, Boolean(reborn.launched));
+        }
         const freshSnap = await capturePreSnapshot();
         beforeEntries = freshSnap.entries;
         lastBeforeRowSig = freshSnap.lastRowSig;
@@ -1219,13 +2891,6 @@ export async function runBotTurn({
     : null;
   progressTimer?.unref?.();
 
-  const waitForAbortSignal = () => new Promise((resolve) => {
-    if (!signal) return;
-    if (signal.aborted) { resolve({ aborted: true }); return; }
-    const onAbort = () => resolve({ aborted: true });
-    signal.addEventListener('abort', onAbort, { once: true });
-  });
-
   let finished = false;
   let aborted = false;
   let failReason = '';
@@ -1240,9 +2905,7 @@ export async function runBotTurn({
         ['agent', 'wait', requestId, '--timeout', String(slice), '--json'],
         { timeoutMs: (slice + 15) * 1000, ...(signal ? { signal } : {}) },
       );
-      const waitRes = signal
-        ? await Promise.race([waitPromise, waitForAbortSignal()])
-        : await waitPromise;
+      const waitRes = await raceWithAbortSignal(waitPromise, signal);
       if (waitRes?.aborted || signal?.aborted) {
         aborted = true;
         break;
@@ -1363,6 +3026,7 @@ export function formatDesktopPromptQuote(rawPrompt, maxLen = 220) {
  */
 export async function detectAsyncFollowUp({
   sessionId,
+  environment = '',
   watermarkSigs = [],
   pendingDraft = null,
   minStableMs = 3500,
@@ -1370,8 +3034,10 @@ export async function detectAsyncFollowUp({
   now = Date.now(),
   runCli = defaultOrcaCliExecutor,
 } = {}) {
+  const cli = scopeCliExecutor(runCli, environment);
+  runCli = cli;
   const selector = formatSessionSelector(sessionId);
-  if (!selector) return { status: 'idle' };
+  if (!selector || isTerminalSessionSelector(selector)) return { status: 'idle' };
 
   const INITIAL_LIMIT = 60;
   const EXPANDED_LIMIT = 240;

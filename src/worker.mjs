@@ -37,11 +37,21 @@ import {
 import {
   EMPTY_BASELINE_WATERMARK, allocateBotSession, bareSessionId, checkOrcaBotHealth,
   collectBotOwnedSessionIds, defaultOrcaCliExecutor, detectAsyncFollowUp,
-  findOrcaBotByOwnedSessions, formatSessionSelector, inspectWorktreesMarkdown,
-  isUnknownOrcaBotError, listOrcaBots, matchKnownOrcaBot, mountNotifyMcp,
-  openPluginPanel, refreshNotifyMcpIfMounted, resolveBotHomeSession,
-  resolveFocusedTarget, runBotTurn, stripSelectorPrefix,
+  findOrcaBotByOwnedSessions, formatBotDisplayLabel, formatSessionSelector,
+  inspectWorktreesMarkdown, isRemoteEnvironment, isTerminalSessionSelector, isUnknownOrcaBotError,
+  listAllOrcaBots, matchKnownOrcaBot, mountNotifyMcp,
+  normalizeEnvironmentSelector, normalizeWorktreeSelector, openPluginPanel, refreshNotifyMcpIfMounted,
+  resolveBotHomeSession, resolveBotWorkspaceViaWorktreePs, resolveCanonicalEnvironment, resolveFocusedTarget,
+  runBotTurn, sameEnvironment, scopeCliExecutor, stripSelectorPrefix,
 } from './orca-bridge.mjs';
+
+function preferFolderWorkspaceId(candidateWs, existingWs) {
+  const cand = String(candidateWs ?? '').trim();
+  const cur = String(existingWs ?? '').trim();
+  if (/^folder:/i.test(cand)) return cand;
+  if (/^folder:/i.test(cur)) return cur;
+  return cand || cur;
+}
 import {
   CONTROL_CARD_KEYS, buildAutomationsControlCard, buildChatsSelectorCard,
   buildCronHelpMarkdown, createOrcaAutomation, inspectOrcaAutomationRuns,
@@ -175,7 +185,14 @@ export class WeComBotService {
 
     this.channels = new Map();
     this.qrSessions = new Map();
-    this.knownBotsCache = { at: 0, bots: [] };
+    this.knownBotsCache = {
+      at: 0,
+      bots: [],
+      environments: [],
+      loadedEnvironments: [],
+      failedEnvironments: [],
+    };
+    this.workspaceListCache = { at: 0, workspaces: [] };
     this.lastWorkspaceSig = null;
     this.resolvedPluginKey = '';
     this.settings = { ...RUNTIME_DEFAULTS };
@@ -734,7 +751,105 @@ export class WeComBotService {
     return Boolean(ch && !ch.removed && !this.stopped && this.channels.get(ch.config?.id) === ch);
   }
 
-  async #refreshChannelNotifyMcpOnRename(newBotName) {
+  #cliForEnvironment(environment = '') {
+    const base = this.runCli ?? defaultOrcaCliExecutor;
+    return scopeCliExecutor(base, environment);
+  }
+
+  #cliOptForChannel(ch) {
+    const env = normalizeEnvironmentSelector(ch?.config?.environment);
+    return {
+      ...(env ? { environment: env } : {}),
+      ...(this.runCli ? { runCli: this.runCli } : {}),
+    };
+  }
+
+  #formatChannelOrcaHostLabel(ch) {
+    if (!isRemoteEnvironment(ch?.config?.environment)) return '本机 Orca';
+    const canon = resolveCanonicalEnvironment(
+      ch?.config?.environment,
+      this.knownBotsCache.environments || [],
+      ch?.config?.environmentName || '',
+    );
+    return `远端 Orca（${canon.name || canon.selector}）`;
+  }
+
+  #formatRemoteOutboundMediaBlockedNotice(ch, count = 1) {
+    const hostLabel = this.#formatChannelOrcaHostLabel(ch);
+    return `⚠️ 已拦截 ${count} 个跨机附件回传指令：当前 Bot 运行在${hostLabel}，为防止越权读取本机磁盘文件，远端 Bot 输出不支持通过 \`[[wecom:file:...]]\` 读取本机文件。`;
+  }
+
+  #channelBotLaunchHints(ch) {
+    const bots = Array.isArray(this.knownBotsCache.bots) ? this.knownBotsCache.bots : [];
+    const hit = (ch?.config && bots.length > 0)
+      ? matchKnownOrcaBot(ch.config, bots, this.#matchOpts()).bot
+      : null;
+    const agent = String(hit?.agent || ch?.config?.orcaBotAgent || '').trim();
+    const workspaceId = preferFolderWorkspaceId(hit?.workspaceId, ch?.config?.orcaWorkspaceId);
+    const botPath = stripSelectorPrefix(hit?.path || ch?.config?.orcaBotPath || '');
+    return {
+      ...(agent ? { agent } : {}),
+      ...(workspaceId ? { workspaceId } : {}),
+      ...(botPath ? { botPath } : {}),
+    };
+  }
+
+  #cacheResolvedBotLaunchMeta(ch, alloc, expectedConfigEpoch) {
+    if (!alloc?.ok || !this.#isChannelAlive(ch) || ch.configEpoch !== expectedConfigEpoch) return;
+    const cur = ch.config;
+    const nextAgent = sliceCodePoints(String(alloc.resolvedAgent || cur.orcaBotAgent || '').trim(), 80);
+    const nextWs = sliceCodePoints(
+      preferFolderWorkspaceId(alloc.resolvedWorkspaceId, cur.orcaWorkspaceId),
+      160,
+    );
+    const nextPath = sliceCodePoints(
+      stripSelectorPrefix(cur.orcaBotPath || alloc.resolvedBotPath || ''),
+      512,
+    );
+    if (
+      nextAgent !== (cur.orcaBotAgent || '')
+      || nextWs !== (cur.orcaWorkspaceId || '')
+      || nextPath !== (cur.orcaBotPath || '')
+    ) {
+      ch.config = {
+        ...cur,
+        orcaBotAgent: nextAgent,
+        orcaWorkspaceId: nextWs,
+        orcaBotPath: nextPath,
+      };
+      this.#schedulePersistStorage(
+        STORE_KEYS.CHANNELS,
+        () => [...this.channels.values()].map((c) => ({
+          ...c.config,
+          awaitingFirstReply: c.awaitingFirstReply,
+        })),
+        '通道配置列表',
+      );
+    }
+  }
+
+  #matchOpts() {
+    return {
+      knownEnvironments: Array.isArray(this.knownBotsCache.environments) ? this.knownBotsCache.environments : [],
+      failedEnvironments: Array.isArray(this.knownBotsCache.failedEnvironments) ? this.knownBotsCache.failedEnvironments : [],
+      loadedEnvironments: this.knownBotsCache.at > 0 && Array.isArray(this.knownBotsCache.loadedEnvironments)
+        ? this.knownBotsCache.loadedEnvironments
+        : null,
+    };
+  }
+
+  #knownBotNamesForEnvironment(environment = '') {
+    const targetEnv = normalizeEnvironmentSelector(environment);
+    const knownEnvs = Array.isArray(this.knownBotsCache.environments) ? this.knownBotsCache.environments : [];
+    const bots = Array.isArray(this.knownBotsCache.bots) ? this.knownBotsCache.bots : [];
+    return bots
+      .filter((b) => b && sameEnvironment(b.environment, targetEnv, knownEnvs))
+      .map((b) => b.name)
+      .filter(Boolean);
+  }
+
+  async #refreshChannelNotifyMcpOnRename(newBotName, environment = '') {
+    if (isRemoteEnvironment(environment)) return;
     const clean = String(newBotName ?? '').trim();
     if (!clean || this.stopped) return;
     let scriptPath = '';
@@ -798,13 +913,13 @@ export class WeComBotService {
         return { ok: true, indeterminate: true, changed: false, renamed: false, missing: false, bots: [] };
       }
 
-      let match = matchKnownOrcaBot(configSnap, bots);
+      let match = matchKnownOrcaBot(configSnap, bots, this.#matchOpts());
       if (match.kind === 'missing' && !hasCallerBots && !forceList && (this.now() - Number(this.knownBotsCache.at || 0)) > 500) {
         bots = await this.#loadKnownBots({ force: true });
         if (!this.#isChannelAlive(ch) || ch.configEpoch !== startConfigEpoch) {
           return { ok: false, changed: false, renamed: false, missing: false, bots: Array.isArray(bots) ? bots : [] };
         }
-        match = matchKnownOrcaBot(configSnap, bots);
+        match = matchKnownOrcaBot(configSnap, bots, this.#matchOpts());
       }
 
       if (match.kind === 'missing' && allowSessionProbe) {
@@ -816,6 +931,8 @@ export class WeComBotService {
           if (sessionIds.length > 0) {
             const owned = await findOrcaBotByOwnedSessions({
               knownBots: bots,
+              environment: configSnap.environment || '',
+              knownEnvironments: this.knownBotsCache.environments || [],
               sessionIds,
               now: this.now,
               ...(this.runCli ? { runCli: this.runCli } : {}),
@@ -842,18 +959,33 @@ export class WeComBotService {
         return { ok: false, changed: false, renamed: false, missing: false, bots };
       }
 
+      if (match.kind === 'indeterminate') {
+        return { ok: true, indeterminate: true, changed: false, renamed: false, missing: false, bots };
+      }
+
       if (match.kind === 'exact' || match.kind === 'renamed') {
         const bot = match.bot;
         ch.nextBotHealProbeAt = 0;
         const oldBotName = String(configSnap.botName ?? '').trim();
         const nextBotName = String(bot.name ?? '').trim();
         const renamed = Boolean(nextBotName && nextBotName !== oldBotName);
+        const canonEnv = resolveCanonicalEnvironment(
+          bot.environment || configSnap.environment || '',
+          this.knownBotsCache.environments || [],
+          bot.environmentName || configSnap.environmentName || '',
+        );
+        const nextEnvironment = canonEnv.selector;
+        const nextEnvironmentName = canonEnv.name;
         const nextOrcaBotId = sliceCodePoints(String(bot.id || configSnap.orcaBotId || '').trim(), 120);
-        const nextOrcaWorkspaceId = sliceCodePoints(String(bot.workspaceId || configSnap.orcaWorkspaceId || '').trim(), 160);
+        const nextOrcaBotAgent = sliceCodePoints(String(bot.agent || configSnap.orcaBotAgent || '').trim(), 80);
+        const nextOrcaWorkspaceId = sliceCodePoints(preferFolderWorkspaceId(bot.workspaceId, configSnap.orcaWorkspaceId), 160);
         const nextOrcaBotPath = sliceCodePoints(stripSelectorPrefix(bot.path || configSnap.orcaBotPath || ''), 512);
         const anchorsChanged = nextOrcaBotId !== (configSnap.orcaBotId || '')
+          || nextOrcaBotAgent !== (configSnap.orcaBotAgent || '')
           || nextOrcaWorkspaceId !== (configSnap.orcaWorkspaceId || '')
-          || nextOrcaBotPath !== (configSnap.orcaBotPath || '');
+          || nextOrcaBotPath !== (configSnap.orcaBotPath || '')
+          || nextEnvironment !== normalizeEnvironmentSelector(configSnap.environment || '')
+          || nextEnvironmentName !== String(configSnap.environmentName || '');
 
         if (renamed || anchorsChanged) {
           const nextPrevNames = renamed
@@ -869,7 +1001,10 @@ export class WeComBotService {
             ...configSnap,
             name: nextDisplayName,
             botName: nextBotName,
+            environment: nextEnvironment,
+            environmentName: nextEnvironmentName,
             orcaBotId: nextOrcaBotId,
+            orcaBotAgent: nextOrcaBotAgent,
             orcaWorkspaceId: nextOrcaWorkspaceId,
             orcaBotPath: nextOrcaBotPath,
             prevBotNames: nextPrevNames,
@@ -898,7 +1033,7 @@ export class WeComBotService {
             this.logger.info(
               `[${ch.config.name}] 检测到 Orca Bot 已改名：「${oldBotName}」→「${nextBotName}」，已自动同步绑定（${match.reason}）`,
             );
-            this.#refreshChannelNotifyMcpOnRename(nextBotName).catch((err) => {
+            this.#refreshChannelNotifyMcpOnRename(nextBotName, nextEnvironment).catch((err) => {
               this.logger.warn(`[MCP 自愈] 刷新 Bot「${nextBotName}」绑定失败：${describeError(err)}`);
             });
           }
@@ -971,11 +1106,53 @@ export class WeComBotService {
     if (!Array.isArray(bots) || bots.length === 0) {
       bots = await this.#loadKnownBots();
     }
-    const matched = matchKnownOrcaBot(ch.config, bots);
+    const matched = matchKnownOrcaBot(ch.config, bots, this.#matchOpts());
     if (matched.bot?.path) {
       return String(matched.bot.path).trim();
     }
     return String(ch?.config?.orcaBotPath ?? '').trim();
+  }
+
+  async #resolveChannelBotWorkspaceSelector(ch) {
+    if (!ch) return '';
+    await this.#syncChannelBotIdentity(ch, { allowSessionProbe: true });
+    const cfgEpoch = ch.configEpoch;
+    let bots = this.knownBotsCache.bots;
+    if (!Array.isArray(bots) || bots.length === 0) {
+      bots = await this.#loadKnownBots();
+    }
+    const matched = ch?.config ? matchKnownOrcaBot(ch.config, bots, this.#matchOpts()) : { bot: null };
+    const preferredWs = preferFolderWorkspaceId(matched.bot?.workspaceId, ch?.config?.orcaWorkspaceId);
+    if (/^folder:/i.test(preferredWs)) {
+      return normalizeWorktreeSelector(preferredWs, { preferFolder: true });
+    }
+    const botName = String(ch?.config?.botName ?? '').trim();
+    const environment = normalizeEnvironmentSelector(ch?.config?.environment);
+    if (botName) {
+      const psHit = await resolveBotWorkspaceViaWorktreePs({
+        botName,
+        environment,
+        ...(this.runCli ? { runCli: this.runCli } : {}),
+      });
+      if (psHit) {
+        this.#cacheResolvedBotLaunchMeta(ch, {
+          ok: true,
+          resolvedAgent: psHit.agent || '',
+          resolvedWorkspaceId: psHit.workspaceId || psHit.worktreeSelector || '',
+          resolvedBotPath: psHit.path || '',
+        }, cfgEpoch);
+        const psFolder = preferFolderWorkspaceId(psHit.worktreeSelector, psHit.workspaceId);
+        if (psFolder) {
+          return normalizeWorktreeSelector(psFolder, { preferFolder: /^folder:/i.test(psFolder) });
+        }
+        if (psHit.path) {
+          return normalizeWorktreeSelector(psHit.path);
+        }
+      }
+    }
+    const fallbackPath = String(matched.bot?.path || ch?.config?.orcaBotPath || '').trim();
+    if (fallbackPath) return normalizeWorktreeSelector(fallbackPath);
+    return preferredWs ? normalizeWorktreeSelector(preferredWs) : '';
   }
 
   async #resolveRestrictedOutboundRoots(ch, chatTarget = '') {
@@ -992,8 +1169,11 @@ export class WeComBotService {
       ]
       : [resolveScopedMediaDir(outboxRoot, chId, '')];
 
-    const botPath = await this.#resolveChannelBotWorktreePath(ch);
-    if (botPath) roots.push(botPath);
+    // 远端 Bot 的 worktree 路径属于另一台机器的文件系统，严禁加入本机出站读取白名单
+    if (!isRemoteEnvironment(ch?.config?.environment)) {
+      const botPath = await this.#resolveChannelBotWorktreePath(ch);
+      if (botPath) roots.push(botPath);
+    }
     return [...new Set(roots.filter(Boolean))];
   }
 
@@ -1031,7 +1211,7 @@ export class WeComBotService {
       };
     }
     await this.#syncChannelBotIdentity(ch, { allowSessionProbe: true });
-    const cliOpt = this.runCli ? { runCli: this.runCli } : {};
+    const cliOpt = this.#cliOptForChannel(ch);
     const knownSecrets = [...this.#secrets.values()];
     const curSlot = ch.sessions.get(chatTarget);
     const activeSessionId = (!curSlot?.resetNext && curSlot?.sessionId) ? curSlot.sessionId : '';
@@ -1079,6 +1259,7 @@ export class WeComBotService {
       for (const [k, v] of ch.sessions.entries()) {
         if (k !== chatTarget && v?.sessionId) occupiedIds.push(v.sessionId);
       }
+      const cfgEpochBeforeNew = ch.configEpoch;
       let alloc = await allocateBotSession({
         botName: ch.config.botName,
         slotLabel: customTitle,
@@ -1086,6 +1267,7 @@ export class WeComBotService {
         preferHomeChat: false,
         protectHomeChat: true,
         forceFresh: true,
+        ...this.#channelBotLaunchHints(ch),
         ...cliOpt,
       });
       if (!alloc.ok && isUnknownOrcaBotError(alloc.error)) {
@@ -1101,6 +1283,7 @@ export class WeComBotService {
             preferHomeChat: false,
             protectHomeChat: true,
             forceFresh: true,
+            ...this.#channelBotLaunchHints(ch),
             ...cliOpt,
           });
         }
@@ -1112,6 +1295,7 @@ export class WeComBotService {
           card: null,
         };
       }
+      this.#cacheResolvedBotLaunchMeta(ch, alloc, cfgEpochBeforeNew);
       await this.#bindChatSlotToSession(ch, chatTarget, alloc.sessionId, { excludeTicketId });
       return {
         ok: true,
@@ -1182,7 +1366,7 @@ export class WeComBotService {
         card: null,
       };
     }
-    const cliOpt = this.runCli ? { runCli: this.runCli } : {};
+    const cliOpt = this.#cliOptForChannel(ch);
     const knownSecrets = [...this.#secrets.values()];
     const cmd = parseCronCommandArg(rawArg);
 
@@ -1211,10 +1395,10 @@ export class WeComBotService {
       return { ok: res.ok, markdown: res.markdown, card: null };
     }
     if (cmd.action === 'add') {
-      const botWsPath = await this.#resolveChannelBotWorktreePath(ch);
+      const botWsSelector = await this.#resolveChannelBotWorkspaceSelector(ch);
       const res = await createOrcaAutomation({
         rawSpec: cmd.rawSpec,
-        botWorktreePath: botWsPath,
+        botWorktreePath: botWsSelector,
         knownSecrets,
         ...cliOpt,
       });
@@ -1240,15 +1424,17 @@ export class WeComBotService {
     }
   }
 
-  #markGateNotifiedForOwner(ownerUserId, gateId, botName = '') {
+  #markGateNotifiedForOwner(ownerUserId, gateId, botName = '', environment = '') {
     const uid = String(ownerUserId ?? '').trim();
     const gid = String(gateId ?? '').trim();
     const targetBot = String(botName ?? '').trim().toLowerCase();
+    const knownEnvs = Array.isArray(this.knownBotsCache.environments) ? this.knownBotsCache.environments : [];
     if (!uid || !gid) return;
     for (const c of this.channels.values()) {
       if (c.config.sessionMode !== SESSION_MODES.PERSONAL) continue;
       if (resolveEffectiveOwnerId(c.config) !== uid) continue;
       if (targetBot && String(c.config.botName ?? '').trim().toLowerCase() !== targetBot) continue;
+      if (targetBot && !sameEnvironment(c.config.environment, environment, knownEnvs)) continue;
       this.#rememberNotifiedGate(c, gid);
     }
   }
@@ -1259,7 +1445,7 @@ export class WeComBotService {
     if (!Array.isArray(knownBots) || knownBots.length === 0) {
       knownBots = await this.#loadKnownBots();
     }
-    if (Array.isArray(knownBots) && knownBots.length > 0 && matchKnownOrcaBot(ch?.config, knownBots).kind === 'missing') {
+    if (Array.isArray(knownBots) && knownBots.length > 0 && matchKnownOrcaBot(ch?.config, knownBots, this.#matchOpts()).kind === 'missing') {
       const healed = await this.#syncChannelBotIdentity(ch, {
         forceList: true,
         allowSessionProbe: true,
@@ -1269,8 +1455,10 @@ export class WeComBotService {
       }
     }
     const botName = String(ch?.config?.botName ?? '').trim();
+    const environment = normalizeEnvironmentSelector(ch?.config?.environment);
+    const knownEnvironments = Array.isArray(this.knownBotsCache.environments) ? this.knownBotsCache.environments : [];
     const botWorktreePath = await this.#resolveChannelBotWorktreePath(ch);
-    return { botName, botWorktreePath, knownBots };
+    return { botName, environment, knownEnvironments, botWorktreePath, knownBots };
   }
 
   async #executeGatesCommand(ch, chatTarget, senderId, rawArg = '') {
@@ -1281,7 +1469,7 @@ export class WeComBotService {
         cards: [],
       };
     }
-    const cliOpt = this.runCli ? { runCli: this.runCli } : {};
+    const cliOpt = this.#cliOptForChannel(ch);
     const knownSecrets = [...this.#secrets.values()];
     const cmd = parseGatesCommandArg(rawArg);
 
@@ -1337,7 +1525,7 @@ export class WeComBotService {
         ...cliOpt,
       });
       if (res.ok && res.gateId) {
-        this.#markGateNotifiedForOwner(senderId, res.gateId, ch.config.botName);
+        this.#markGateNotifiedForOwner(senderId, res.gateId, ch.config.botName, ch.config.environment);
       }
       return { ok: res.ok, markdown: res.markdown, cards: [] };
     }
@@ -1353,7 +1541,7 @@ export class WeComBotService {
         card: null,
       };
     }
-    const cliOpt = this.runCli ? { runCli: this.runCli } : {};
+    const cliOpt = this.#cliOptForChannel(ch);
     const knownSecrets = [...this.#secrets.values()];
     const cmd = parseWorkersCommandArg(rawArg);
 
@@ -2009,6 +2197,8 @@ export class WeComBotService {
         const helpMd = buildHelpMarkdown({
           sessionMode: ch.config.sessionMode,
           canUseOwnerTools: this.#canUseOwnerTools(ch, chatTarget, senderId),
+          environment: ch.config.environment || '',
+          environmentName: ch.config.environmentName || '',
         });
         await this.#pushMarkdownToTarget(ch, chatTarget, helpMd).catch(() => {});
         return;
@@ -2056,7 +2246,9 @@ export class WeComBotService {
         const ps = await inspectWorktreesMarkdown({
           queueOverview,
           knownSecrets: [...this.#secrets.values()],
-          ...(this.runCli ? { runCli: this.runCli } : {}),
+          environment: ch.config.environment || '',
+          environmentName: ch.config.environmentName || '',
+          ...this.#cliOptForChannel(ch),
         });
         await this.#pushMarkdownToTarget(ch, chatTarget, ps.markdown).catch(() => {});
         return;
@@ -2177,7 +2369,7 @@ export class WeComBotService {
         || (gateDecision.gateDigest ? `digest:${gateDecision.gateDigest}` : gateDecision.gateId)
         || '',
       ).trim();
-      const cliOpt = this.runCli ? { runCli: this.runCli } : {};
+      const cliOpt = this.#cliOptForChannel(ch);
       const scopeOpts = await this.#resolveChannelOrchestrationScopeOpts(ch);
       const res = await resolveOrcaDecisionGate({
         target: targetGate,
@@ -2193,7 +2385,7 @@ export class WeComBotService {
       if (res.ok) {
         const resolvedGateId = String(res.gateId || cached?.meta?.gateId || gateDecision.gateId || '').trim();
         if (resolvedGateId) {
-          this.#markGateNotifiedForOwner(senderId, resolvedGateId, ch.config.botName);
+          this.#markGateNotifiedForOwner(senderId, resolvedGateId, ch.config.botName, ch.config.environment);
         }
         if (callbackReqId) {
           const resolvedCard = buildResolvedDecisionGateCard(cached?.card, {
@@ -2389,6 +2581,8 @@ export class WeComBotService {
       await ch.gateway?.replyOnce(callbackReqId, buildHelpMarkdown({
         sessionMode: ch.config.sessionMode,
         canUseOwnerTools: this.#canUseOwnerTools(ch, chatTarget, senderId),
+        environment: ch.config.environment || '',
+        environmentName: ch.config.environmentName || '',
       }));
       return;
     }
@@ -2495,6 +2689,7 @@ export class WeComBotService {
           fetchImpl: this.mediaFetch,
           allowHttp: /^ws:\/\//i.test(this.settings.gatewayUrl || ''),
           allowPrivateNetwork: this.#isCustomPrivateGateway(),
+          isRemote: isRemoteEnvironment(ch.config.environment),
           signal: ticket.signal,
           now: this.now,
         };
@@ -2582,8 +2777,9 @@ export class WeComBotService {
           const streamId = preStreamId || `${slash.kind}_${callbackReqId}`;
           if (callbackReqId) {
             ticket.streamClosed = true;
+            const hostLabel = this.#formatChannelOrcaHostLabel(ch);
             const waitHintMap = {
-              chats: '⏳ 正在同步本机 Orca 会话标签页…',
+              chats: `⏳ 正在同步${hostLabel}会话标签页…`,
               cron: '⏳ 正在执行 Orca 定时自动化操作…',
               gates: '⏳ 正在查询 Orca 编排决策门禁…',
               workers: '⏳ 正在读取 Orca 编排子 Worker 状态…',
@@ -2624,7 +2820,7 @@ export class WeComBotService {
                 { taskTag: '编排决策门禁', meta: item.gateMeta },
               ).catch(() => null);
               if (sent?.ok && item.gateMeta?.gateId) {
-                this.#markGateNotifiedForOwner(senderId, item.gateMeta.gateId, ch.config.botName);
+                this.#markGateNotifiedForOwner(senderId, item.gateMeta.gateId, ch.config.botName, ch.config.environment);
               }
             }
           }
@@ -2640,7 +2836,8 @@ export class WeComBotService {
           const streamId = preStreamId || `ps_${callbackReqId}`;
           if (callbackReqId) {
             ticket.streamClosed = true;
-            await ch.gateway?.replyStream(callbackReqId, '⏳ 正在读取本机 Orca Worktree 状态…', { streamId, finish: false });
+            const hostLabel = this.#formatChannelOrcaHostLabel(ch);
+            await ch.gateway?.replyStream(callbackReqId, `⏳ 正在读取${hostLabel} Worktree 状态…`, { streamId, finish: false });
           }
           const queueOverview = {
             running: [...this.channels.values()].reduce((n, c) => n + c.queue.activeCount, 0),
@@ -2649,7 +2846,9 @@ export class WeComBotService {
           const ps = await inspectWorktreesMarkdown({
             queueOverview,
             knownSecrets: [...this.#secrets.values()],
-            ...(this.runCli ? { runCli: this.runCli } : {}),
+            environment: ch.config.environment || '',
+            environmentName: ch.config.environmentName || '',
+            ...this.#cliOptForChannel(ch),
           });
           const done = callbackReqId
             ? await ch.gateway?.replyStream(callbackReqId, ps.markdown, { streamId, finish: true })
@@ -2730,6 +2929,7 @@ export class WeComBotService {
             msgType,
             rawText: promptText,
             attachments: inbound.attachments || [],
+            isRemote: stageOpts.isRemote,
             msgId,
             callbackReqId,
             streamId: itemStreamId,
@@ -2832,19 +3032,26 @@ export class WeComBotService {
       if (!ch.queue.find(taskId)) return;
       const taskEpoch = this.#currentSlotEpoch(ch, slotKey);
 
+      const abortCtrl = new AbortController();
+      ch.queue.registerController(taskId, abortCtrl);
+
       const existing = ch.sessions.get(slotKey);
       let boundSessionId = (!existing?.resetNext && existing?.sessionId) ? existing.sessionId : '';
+      let freshlyAllocatedSession = false;
 
       if (!boundSessionId) {
         const allocated = await this.#withAllocLock(ch, async () => {
           const cur = ch.sessions.get(slotKey);
-          if (!cur?.resetNext && cur?.sessionId) return { ok: true, sessionId: cur.sessionId };
+          if (!cur?.resetNext && cur?.sessionId) {
+            return { ok: true, sessionId: cur.sessionId, launched: false };
+          }
           const occupiedIds = [];
           for (const [k, v] of ch.sessions.entries()) {
             if (k !== slotKey && v?.sessionId) occupiedIds.push(v.sessionId);
           }
           const allowHomeNow = canBindHomeChat && !cur?.resetNext;
           const protectHome = !allowHomeNow;
+          let cfgEpochBeforeAlloc = ch.configEpoch;
           let res = await allocateBotSession({
             botName: ch.config.botName,
             slotLabel,
@@ -2852,14 +3059,17 @@ export class WeComBotService {
             preferHomeChat: allowHomeNow,
             protectHomeChat: protectHome,
             forceFresh: stateless || protectHome || Boolean(cur?.resetNext),
-            ...(this.runCli ? { runCli: this.runCli } : {}),
+            signal: abortCtrl.signal,
+            ...this.#channelBotLaunchHints(ch),
+            ...this.#cliOptForChannel(ch),
           });
-          if (!res.ok && isUnknownOrcaBotError(res.error)) {
+          if (!res.ok && !res.aborted && !abortCtrl.signal.aborted && isUnknownOrcaBotError(res.error)) {
             const healed = await this.#syncChannelBotIdentity(ch, {
               forceList: true,
               allowSessionProbe: true,
             });
             if (healed.renamed) {
+              cfgEpochBeforeAlloc = ch.configEpoch;
               res = await allocateBotSession({
                 botName: ch.config.botName,
                 slotLabel,
@@ -2867,11 +3077,14 @@ export class WeComBotService {
                 preferHomeChat: allowHomeNow,
                 protectHomeChat: protectHome,
                 forceFresh: stateless || protectHome || Boolean(cur?.resetNext),
-                ...(this.runCli ? { runCli: this.runCli } : {}),
+                signal: abortCtrl.signal,
+                ...this.#channelBotLaunchHints(ch),
+                ...this.#cliOptForChannel(ch),
               });
             }
           }
-          if (res.ok && res.sessionId && this.#currentSlotEpoch(ch, slotKey) === taskEpoch) {
+          this.#cacheResolvedBotLaunchMeta(ch, res, cfgEpochBeforeAlloc);
+          if (res.ok && res.sessionId && !abortCtrl.signal.aborted && this.#currentSlotEpoch(ch, slotKey) === taskEpoch) {
             ch.sessions.set(slotKey, {
               sessionId: res.sessionId,
               resetNext: false,
@@ -2890,19 +3103,27 @@ export class WeComBotService {
           return res;
         });
 
+        if (this.stopped || ch.removed || allocated.aborted || abortCtrl.signal.aborted || !ch.queue.find(taskId)) {
+          return;
+        }
+
         if (!allocated.ok) {
           if (ch.queue.find(taskId)) {
+            const botLabel = formatBotDisplayLabel(ch.config.botName, ch.config.environment, ch.config.environmentName);
+            const hostPrefix = isRemoteEnvironment(ch.config.environment) ? '远端' : '本机';
             const errMsg = isUnknownOrcaBotError(allocated.error)
               ? formatMissingOrcaBotHint(
                 ch.config.botName,
-                (this.knownBotsCache.bots || []).map((b) => b.name),
+                this.#knownBotNamesForEnvironment(ch.config.environment),
+                { environment: ch.config.environment, environmentName: ch.config.environmentName },
               )
-              : `❌ 无法连接本机 Orca Bot「${ch.config.botName}」：${scrubSecrets(allocated.error)}`;
+              : `❌ 无法连接${hostPrefix} Orca Bot「${botLabel}」：${scrubSecrets(allocated.error)}`;
             await this.finalizeTask(ch, taskId, errMsg);
           }
           return;
         }
         boundSessionId = allocated.sessionId;
+        freshlyAllocatedSession = Boolean(allocated.launched);
       }
 
       const occupiedIds = [];
@@ -2924,15 +3145,13 @@ export class WeComBotService {
       const roleNote = stateless
         ? '单次无状态'
         : (canBindHomeChat ? '创建者主聊天' : (isOwner ? '创建者独立会话' : '外部成员独立会话'));
-      this.logger.info(`[${ch.config.name}] 派发 → Bot「${ch.config.botName}」（${boundSessionId} · ${task.chatTarget} · ${roleNote}）`);
+      const botLogLabel = formatBotDisplayLabel(ch.config.botName, ch.config.environment, ch.config.environmentName);
+      this.logger.info(`[${ch.config.name}] 派发 → Bot「${botLogLabel}」（${boundSessionId} · ${task.chatTarget} · ${roleNote}）`);
 
       const activeSlot = ch.sessions.get(slotKey);
       const knownWatermarks = (!stateless && Array.isArray(activeSlot?.watermarkSigs) && activeSlot.watermarkSigs.length > 0)
         ? activeSlot.watermarkSigs
         : null;
-
-      const abortCtrl = new AbortController();
-      ch.queue.registerController(taskId, abortCtrl);
 
       const invokeTurn = () => runBotTurn({
         botName: ch.config.botName,
@@ -2946,6 +3165,7 @@ export class WeComBotService {
         preferHomeChat: canBindHomeChat,
         protectHomeChat: !canBindHomeChat,
         stateless,
+        freshlyAllocatedSession,
         timeoutSec: this.settings.requestTimeoutSec,
         waitSliceSec: this.waitSliceSec,
         streamPollMs: this.streamPollMs,
@@ -2980,7 +3200,8 @@ export class WeComBotService {
           });
           if (!sr.ok) liveTask.streamOpen = false;
         },
-        ...(this.runCli ? { runCli: this.runCli } : {}),
+        ...this.#channelBotLaunchHints(ch),
+        ...this.#cliOptForChannel(ch),
       });
 
       let turn = await invokeTurn();
@@ -3004,8 +3225,30 @@ export class WeComBotService {
         if (epochUnchanged) {
           const curSlot = ch.sessions.get(slotKey);
           if (curSlot) {
+            if (turn.sessionId && turn.sessionId !== boundSessionId) {
+              curSlot.sessionId = turn.sessionId;
+              curSlot.resetNext = false;
+              curSlot.watermarkSigs = [];
+              curSlot.idlePolls = 0;
+              curSlot.nextPollAt = 0;
+            }
             curSlot.watchUntil = 0;
             curSlot.pendingDraft = null;
+            curSlot.updatedAt = new Date(this.now()).toISOString();
+            await this.#saveChannelSessions(ch);
+          } else if (turn.sessionId && turn.sessionId !== boundSessionId) {
+            ch.sessions.set(slotKey, {
+              sessionId: turn.sessionId,
+              resetNext: false,
+              watchUntil: 0,
+              replyTarget: task.chatTarget,
+              watermarkSigs: [],
+              pendingDraft: null,
+              idlePolls: 0,
+              nextPollAt: 0,
+              updatedAt: new Date(this.now()).toISOString(),
+            });
+            this.#pruneChannelSessions(ch);
             await this.#saveChannelSessions(ch);
           }
         }
@@ -3045,6 +3288,9 @@ export class WeComBotService {
             ...prev,
             sessionId: turn.sessionId,
             resetNext: false,
+            watchUntil: 0,
+            watermarkSigs: [],
+            pendingDraft: null,
             idlePolls: 0,
             nextPollAt: 0,
             updatedAt: new Date(this.now()).toISOString(),
@@ -3054,7 +3300,8 @@ export class WeComBotService {
         const failMsg = isUnknownOrcaBotError(turn.error)
           ? formatMissingOrcaBotHint(
             ch.config.botName,
-            (this.knownBotsCache.bots || []).map((b) => b.name),
+            this.#knownBotNamesForEnvironment(ch.config.environment),
+            { environment: ch.config.environment, environmentName: ch.config.environmentName },
           )
           : `❌ 处理未完成：${scrubSecrets(turn.error || '执行失败')}`;
         await this.finalizeTask(ch, taskId, failMsg);
@@ -3069,7 +3316,14 @@ export class WeComBotService {
     const raw = String(replyText ?? '').trim();
     if (raw) {
       const { cleanedText, files } = extractOutboundMediaDirectives(raw);
-      const textToDeliver = cleanedText || (files.length > 0 ? `📎 已生成并回传 ${files.length} 个附件。` : '');
+      const remoteMediaBlocked = files.length > 0 && isRemoteEnvironment(ch.config.environment);
+      const textToDeliver = cleanedText || (
+        files.length > 0
+          ? (remoteMediaBlocked
+            ? this.#formatRemoteOutboundMediaBlockedNotice(ch, files.length)
+            : `📎 已生成并回传 ${files.length} 个附件。`)
+          : ''
+      );
       if (textToDeliver) {
         const delivered = await this.#deliverTaskReply(ch, task, textToDeliver, { thinkingSummary });
         // 指令、测试推送、执行错误及未被网关确认的回复都不能完成首次对话验证。
@@ -3080,18 +3334,30 @@ export class WeComBotService {
         }
       }
       if (files.length > 0) {
-        const canFullDisk = !task.stateless && this.#canUseOwnerTools(ch, task.chatKind, task.senderId);
-        const allowedRoots = canFullDisk ? null : await this.#resolveRestrictedOutboundRoots(ch, task.chatTarget);
-        const failedFiles = [];
-        for (const item of files) {
-          const up = await this.#pushLocalFileToTarget(ch, task.chatTarget, item.path, {
-            allowedRoots,
-            preferredKind: item.preferredKind || 'auto',
-          });
-          if (!up.ok) failedFiles.push(up.error);
-        }
-        if (failedFiles.length > 0) {
-          await this.#pushMarkdownToTarget(ch, task.chatTarget, `⚠️ 部分附件回传未成功：\n- ${failedFiles.join('\n- ')}`);
+        if (remoteMediaBlocked) {
+          if (cleanedText) {
+            await this.#pushMarkdownToTarget(
+              ch,
+              task.chatTarget,
+              this.#formatRemoteOutboundMediaBlockedNotice(ch, files.length),
+            );
+          }
+        } else {
+          const canFullDisk = !task.stateless && this.#canUseOwnerTools(ch, task.chatKind, task.senderId);
+          const allowedRoots = canFullDisk ? null : await this.#resolveRestrictedOutboundRoots(ch, task.chatTarget);
+          const failedFiles = [];
+          for (const item of files) {
+            const up = await this.#pushLocalFileToTarget(ch, task.chatTarget, item.path, {
+              allowedRoots,
+              preferredKind: item.preferredKind || 'auto',
+            });
+            if (!up.ok) {
+              failedFiles.push(up.error);
+            }
+          }
+          if (failedFiles.length > 0) {
+            await this.#pushMarkdownToTarget(ch, task.chatTarget, `⚠️ 部分附件回传未成功：\n- ${failedFiles.join('\n- ')}`);
+          }
         }
       }
     }
@@ -3220,7 +3486,6 @@ export class WeComBotService {
     this.lastGateProbeAt = nowTs;
     let pushedCount = 0;
     try {
-      const cliOpt = this.runCli ? { runCli: this.runCli } : {};
       const knownSecrets = [...this.#secrets.values()];
       let knownBots = this.knownBotsCache.bots;
       if (!Array.isArray(knownBots) || knownBots.length === 0) {
@@ -3232,6 +3497,7 @@ export class WeComBotService {
           allowSessionProbe: true,
         });
       }
+      const knownEnvironments = Array.isArray(this.knownBotsCache.environments) ? this.knownBotsCache.environments : [];
 
       const eligibleByBot = new Map();
       for (const ch of this.channels.values()) {
@@ -3240,25 +3506,28 @@ export class WeComBotService {
         const botName = String(ch.config.botName ?? '').trim();
         const ownerId = resolveEffectiveOwnerId(ch.config);
         if (!botName || !ownerId) continue;
-        const botKey = botName.toLowerCase();
+        const env = normalizeEnvironmentSelector(ch.config.environment);
+        const botKey = `${env.toLowerCase()}\u0000${botName.toLowerCase()}`;
         if (!eligibleByBot.has(botKey)) {
-          eligibleByBot.set(botKey, { botName, entries: [] });
+          eligibleByBot.set(botKey, { botName, environment: env, entries: [] });
         }
         eligibleByBot.get(botKey).entries.push({ ch, ownerId });
       }
       if (eligibleByBot.size === 0) return { checked: false, pushed: 0 };
 
-      for (const { botName, entries } of eligibleByBot.values()) {
+      for (const { botName, environment, entries } of eligibleByBot.values()) {
         if (this.stopped) break;
         const botWorktreePath = await this.#resolveChannelBotWorktreePath(entries[0].ch);
         const listed = await listOrcaDecisionGates({
           includeResolved: false,
           allowLegacyProbe: false,
           botName,
+          environment,
+          knownEnvironments,
           botWorktreePath,
           knownBots,
           knownSecrets,
-          ...cliOpt,
+          ...this.#cliOptForChannel(entries[0].ch),
         });
         if (!listed.ok || !Array.isArray(listed.pendingGates) || listed.pendingGates.length === 0) {
           continue;
@@ -3287,7 +3556,7 @@ export class WeComBotService {
             if (sent?.ok) {
               pushedCount += 1;
               notifiedOwnersThisRound.add(ownerId);
-              this.#markGateNotifiedForOwner(ownerId, gate.id, ch.config.botName);
+              this.#markGateNotifiedForOwner(ownerId, gate.id, ch.config.botName, ch.config.environment);
               this.logger.info(
                 `[${ch.config.name}] 已自动向创建者推送编排决策门禁卡片（${gate.id}${gate.taskId ? ` · ${gate.taskId}` : ''}）`,
               );
@@ -3332,7 +3601,7 @@ export class WeComBotService {
       let resolved = await resolveBotHomeSession({
         botName: ch.config.botName,
         occupiedIds,
-        ...(this.runCli ? { runCli: this.runCli } : {}),
+        ...this.#cliOptForChannel(ch),
       });
       if (!resolved.ok && isUnknownOrcaBotError(resolved.error)) {
         const healed = await this.#syncChannelBotIdentity(ch, {
@@ -3343,7 +3612,7 @@ export class WeComBotService {
           resolved = await resolveBotHomeSession({
             botName: ch.config.botName,
             occupiedIds,
-            ...(this.runCli ? { runCli: this.runCli } : {}),
+            ...this.#cliOptForChannel(ch),
           });
         }
       }
@@ -3408,7 +3677,7 @@ export class WeComBotService {
             minStableMs: this.followUpStableMs,
             includeDesktopTurns: liveOwnerSync,
             now: nowTs,
-            ...(this.runCli ? { runCli: this.runCli } : {}),
+            ...this.#cliOptForChannel(ch),
           });
 
           if (this.#currentSlotEpoch(ch, slotKey) !== pollEpoch) return;
@@ -3485,23 +3754,33 @@ export class WeComBotService {
             }
             const failedFiles = [];
             if (files.length > 0) {
-              const canFullDisk = chatKindOf(target) === 'single' && this.#canUseOwnerTools(ch, target, bareChatId(target));
-              const allowedRoots = canFullDisk ? null : await this.#resolveRestrictedOutboundRoots(ch, target);
-              for (const item of files) {
-                const up = await this.#pushLocalFileToTarget(ch, target, item.path, {
-                  allowedRoots,
-                  preferredKind: item.preferredKind || 'auto',
-                });
-                if (up.ok) anyFileDelivered = true;
-                else failedFiles.push(scrubSecrets(up.error || '附件上传失败'));
-              }
-              if (failedFiles.length > 0) {
+              if (isRemoteEnvironment(ch.config.environment)) {
                 const warnSent = await this.#pushMarkdownToTarget(
                   ch,
                   target,
-                  `⚠️ 部分附件回传未成功：\n- ${failedFiles.join('\n- ')}`,
+                  this.#formatRemoteOutboundMediaBlockedNotice(ch, files.length),
                 );
                 failureNoticeDelivered = Boolean(warnSent.ok);
+                failedFiles.push('remote_outbound_media_blocked');
+              } else {
+                const canFullDisk = chatKindOf(target) === 'single' && this.#canUseOwnerTools(ch, target, bareChatId(target));
+                const allowedRoots = canFullDisk ? null : await this.#resolveRestrictedOutboundRoots(ch, target);
+                for (const item of files) {
+                  const up = await this.#pushLocalFileToTarget(ch, target, item.path, {
+                    allowedRoots,
+                    preferredKind: item.preferredKind || 'auto',
+                  });
+                  if (up.ok) anyFileDelivered = true;
+                  else failedFiles.push(scrubSecrets(up.error || '附件上传失败'));
+                }
+                if (failedFiles.length > 0) {
+                  const warnSent = await this.#pushMarkdownToTarget(
+                    ch,
+                    target,
+                    `⚠️ 部分附件回传未成功：\n- ${failedFiles.join('\n- ')}`,
+                  );
+                  failureNoticeDelivered = Boolean(warnSent.ok);
+                }
               }
             }
             const shouldAdvance = cleanedText
@@ -3544,7 +3823,7 @@ export class WeComBotService {
 
   // ------------------------------------------------------------------ 可选主动推送（POST /notify）
 
-  async handleProactiveNotify({ markdown, card, file_path, file_paths, bot_name, channel_id, chat_target, chat_key, task_tag } = {}) {
+  async handleProactiveNotify({ markdown, card, file_path, file_paths, bot_name, environment, channel_id, chat_target, chat_key, task_tag } = {}) {
     const hasMd = typeof markdown === 'string' && markdown.trim().length > 0;
     const hasCard = Boolean(card && typeof card === 'object');
     const rawFiles = [
@@ -3559,17 +3838,38 @@ export class WeComBotService {
     const cid = String(channel_id ?? '').trim();
     const rawBotName = String(bot_name ?? '').trim();
     const bname = rawBotName.toLowerCase();
+    const hasExplicitEnv = environment !== undefined && environment !== null && String(environment).trim() !== '';
+    const targetEnv = hasExplicitEnv ? normalizeEnvironmentSelector(environment) : '';
+    const getKnownEnvs = () => (Array.isArray(this.knownBotsCache.environments) ? this.knownBotsCache.environments : []);
+    const envMatches = (item) => {
+      if (!hasExplicitEnv) {
+        return !isRemoteEnvironment(item.config.environment);
+      }
+      const knownEnvs = getKnownEnvs();
+      if (sameEnvironment(item.config.environment, targetEnv, knownEnvs)) return true;
+      if (!targetEnv) return !isRemoteEnvironment(item.config.environment);
+      const itemEnvNameNorm = normalizeEnvironmentSelector(item.config.environmentName);
+      return Boolean(itemEnvNameNorm && itemEnvNameNorm.toLowerCase() === targetEnv.toLowerCase());
+    };
     const findChannelByBotOrPrevName = (targetLower) => {
-      let exactHit = null;
+      const exactHits = [];
       for (const item of this.channels.values()) {
+        if (!envMatches(item)) continue;
         if (item.config.botName.toLowerCase() === targetLower || item.config.name.toLowerCase() === targetLower) {
-          if (item.gateway?.isOnline) return { channel: item, ambiguous: false, matchedBy: 'exact' };
-          if (!exactHit) exactHit = item;
+          exactHits.push(item);
         }
       }
-      if (exactHit) return { channel: exactHit, ambiguous: false, matchedBy: 'exact' };
+      if (exactHits.length > 0) {
+        const rank = (it) => (
+          ((!isRemoteEnvironment(it.config.environment)) ? 2 : 0)
+          + (it.gateway?.isOnline ? 1 : 0)
+        );
+        exactHits.sort((a, b) => rank(b) - rank(a));
+        return { channel: exactHits[0], ambiguous: false, matchedBy: 'exact' };
+      }
       const aliasHits = [];
       for (const item of this.channels.values()) {
+        if (!envMatches(item)) continue;
         const prevs = Array.isArray(item.config.prevBotNames) ? item.config.prevBotNames : [];
         if (prevs.some((p) => String(p ?? '').trim().toLowerCase() === targetLower)) {
           aliasHits.push(item);
@@ -3603,10 +3903,12 @@ export class WeComBotService {
       }
       if (lookup.channel && lookup.matchedBy === 'alias') {
         const knownBots = Array.isArray(this.knownBotsCache.bots) ? this.knownBotsCache.bots : [];
-        const chBot = matchKnownOrcaBot(lookup.channel.config, knownBots).bot;
+        const knownEnvs = getKnownEnvs();
+        const chBot = matchKnownOrcaBot(lookup.channel.config, knownBots, this.#matchOpts()).bot;
         const hasForeignLiveOwner = knownBots.some(
-          (b) => (String(b?.name ?? '').trim().toLowerCase() === bname
-            || String(b?.displayName ?? '').trim().toLowerCase() === bname)
+          (b) => sameEnvironment(b?.environment, lookup.channel.config.environment, knownEnvs)
+            && (String(b?.name ?? '').trim().toLowerCase() === bname
+              || String(b?.displayName ?? '').trim().toLowerCase() === bname)
             && (!chBot || b !== chBot),
         );
         if (hasForeignLiveOwner) {
@@ -3620,10 +3922,16 @@ export class WeComBotService {
       }
       ch = lookup.channel;
     } else {
-      for (const item of this.channels.values()) {
-        if (item.gateway?.isOnline) { ch = item; break; }
+      const pickScopedFallback = () => {
+        const scoped = [...this.channels.values()].filter((item) => envMatches(item));
+        return scoped.find((item) => item.gateway?.isOnline)
+          || (scoped.length === 1 ? scoped[0] : null);
+      };
+      ch = pickScopedFallback();
+      if (!ch && hasExplicitEnv && this.channels.size > 0 && getKnownEnvs().length === 0) {
+        await this.#reconcileAllChannelsWithKnownBots({ forceList: true, allowSessionProbe: true });
+        ch = pickScopedFallback();
       }
-      if (!ch && this.channels.size === 1) ch = [...this.channels.values()][0];
     }
 
     if (!ch) return { ok: false, status: 404, error: '未找到匹配的企业微信通道' };
@@ -3730,11 +4038,23 @@ export class WeComBotService {
     }
   }
 
-  #storeKnownBots(bots) {
+  #storeKnownBots(bots, meta = {}) {
     const list = Array.isArray(bots) ? bots : [];
     const seq = ++this.#knownBotsSeq;
     this.#knownBotsGens.set(list, seq);
-    this.knownBotsCache = { at: this.now(), bots: list };
+    this.knownBotsCache = {
+      at: this.now(),
+      bots: list,
+      environments: Array.isArray(meta.environments)
+        ? meta.environments
+        : (Array.isArray(this.knownBotsCache.environments) ? this.knownBotsCache.environments : []),
+      loadedEnvironments: Array.isArray(meta.loadedEnvironments)
+        ? meta.loadedEnvironments
+        : (Array.isArray(this.knownBotsCache.loadedEnvironments) ? this.knownBotsCache.loadedEnvironments : []),
+      failedEnvironments: Array.isArray(meta.failedEnvironments)
+        ? meta.failedEnvironments
+        : [],
+    };
     return list;
   }
 
@@ -3768,9 +4088,14 @@ export class WeComBotService {
     }
     const task = (async () => {
       try {
-        const res = await listOrcaBots({ ...(this.runCli ? { runCli: this.runCli } : {}) });
-        if (res.ok) {
-          return this.#storeKnownBots(res.bots);
+        const res = await listAllOrcaBots({ ...(this.runCli ? { runCli: this.runCli } : {}) });
+        if (res.ok || (Array.isArray(res.environments) && res.environments.length > 0)) {
+          const enrichedBots = await this.#enrichKnownBotsWithWorkspaceList(res.bots, res.environments);
+          return this.#storeKnownBots(enrichedBots, {
+            environments: res.environments,
+            loadedEnvironments: res.loadedEnvironments,
+            failedEnvironments: res.failedEnvironments,
+          });
         }
       } catch { /* ignore */ }
       return this.knownBotsCache.bots;
@@ -3785,27 +4110,149 @@ export class WeComBotService {
     }
   }
 
+  async #loadWorkspaceListCached({ force = false } = {}) {
+    const nowTs = this.now();
+    if (!force && this.workspaceListCache.at > 0 && (nowTs - this.workspaceListCache.at) < this.botCacheTtlMs) {
+      return this.workspaceListCache.workspaces;
+    }
+    if (typeof this.orca?.host?.call !== 'function') {
+      return this.workspaceListCache.workspaces;
+    }
+    try {
+      const res = await this.orca.host.call('workspace.list', {});
+      const rows = Array.isArray(res?.workspaces)
+        ? res.workspaces
+        : (Array.isArray(res) ? res : []);
+      this.workspaceListCache = { at: this.now(), workspaces: rows };
+      return rows;
+    } catch {
+      return this.workspaceListCache.workspaces;
+    }
+  }
+
+  /**
+   * 真实 `orca bot list --json` 行不包含 `workspaceId`/`path`：利用宿主 `workspace.list`
+   * 在同环境唯一命中时为 Bot 补齐 `workspaceId` 与 `path` 锚点（无唯一命中或 host API 不可用时保持原值）。
+   */
+  async #enrichKnownBotsWithWorkspaceList(bots = [], knownEnvironments = []) {
+    if (!Array.isArray(bots) || bots.length === 0) return bots;
+    if (!bots.some((b) => b && (!b.workspaceId || !b.path))) return bots;
+    const rows = await this.#loadWorkspaceListCached();
+    if (!Array.isArray(rows) || rows.length === 0) return bots;
+    return bots.map((b) => {
+      if (!b || (b.workspaceId && b.path)) return b;
+      const bNameLower = String(b.name || '').trim().toLowerCase();
+      if (!bNameLower) return b;
+      const candidates = rows.filter((r) => {
+        if (!r || typeof r !== 'object') return false;
+        if (r.branch) return false;
+        const rName = String(r.name ?? '').trim().toLowerCase();
+        if (rName !== bNameLower) return false;
+        return sameEnvironment(r.hostId ?? '', b.environment ?? '', knownEnvironments);
+      });
+      if (candidates.length !== 1) return b;
+      const hit = candidates[0];
+      return {
+        ...b,
+        workspaceId: b.workspaceId || String(hit.id ?? '').trim(),
+        path: b.path || stripSelectorPrefix(hit.path ?? ''),
+      };
+    });
+  }
+
+  async #enrichWorkspaceWithHostMeta(ws, { forceList = false } = {}) {
+    if (!ws || typeof ws !== 'object') return ws;
+    if (ws.environment !== undefined || (ws.hostId !== undefined && ws.hostId !== null && String(ws.hostId).trim() !== '')) {
+      return ws;
+    }
+    const wsId = String(ws.workspaceId ?? '').trim();
+    const wsName = String(ws.displayName ?? '').trim();
+    if (!wsId && !wsName) return ws;
+
+    const findRow = (rows) => {
+      if (!Array.isArray(rows) || rows.length === 0) return null;
+      if (wsId) {
+        const byId = rows.find((r) => r && typeof r === 'object' && String(r.id ?? '').trim() === wsId);
+        if (byId) return byId;
+      }
+      if (wsName) {
+        const wsBranch = String(ws.branch ?? '').trim();
+        const byName = rows.filter(
+          (r) => r && typeof r === 'object'
+            && String(r.name ?? '').trim().toLowerCase() === wsName.toLowerCase()
+            && String(r.branch ?? '').trim() === wsBranch,
+        );
+        if (byName.length === 1) return byName[0];
+      }
+      return null;
+    };
+
+    let rows = await this.#loadWorkspaceListCached({ force: forceList });
+    let hit = findRow(rows);
+    if (!hit && !forceList && wsId) {
+      rows = await this.#loadWorkspaceListCached({ force: true });
+      hit = findRow(rows);
+    }
+    if (!hit) return ws;
+    return {
+      ...ws,
+      ...(hit.hostId !== undefined && hit.hostId !== null ? { hostId: String(hit.hostId) } : {}),
+      ...(hit.path && !ws.path ? { path: String(hit.path) } : {}),
+    };
+  }
+
   async #readActiveWorkspace(panelHint = null) {
-    if (panelHint && typeof panelHint === 'object') return panelHint;
-    try {
-      if (typeof this.orca?.workspace?.readContext === 'function') {
-        const ctx = await this.orca.workspace.readContext();
-        if (ctx && typeof ctx === 'object') return ctx;
+    let rawWs = null;
+    if (panelHint && typeof panelHint === 'object') {
+      rawWs = panelHint;
+    } else {
+      try {
+        if (typeof this.orca?.workspace?.readContext === 'function') {
+          const ctx = await this.orca.workspace.readContext();
+          if (ctx && typeof ctx === 'object') rawWs = ctx;
+        }
+      } catch { /* fallback to host.call */ }
+      if (!rawWs) {
+        try {
+          if (typeof this.orca?.host?.call === 'function') {
+            const ctx = await this.orca.host.call('workspace.readContext', {});
+            if (ctx && typeof ctx === 'object' && ('displayName' in ctx || 'branch' in ctx || 'workspaceId' in ctx)) {
+              rawWs = ctx;
+            }
+          }
+        } catch { /* workspace:read not approved yet */ }
       }
-    } catch { /* fallback to host.call */ }
-    try {
-      if (typeof this.orca?.host?.call === 'function') {
-        const ctx = await this.orca.host.call('workspace.readContext', {});
-        if (ctx && typeof ctx === 'object' && ('displayName' in ctx || 'branch' in ctx)) return ctx;
-      }
-    } catch { /* workspace:read not approved yet */ }
-    return null;
+    }
+    if (!rawWs) return null;
+    return this.#enrichWorkspaceWithHostMeta(rawWs);
+  }
+
+  #serializeKnownBots(bots = []) {
+    const knownEnvs = Array.isArray(this.knownBotsCache.environments) ? this.knownBotsCache.environments : [];
+    const seen = new Set();
+    const out = [];
+    for (const b of (Array.isArray(bots) ? bots : [])) {
+      if (!b || !b.name) continue;
+      const canon = resolveCanonicalEnvironment(b.environment, knownEnvs, b.environmentName);
+      const dedupeKey = `${canon.selector.toLowerCase()}\u0000${String(b.name).toLowerCase()}`;
+      if (seen.has(dedupeKey)) continue;
+      seen.add(dedupeKey);
+      out.push({
+        name: b.name,
+        displayName: b.displayName || b.name,
+        environment: canon.selector,
+        environmentName: canon.name,
+        isRemote: isRemoteEnvironment(canon.selector),
+        label: formatBotDisplayLabel(b.name, canon.selector, canon.name),
+      });
+    }
+    return out;
   }
 
   async queryFocus(panelHint = null) {
     const ws = await this.#readActiveWorkspace(panelHint);
     const wsSig = (ws && typeof ws === 'object')
-      ? `${String(ws.displayName ?? '')}\u0000${String(ws.branch ?? '')}`
+      ? `${String(ws.workspaceId ?? '')}\u0000${String(ws.hostId ?? ws.environment ?? '')}\u0000${String(ws.displayName ?? '')}\u0000${String(ws.branch ?? '')}`
       : null;
     const workspaceUnchanged = wsSig !== null && wsSig === this.lastWorkspaceSig;
     this.lastWorkspaceSig = wsSig;
@@ -3817,12 +4264,31 @@ export class WeComBotService {
       });
       bots = this.#upgradeStaleKnownBots(bots);
     }
-    const configuredBots = [...new Set([...this.channels.values()].map((c) => c.config.botName).filter(Boolean))];
-    const focus = resolveFocusedTarget(ws, bots, bots.length > 0 ? [] : configuredBots);
-    const knownBotNames = bots.length > 0
-      ? [...new Set(bots.map((b) => b.name).filter(Boolean))]
-      : configuredBots;
-    return { focus, knownBotNames };
+    const knownEnvs = Array.isArray(this.knownBotsCache.environments) ? this.knownBotsCache.environments : [];
+    const configuredBots = [...this.channels.values()]
+      .filter((c) => Boolean(c.config.botName))
+      .map((c) => ({
+        botName: c.config.botName,
+        environment: c.config.environment || '',
+        environmentName: c.config.environmentName || '',
+      }));
+    const focus = resolveFocusedTarget(ws, bots, bots.length > 0 ? [] : configuredBots, knownEnvs);
+    const knownBots = bots.length > 0
+      ? this.#serializeKnownBots(bots)
+      : this.#serializeKnownBots(configuredBots.map((c) => ({
+        name: c.botName,
+        environment: c.environment,
+        environmentName: c.environmentName,
+      })));
+    const knownBotNames = [...new Set(knownBots.map((b) => b.name).filter(Boolean))];
+    const environments = knownEnvs.map((e) => ({
+      id: e.id,
+      name: e.name,
+      selector: e.selector,
+      online: Boolean(e.online),
+      reachable: e.reachable !== false,
+    }));
+    return { focus, knownBotNames, knownBots, environments };
   }
 
   #suggestChannelName(botName, { excludeChannelId = '' } = {}) {
@@ -3967,11 +4433,19 @@ export class WeComBotService {
     delete payload.workspace;
 
     if (!String(payload.botName ?? '').trim()) {
-      const { focus, knownBotNames } = await this.queryFocus(panelWs);
+      const { focus, knownBots } = await this.queryFocus(panelWs);
       if (focus.kind === 'bot' && focus.botName) {
         payload.botName = focus.botName;
-      } else if (knownBotNames.length === 1) {
-        payload.botName = knownBotNames[0];
+        if (payload.environment === undefined && focus.environment) {
+          payload.environment = focus.environment;
+          payload.environmentName = focus.environmentName || focus.environment;
+        }
+      } else if (Array.isArray(knownBots) && knownBots.length === 1) {
+        payload.botName = knownBots[0].name;
+        if (payload.environment === undefined && knownBots[0].environment) {
+          payload.environment = knownBots[0].environment;
+          payload.environmentName = knownBots[0].environmentName || knownBots[0].environment;
+        }
       }
     }
 
@@ -4006,12 +4480,22 @@ export class WeComBotService {
     if ([...this.channels.values()].some((c) => c.config.botId === config.botId)) {
       return { ok: false, errors: ['该企业微信机器人（同一 BotID）已绑定，不可重复建立长连接。'] };
     }
+    const knownEnvs = Array.isArray(this.knownBotsCache.environments) ? this.knownBotsCache.environments : [];
+    if (config.environment) {
+      const canonEnv = resolveCanonicalEnvironment(config.environment, knownEnvs, config.environmentName);
+      config.environment = canonEnv.selector;
+      config.environmentName = canonEnv.name;
+    }
     if (bots.length > 0) {
-      const hit = matchKnownOrcaBot(config, bots);
+      const hit = matchKnownOrcaBot(config, bots, this.#matchOpts());
       if (hit.bot) {
+        const hitCanon = resolveCanonicalEnvironment(hit.bot.environment, knownEnvs, hit.bot.environmentName);
         config.botName = sliceCodePoints(String(hit.bot.name || config.botName || '').trim(), 80);
+        config.environment = hitCanon.selector;
+        config.environmentName = hitCanon.name;
         config.orcaBotId = sliceCodePoints(String(hit.bot.id || config.orcaBotId || '').trim(), 120);
-        config.orcaWorkspaceId = sliceCodePoints(String(hit.bot.workspaceId || config.orcaWorkspaceId || '').trim(), 160);
+        config.orcaBotAgent = sliceCodePoints(String(hit.bot.agent || config.orcaBotAgent || '').trim(), 80);
+        config.orcaWorkspaceId = sliceCodePoints(preferFolderWorkspaceId(hit.bot.workspaceId, config.orcaWorkspaceId), 160);
         config.orcaBotPath = sliceCodePoints(stripSelectorPrefix(hit.bot.path || config.orcaBotPath || ''), 512);
       }
     }
@@ -4033,7 +4517,8 @@ export class WeComBotService {
       return { ok: false, errors: ['通道已移除或服务已停止'] };
     }
 
-    this.logger.info(`[${config.name}] 已创建企微通道 → Orca Bot「${config.botName}」（BotID ${maskToken(config.botId)}）`);
+    const createdBotLabel = formatBotDisplayLabel(config.botName, config.environment, config.environmentName);
+    this.logger.info(`[${config.name}] 已创建企微通道 → Orca Bot「${createdBotLabel}」（BotID ${maskToken(config.botId)}）`);
     this.#emitStatusChange();
     await this.connectChannel(config.id);
     return { ok: true, id: config.id };
@@ -4070,14 +4555,17 @@ export class WeComBotService {
       return { ok: false, errors: ['已有另一个机器人绑定了相同的企业微信 BotID。'] };
     }
 
-    const explicitBotInput = typeof input?.botName === 'string' && Boolean(input.botName.trim());
-    const requestedBotChanged = prevBotName.toLowerCase() !== config.botName.toLowerCase();
+    const explicitBotInput = (typeof input?.botName === 'string' && Boolean(input.botName.trim()))
+      || input?.environment !== undefined;
+    const knownEnvsPre = Array.isArray(this.knownBotsCache.environments) ? this.knownBotsCache.environments : [];
+    const requestedEnvChanged = !sameEnvironment(prevConfigSnap.environment, config.environment, knownEnvsPre);
+    const requestedBotChanged = requestedEnvChanged || prevBotName.toLowerCase() !== config.botName.toLowerCase();
     if (!requestedBotChanged) {
       config.botName = prevBotName;
     }
     const cachedBots = Array.isArray(this.knownBotsCache.bots) ? this.knownBotsCache.bots : [];
     const cachedPrevMissing = explicitBotInput && (
-      cachedBots.length === 0 || matchKnownOrcaBot(prevConfigSnap, cachedBots).kind === 'missing'
+      cachedBots.length === 0 || matchKnownOrcaBot(prevConfigSnap, cachedBots, this.#matchOpts()).kind === 'missing'
     );
     let relinkedFromMissingBot = false;
     let sameUnderlyingBot = !requestedBotChanged;
@@ -4086,47 +4574,68 @@ export class WeComBotService {
     if (requestedBotChanged || cachedPrevMissing || (!config.orcaBotId && !config.orcaWorkspaceId && !config.orcaBotPath)) {
       const bots = await this.#loadKnownBots({ force: requestedBotChanged || cachedPrevMissing });
       if (!this.#isChannelAlive(ch)) return { ok: false, errors: ['通道已移除或服务已停止'] };
+      const knownEnvsNow = Array.isArray(this.knownBotsCache.environments) ? this.knownBotsCache.environments : [];
+      if (config.environment) {
+        const canonEnv = resolveCanonicalEnvironment(config.environment, knownEnvsNow, config.environmentName);
+        config.environment = canonEnv.selector;
+        config.environmentName = canonEnv.name;
+      }
       if (bots.length > 0) {
-        const prevMatch = matchKnownOrcaBot(prevConfigSnap, bots);
+        const matchOptsNow = this.#matchOpts();
+        const prevMatch = matchKnownOrcaBot(prevConfigSnap, bots, matchOptsNow);
         const sameNameRelink = !requestedBotChanged && explicitBotInput && prevMatch.kind === 'missing';
         const lookupConfig = sameNameRelink
           ? { ...config, orcaBotId: '', orcaWorkspaceId: '', orcaBotPath: '' }
           : config;
-        const nextMatch = matchKnownOrcaBot(lookupConfig, bots);
+        const nextMatch = matchKnownOrcaBot(lookupConfig, bots, matchOptsNow);
         if (requestedBotChanged || sameNameRelink) {
-          relinkedFromMissingBot = prevMatch.kind === 'missing';
-          if (sameNameRelink && nextMatch.bot) {
+          relinkedFromMissingBot = !requestedEnvChanged && prevMatch.kind === 'missing';
+          if (requestedEnvChanged || (sameNameRelink && nextMatch.bot)) {
             sameUnderlyingBot = false;
           } else if (prevMatch.bot && nextMatch.bot) {
             const sameId = Boolean(prevMatch.bot.id && nextMatch.bot.id && prevMatch.bot.id === nextMatch.bot.id);
             const sameName = prevMatch.bot.name.toLowerCase() === nextMatch.bot.name.toLowerCase();
-            if (sameId || sameName) {
+            if ((sameId || sameName) && sameEnvironment(prevMatch.bot.environment, nextMatch.bot.environment, knownEnvsNow)) {
               sameUnderlyingBot = true;
             }
           }
         }
         if (nextMatch.bot) {
+          const keepSameBotCachedMeta = !requestedEnvChanged && (!requestedBotChanged || sameUnderlyingBot);
+          const nextCanon = resolveCanonicalEnvironment(nextMatch.bot.environment, knownEnvsNow, nextMatch.bot.environmentName);
           config.botName = sliceCodePoints(String(nextMatch.bot.name || config.botName || '').trim(), 80);
-          config.orcaBotId = sliceCodePoints(String(nextMatch.bot.id || '').trim(), 120);
-          config.orcaWorkspaceId = sliceCodePoints(String(nextMatch.bot.workspaceId || '').trim(), 160);
-          config.orcaBotPath = sliceCodePoints(stripSelectorPrefix(nextMatch.bot.path || ''), 512);
+          config.environment = nextCanon.selector;
+          config.environmentName = nextCanon.name;
+          config.orcaBotId = sliceCodePoints(String(nextMatch.bot.id || (keepSameBotCachedMeta ? prevConfigSnap.orcaBotId : '') || '').trim(), 120);
+          config.orcaBotAgent = sliceCodePoints(String(nextMatch.bot.agent || (keepSameBotCachedMeta ? prevConfigSnap.orcaBotAgent : '') || '').trim(), 80);
+          config.orcaWorkspaceId = sliceCodePoints(
+            keepSameBotCachedMeta
+              ? preferFolderWorkspaceId(nextMatch.bot.workspaceId, prevConfigSnap.orcaWorkspaceId)
+              : String(nextMatch.bot.workspaceId || '').trim(),
+            160,
+          );
+          config.orcaBotPath = sliceCodePoints(
+            stripSelectorPrefix(nextMatch.bot.path || (keepSameBotCachedMeta ? prevConfigSnap.orcaBotPath : '') || ''),
+            512,
+          );
         }
-        if (requestedBotChanged && (relinkedFromMissingBot || sameUnderlyingBot) && input?.prevBotNames === undefined) {
+        if (!requestedEnvChanged && requestedBotChanged && (relinkedFromMissingBot || sameUnderlyingBot) && input?.prevBotNames === undefined) {
           config.prevBotNames = normalizePrevBotNames(
             [prevBotName, ...(prevConfigSnap.prevBotNames || [])],
             config.botName,
           );
         }
       }
-      if (relinkedFromMissingBot && !sameUnderlyingBot && ch.sessions.size > 0) {
+      if (!requestedEnvChanged && relinkedFromMissingBot && !sameUnderlyingBot && ch.sessions.size > 0) {
         const cachedPersistentIds = [...ch.sessions.entries()]
           .filter(([slot, s]) => slot !== STATELESS_SLOT && Boolean(s?.sessionId))
           .map(([, s]) => bareSessionId(s.sessionId))
           .filter(Boolean);
         if (cachedPersistentIds.length > 0) {
           const owned = await collectBotOwnedSessionIds(config.botName, {
+            environment: config.environment || '',
             timeoutMs: 5000,
-            ...(this.runCli ? { runCli: this.runCli } : {}),
+            ...this.#cliOptForChannel({ config }),
           });
           if (!this.#isChannelAlive(ch)) return { ok: false, errors: ['通道已移除或服务已停止'] };
           if (owned.ok && cachedPersistentIds.some((sid) => owned.sessionIds.has(sid))) {
@@ -4164,7 +4673,7 @@ export class WeComBotService {
     const modeChanged = prevMode !== config.sessionMode;
     const ownerChanged = prevEffectiveOwner !== nextEffectiveOwner;
     if (botNameChanged && (relinkedFromMissingBot || sameUnderlyingBot)) {
-      this.#refreshChannelNotifyMcpOnRename(config.botName).catch((err) => {
+      this.#refreshChannelNotifyMcpOnRename(config.botName, config.environment).catch((err) => {
         this.logger.warn(`[MCP 自愈] 刷新 Bot「${config.botName}」绑定失败：${describeError(err)}`);
       });
     }
@@ -4373,11 +4882,12 @@ export class WeComBotService {
       const isHomeBoundOwner = ch.config.sessionMode === SESSION_MODES.PERSONAL && uid === effectiveOwner;
       const bound = ch.sessions.get(`single:${uid}`);
       if (!isHomeBoundOwner && bound?.sessionId) {
-        const cli = this.runCli ?? defaultOrcaCliExecutor;
+        const cli = this.#cliForEnvironment(ch.config.environment);
         const tabTitle = `企微 · ${sliceCodePoints(alias || uid, 32)}`;
-        Promise.resolve(
-          cli(['chat', 'rename', '--session', bareSessionId(bound.sessionId), '--name', tabTitle, '--json']),
-        ).catch(() => {});
+        const renameArgs = isTerminalSessionSelector(bound.sessionId)
+          ? ['terminal', 'rename', '--terminal', bareSessionId(bound.sessionId), '--title', tabTitle, '--json']
+          : ['chat', 'rename', '--session', bareSessionId(bound.sessionId), '--name', tabTitle, '--json'];
+        Promise.resolve(cli(renameArgs)).catch(() => {});
       }
     }
     return { ...res, alias };
@@ -4471,23 +4981,30 @@ export class WeComBotService {
     await this.#syncChannelBotIdentity(ch, { forceList: true, allowSessionProbe: true });
     const res = await checkOrcaBotHealth({
       botName: ch.config.botName,
-      ...(this.runCli ? { runCli: this.runCli } : {}),
+      environment: ch.config.environment || '',
+      environmentName: ch.config.environmentName || '',
+      ...this.#cliOptForChannel(ch),
     });
     const text = res.message || res.error || (res.ok ? '直连检测通过' : '直连检测未通过');
     this.logger[res.ok ? 'info' : 'warn'](`[${ch.config.name}] ${text}`);
-    return { ok: res.ok, message: text, chatCount: res.chatCount ?? 0, botName: ch.config.botName };
+    return { ok: res.ok, message: text, chatCount: res.chatCount ?? 0, botName: ch.config.botName, environment: ch.config.environment || '' };
   }
 
   async verifyGlobalCli() {
     const cliOpt = this.runCli ? { runCli: this.runCli } : {};
-    const list = await listOrcaBots(cliOpt);
+    const list = await listAllOrcaBots(cliOpt);
     if (!list.ok) {
       const msg = list.error || '未找到本机 orca / orca-ide CLI，请确认 Orca 正在运行';
       this.logger.warn(`[CLI 检测] ${msg}`);
       return { ok: false, botCount: 0, checkedChannels: 0, missingBots: [], message: msg };
     }
 
-    const freshBots = this.#storeKnownBots(list.bots);
+    const enrichedBots = await this.#enrichKnownBotsWithWorkspaceList(list.bots, list.environments);
+    const freshBots = this.#storeKnownBots(enrichedBots, {
+      environments: list.environments,
+      loadedEnvironments: list.loadedEnvironments,
+      failedEnvironments: list.failedEnvironments,
+    });
     if (freshBots.length > 0 && this.channels.size > 0) {
       await this.#reconcileAllChannelsWithKnownBots({
         knownBots: freshBots,
@@ -4495,19 +5012,36 @@ export class WeComBotService {
       });
     }
 
-    const knownLower = new Set(list.bots.map((b) => String(b?.name || '').toLowerCase()).filter(Boolean));
-    const boundBots = [...new Set(
-      [...this.channels.values()].map((c) => String(c?.config?.botName || '').trim()).filter(Boolean),
-    )];
+    const knownEnvs = Array.isArray(list.environments) ? list.environments : [];
+    const seenTargets = new Set();
     const missingBots = [];
-    for (const botName of boundBots) {
-      if (knownLower.has(botName.toLowerCase())) continue;
-      const probe = await checkOrcaBotHealth({ botName, ...cliOpt });
-      if (!probe.ok) missingBots.push(botName);
+    for (const ch of this.channels.values()) {
+      const botName = String(ch?.config?.botName || '').trim();
+      const env = normalizeEnvironmentSelector(ch?.config?.environment);
+      if (!botName) continue;
+      const targetKey = `${env.toLowerCase()}\u0000${botName.toLowerCase()}`;
+      if (seenTargets.has(targetKey)) continue;
+      seenTargets.add(targetKey);
+      const hit = list.bots.some(
+        (b) => String(b?.name || '').toLowerCase() === botName.toLowerCase()
+          && sameEnvironment(b?.environment, env, knownEnvs),
+      );
+      if (hit) continue;
+      const probe = await checkOrcaBotHealth({
+        botName,
+        environment: env,
+        environmentName: ch.config.environmentName || '',
+        ...this.#cliOptForChannel(ch),
+      });
+      if (!probe.ok) {
+        missingBots.push(formatBotDisplayLabel(botName, env, ch.config.environmentName));
+      }
     }
 
+    const remoteEnvCount = knownEnvs.length;
+    const remoteNote = remoteEnvCount > 0 ? `，含 ${remoteEnvCount} 个配对远端环境` : '';
     if (missingBots.length > 0) {
-      const msg = `本机 CLI 可用（识别到 ${list.bots.length} 个 Bot），但未找到已绑定的 Bot：${missingBots.join('、')}`;
+      const msg = `本机 CLI 可用（识别到 ${list.bots.length} 个 Bot${remoteNote}），但未找到或无法连通已绑定的 Bot：${missingBots.join('、')}`;
       this.logger.warn(`[CLI 检测] ${msg}`);
       return {
         ok: false,
@@ -4519,8 +5053,8 @@ export class WeComBotService {
     }
 
     const msg = this.channels.size > 0
-      ? `本机 Orca CLI 直连正常（已识别 ${list.bots.length} 个 Bot，已绑定的 ${this.channels.size} 个机器人全部就绪）`
-      : `本机 Orca CLI 直连正常（已识别 ${list.bots.length} 个 Bot）`;
+      ? `Orca CLI 直连正常（已识别 ${list.bots.length} 个 Bot${remoteNote}，已绑定的 ${this.channels.size} 个机器人全部就绪）`
+      : `Orca CLI 直连正常（已识别 ${list.bots.length} 个 Bot${remoteNote}）`;
     this.logger.info(`[CLI 检测] ${msg}`);
     return {
       ok: true,
@@ -4570,6 +5104,12 @@ export class WeComBotService {
   async mountChannelNotifyMcp(channelId) {
     const ch = this.channels.get(channelId);
     if (!ch) return { ok: false, error: '通道不存在' };
+    if (isRemoteEnvironment(ch.config.environment)) {
+      const envLabel = ch.config.environmentName || ch.config.environment;
+      const msg = `当前通道绑定的是远端机器「${envLabel}」上的 Bot，wecom_notify 依赖本机 127.0.0.1 回环端口，暂不支持跨机器挂载；如需定时主动通知，请将 WeCom Bot 插件直接安装到该远端机器的 Orca 上。`;
+      this.logger.warn(`[${ch.config.name}] ${msg}`);
+      return { ok: false, error: msg };
+    }
     await this.#syncChannelBotIdentity(ch, { forceList: true, allowSessionProbe: true });
     await this.#ensureMcpScript();
     const res = await mountNotifyMcp({
@@ -4590,10 +5130,11 @@ export class WeComBotService {
   // ------------------------------------------------------------------ 面板快照与 RPC 分发
 
   async buildSnapshot(panelWs = null, { includeLogs = false } = {}) {
-    const { focus, knownBotNames } = await this.queryFocus(panelWs);
-    const knownBots = Array.isArray(this.knownBotsCache.bots) ? this.knownBotsCache.bots : [];
+    const { focus, knownBotNames, knownBots: knownBotViews, environments } = await this.queryFocus(panelWs);
+    const rawKnownBots = Array.isArray(this.knownBotsCache.bots) ? this.knownBotsCache.bots : [];
+    const matchOpts = this.#matchOpts();
     const channelViews = [...this.channels.values()].map(
-      (ch) => buildChannelSnapshotView(ch, { knownBots }),
+      (ch) => buildChannelSnapshotView(ch, { knownBots: rawKnownBots, ...matchOpts }),
     );
     const onlineCount = channelViews.filter((c) => c.state === GATEWAY_STATE.ONLINE).length;
 
@@ -4601,6 +5142,8 @@ export class WeComBotService {
       version: PLUGIN_VERSION,
       focus,
       knownBotNames,
+      knownBots: knownBotViews,
+      environments,
       onlineCount,
       totalCount: channelViews.length,
       channels: channelViews,

@@ -7,13 +7,15 @@ import {
   bareSessionId,
   defaultOrcaCliExecutor,
   formatSessionSelector,
+  isTerminalSessionSelector,
   normalizeWorktreeSelector,
   parseBotChats,
   parseLooseJson,
+  scopeCliExecutor,
   summarizeCliFailure,
   unwrapPayload,
 } from './orca-cli-locator.mjs';
-import { parseTranscriptEntries } from './orca-bridge.mjs';
+import { parseTerminalTurnOutput, parseTranscriptEntries } from './orca-bridge.mjs';
 import {
   newFrameReqId, sanitizeUserAlias, scrubSecrets, sliceCodePoints,
 } from './sanitize.mjs';
@@ -100,9 +102,10 @@ export function parseChatsCommandArg(rawArg) {
 
 function extractChatRowId(row) {
   if (!row || typeof row !== 'object') return '';
-  return String(
-    row.orcaSessionId ?? row.sessionId ?? row.session_id ?? row.chatId ?? row.id ?? '',
-  ).trim();
+  for (const cand of [row.orcaSessionId, row.sessionId, row.session_id, row.chatId, row.id]) {
+    if (typeof cand === 'string' && cand.trim()) return cand.trim();
+  }
+  return '';
 }
 
 function isHomeRow(row, homeChatId = '') {
@@ -117,16 +120,18 @@ function isHomeRow(row, homeChatId = '') {
 
 export async function listBotChatSessions({
   botName,
+  environment = '',
   activeSessionId = '',
   knownSecrets = [],
   runCli = defaultOrcaCliExecutor,
 } = {}) {
+  const cli = scopeCliExecutor(runCli, environment);
   const bot = String(botName ?? '').trim();
   if (!bot) {
     return { ok: false, error: '未指定目标 Orca Bot 名称', sessions: [], markdown: '⚠️ 未指定目标 Orca Bot 名称。' };
   }
 
-  const res = await runCli(['bot', 'chats', '--bot', bot, '--json']);
+  const res = await cli(['bot', 'chats', '--bot', bot, '--json']);
   if (res.notFound) {
     return { ok: false, error: '未找到本机 orca / orca-ide CLI', sessions: [], markdown: '⚠️ 未找到本机 `orca` / `orca-ide` CLI，请确认 Orca 正在运行。' };
   }
@@ -155,7 +160,32 @@ export async function listBotChatSessions({
       bareId: bare,
       title,
       isHome,
+      isTerminal: false,
       updatedAt,
+    });
+  }
+
+  if (explicitActiveBare && isTerminalSessionSelector(explicitActiveBare) && !seen.has(explicitActiveBare)) {
+    seen.add(explicitActiveBare);
+    let termTitle = explicitActiveBare;
+    let termUpdatedAt = 0;
+    const showRes = await cli(['terminal', 'show', '--terminal', explicitActiveBare, '--json'], { timeoutMs: 4000 }).catch(() => null);
+    if (showRes?.ok) {
+      const root = unwrapPayload(parseLooseJson(showRes.stdout));
+      const term = (root && typeof root === 'object' && root.terminal && typeof root.terminal === 'object')
+        ? root.terminal
+        : root;
+      const rawTermTitle = String(term?.title ?? '').trim();
+      if (rawTermTitle) termTitle = scrubSecrets(rawTermTitle, knownSecrets);
+      termUpdatedAt = Number(term?.lastOutputAt || 0);
+    }
+    normalized.push({
+      sessionId: formatSessionSelector(explicitActiveBare),
+      bareId: explicitActiveBare,
+      title: termTitle,
+      isHome: false,
+      isTerminal: true,
+      updatedAt: termUpdatedAt,
     });
   }
 
@@ -178,7 +208,7 @@ export async function listBotChatSessions({
     lines.push('- 当前暂无会话标签页，发送任意消息或 `/chats new [名称]` 即可自动创建。');
   } else {
     for (const s of sessions) {
-      const icon = s.isHome ? '🏠' : '💬';
+      const icon = s.isHome ? '🏠' : (s.isTerminal ? '🖥️' : '💬');
       const activeBadge = s.isActive ? ' · 📍 **当前绑定**' : '';
       const timeNote = s.updatedAt ? ` · ${formatShortDateTime(s.updatedAt)}` : '';
       lines.push(`${s.index}. ${icon} **${s.title}** · \`${s.bareId}\`${timeNote}${activeBadge}`);
@@ -257,13 +287,33 @@ export function resolveTargetChatSession(sessions = [], rawSelector = '') {
 
 export async function readSessionRecentPreview({
   sessionId,
+  environment = '',
   knownSecrets = [],
   maxChars = 140,
   runCli = defaultOrcaCliExecutor,
 } = {}) {
+  const cli = scopeCliExecutor(runCli, environment);
   const selector = formatSessionSelector(sessionId);
   if (!selector) return '';
-  const res = await runCli(['agent', 'read', selector, '--limit', '6', '--json'], { timeoutMs: 5000 });
+  if (isTerminalSessionSelector(selector)) {
+    const res = await cli(['terminal', 'read', '--terminal', selector, '--limit', '40', '--json'], { timeoutMs: 5000 });
+    if (!res.ok) return '';
+    const root = unwrapPayload(parseLooseJson(res.stdout));
+    const term = (root && typeof root === 'object' && root.terminal && typeof root.terminal === 'object')
+      ? root.terminal
+      : root;
+    const tail = Array.isArray(term?.tail) ? term.tail : [];
+    const parsed = parseTerminalTurnOutput(tail, { knownSecrets });
+    const compact = scrubSecrets(String(parsed.answer || ''), knownSecrets)
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (!compact) return '';
+    const clipped = Array.from(compact).length > maxChars
+      ? `${sliceCodePoints(compact, maxChars)}…`
+      : compact;
+    return `最新回复：${clipped}`;
+  }
+  const res = await cli(['agent', 'read', selector, '--limit', '6', '--json'], { timeoutMs: 5000 });
   if (!res.ok) return '';
   const entries = parseTranscriptEntries(parseLooseJson(res.stdout), res.stdout);
   if (entries.length === 0) return '';
@@ -281,16 +331,21 @@ export async function readSessionRecentPreview({
 
 export async function renameBotChatSession({
   sessionId,
+  environment = '',
   title,
   knownSecrets = [],
   runCli = defaultOrcaCliExecutor,
 } = {}) {
+  const cli = scopeCliExecutor(runCli, environment);
   const bare = bareSessionId(sessionId);
   const cleanTitle = sanitizeUserAlias(title, 36);
   if (!bare) return { ok: false, error: '当前尚未绑定任何持久会话，请先发一条消息或通过 `/chats` 选择会话。' };
   if (!cleanTitle) return { ok: false, error: '用法：`/chats rename <新会话标题>`' };
 
-  const res = await runCli(['chat', 'rename', '--session', bare, '--name', cleanTitle, '--json']);
+  const renameArgs = isTerminalSessionSelector(bare)
+    ? ['terminal', 'rename', '--terminal', bare, '--title', cleanTitle, '--json']
+    : ['chat', 'rename', '--session', bare, '--name', cleanTitle, '--json'];
+  const res = await cli(renameArgs);
   if (!res.ok) {
     return { ok: false, error: `重命名会话失败：${summarizeCliFailure(res, knownSecrets)}` };
   }
@@ -566,10 +621,12 @@ function normalizeAutomationRow(raw, idx, knownSecrets = []) {
 }
 
 export async function listOrcaAutomations({
+  environment = '',
   knownSecrets = [],
   runCli = defaultOrcaCliExecutor,
 } = {}) {
-  const res = await runCli(['automations', 'list', '--json']);
+  const cli = scopeCliExecutor(runCli, environment);
+  const res = await cli(['automations', 'list', '--json']);
   if (res.notFound) {
     return { ok: false, automations: [], markdown: '⚠️ 未找到本机 `orca` / `orca-ide` CLI，请确认 Orca 正在运行。' };
   }
@@ -667,16 +724,18 @@ export function resolveTargetAutomation(automations = [], rawSelector = '') {
 
 export async function triggerOrcaAutomation({
   target,
+  environment = '',
   knownSecrets = [],
   runCli = defaultOrcaCliExecutor,
 } = {}) {
-  const listed = await listOrcaAutomations({ knownSecrets, runCli });
+  const cli = scopeCliExecutor(runCli, environment);
+  const listed = await listOrcaAutomations({ knownSecrets, runCli: cli });
   if (!listed.ok) return { ok: false, markdown: listed.markdown };
   const resolved = resolveTargetAutomation(listed.automations, target);
   if (!resolved.ok) return { ok: false, markdown: `⚠️ ${resolved.error}` };
 
   const auto = resolved.automation;
-  const runRes = await runCli(['automations', 'run', '--id', auto.id, '--json']);
+  const runRes = await cli(['automations', 'run', '--id', auto.id, '--json']);
   if (!runRes.ok) {
     return {
       ok: false,
@@ -697,10 +756,12 @@ export async function triggerOrcaAutomation({
 export async function setOrcaAutomationEnabled({
   target,
   enabled = null,
+  environment = '',
   knownSecrets = [],
   runCli = defaultOrcaCliExecutor,
 } = {}) {
-  const listed = await listOrcaAutomations({ knownSecrets, runCli });
+  const cli = scopeCliExecutor(runCli, environment);
+  const listed = await listOrcaAutomations({ knownSecrets, runCli: cli });
   if (!listed.ok) return { ok: false, markdown: listed.markdown };
   const resolved = resolveTargetAutomation(listed.automations, target);
   if (!resolved.ok) return { ok: false, markdown: `⚠️ ${resolved.error}` };
@@ -708,7 +769,7 @@ export async function setOrcaAutomationEnabled({
   const auto = resolved.automation;
   const nextEnabled = typeof enabled === 'boolean' ? enabled : !auto.enabled;
   const flag = nextEnabled ? '--enabled' : '--disabled';
-  const editRes = await runCli(['automations', 'edit', '--id', auto.id, flag, '--json']);
+  const editRes = await cli(['automations', 'edit', '--id', auto.id, flag, '--json']);
   if (!editRes.ok) {
     return {
       ok: false,
@@ -727,16 +788,18 @@ export async function setOrcaAutomationEnabled({
 
 export async function removeOrcaAutomation({
   target,
+  environment = '',
   knownSecrets = [],
   runCli = defaultOrcaCliExecutor,
 } = {}) {
-  const listed = await listOrcaAutomations({ knownSecrets, runCli });
+  const cli = scopeCliExecutor(runCli, environment);
+  const listed = await listOrcaAutomations({ knownSecrets, runCli: cli });
   if (!listed.ok) return { ok: false, markdown: listed.markdown };
   const resolved = resolveTargetAutomation(listed.automations, target);
   if (!resolved.ok) return { ok: false, markdown: `⚠️ ${resolved.error}` };
 
   const auto = resolved.automation;
-  const rmRes = await runCli(['automations', 'remove', '--id', auto.id, '--json']);
+  const rmRes = await cli(['automations', 'remove', '--id', auto.id, '--json']);
   if (!rmRes.ok) {
     return {
       ok: false,
@@ -762,12 +825,14 @@ function formatRunStatusBadge(status) {
 export async function inspectOrcaAutomationRuns({
   target = '',
   limit = 8,
+  environment = '',
   knownSecrets = [],
   runCli = defaultOrcaCliExecutor,
 } = {}) {
+  const cli = scopeCliExecutor(runCli, environment);
   let targetAuto = null;
   if (String(target ?? '').trim()) {
-    const listed = await listOrcaAutomations({ knownSecrets, runCli });
+    const listed = await listOrcaAutomations({ knownSecrets, runCli: cli });
     if (!listed.ok) return { ok: false, markdown: listed.markdown };
     const resolved = resolveTargetAutomation(listed.automations, target);
     if (!resolved.ok) return { ok: false, markdown: `⚠️ ${resolved.error}` };
@@ -775,7 +840,7 @@ export async function inspectOrcaAutomationRuns({
   }
 
   const args = ['automations', 'runs', ...(targetAuto ? ['--id', targetAuto.id] : []), '--json'];
-  const res = await runCli(args);
+  const res = await cli(args);
   if (!res.ok) {
     return {
       ok: false,
@@ -827,10 +892,12 @@ export async function inspectOrcaAutomationRuns({
 export async function createOrcaAutomation({
   rawSpec,
   botWorktreePath = '',
+  environment = '',
   defaultProvider = 'codex',
   knownSecrets = [],
   runCli = defaultOrcaCliExecutor,
 } = {}) {
+  const cli = scopeCliExecutor(runCli, environment);
   const parsed = parseCronAddSpec(rawSpec, { defaultProvider });
   if (!parsed.ok) return { ok: false, markdown: parsed.error };
 
@@ -846,7 +913,7 @@ export async function createOrcaAutomation({
     '--json',
   ];
 
-  const res = await runCli(args);
+  const res = await cli(args);
   if (!res.ok) {
     return {
       ok: false,
