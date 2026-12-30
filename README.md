@@ -20,7 +20,7 @@
 ### 1. 安装插件（要求 Orca Desktop `>= 1.4.248`）
 
 - **插件市场安装（推荐）**：打开 Orca `Settings → Plugins`，搜索 **`WeCom Bot`**（`congqiu.wecom-bot`）点击 **Install**；
-- **Git 仓库安装**：打开 `Settings → Plugins → Add plugin → From a Git URL…`，填入 `https://github.com/congqiu/orca-wecom-bot`（可附加 `#v0.1.0` 指定版本）；
+- **Git 仓库安装**：打开 `Settings → Plugins → Add plugin → From a Git URL…`，填入 `https://github.com/congqiu/orca-wecom-bot`（可附加 `#v0.2.0` 指定版本）；
 - **本地开发加载**：克隆本仓库后，在 `Settings → Plugins → ⋯ → Development folders…` 中选择本目录。
 
 ### 2. 三步连接机器人

@@ -207,7 +207,7 @@ export function startStdioMcpServer({
         result: {
           protocolVersion: negotiateMcpProtocolVersion(params?.protocolVersion),
           capabilities: { tools: {} },
-          serverInfo: { name: 'orca-wecom-notify', version: '0.1.0' },
+          serverInfo: { name: 'orca-wecom-notify', version: '0.2.0' },
         },
       });
       return;

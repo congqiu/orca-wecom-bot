@@ -17,7 +17,7 @@ import {
 } from './orca-cli-locator.mjs';
 import { GATEWAY_STATE, gatewayStateLabel } from './wecom-ws.mjs';
 
-export const PLUGIN_VERSION = '0.1.0';
+export const PLUGIN_VERSION = '0.2.0';
 
 export const SESSION_MODES = Object.freeze({
   SHARED: 'shared',
